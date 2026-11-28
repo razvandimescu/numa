@@ -2,7 +2,7 @@
 #
 # Systemd service install verification for the DynamicUser-based Linux
 # service unit. Stands up a privileged ubuntu:24.04 container with systemd
-# as PID 1, builds numa inside, runs five scenarios that CI does not:
+# as PID 1, builds numa inside, runs six scenarios that CI does not:
 #
 #   A. Fresh install — every advertised port is not just bound but
 #      functional (DNS resolves on :53, TLS handshake validates against
@@ -15,6 +15,8 @@
 #      nameserver as its upstream after install rewrites resolv.conf.
 #   E. Uninstall gives port 53 back to systemd-resolved: its stub listens
 #      on 127.0.0.53 again.
+#   F. Repeated fresh installs all come up: writing numa.toml never races
+#      systemd setting up the StateDirectory.
 #
 # First run is slow (~5-10 min): image pull + apt + cold cargo build.
 # Subsequent runs reuse cached docker volumes for cargo + target (~30s).
@@ -295,6 +297,33 @@ if [ "${NUMA_INSIDE:-}" = "1" ]; then
     else
         fail "resolved's stub is off after uninstall:" \
              "$(journalctl -u systemd-resolved --no-pager | grep 'stub support' | tail -1)"
+    fi
+    reset_state
+
+    # ---- Scenario F ----
+    # install writes numa.toml into /var/lib/numa right after starting the
+    # unit. If that beats systemd to the StateDirectory symlink, a plain
+    # directory sits where the symlink goes and every start fails with
+    # 238/STATE_DIRECTORY. The window is widest on a cold machine where no
+    # DynamicUser service has kept state yet, so recreate that before each run.
+    printf "\n=== Scenario F: fresh installs never race the StateDirectory setup ===\n"
+    systemctl stop systemd-resolved 2>/dev/null || true
+    runs=20 failed=0 statuses=""
+    for _ in $(seq 1 "$runs"); do
+        reset_state
+        rm -rf /var/lib/private
+        sync && echo 3 > /proc/sys/vm/drop_caches
+        "$NUMA" install --no-system-dns >/tmp/installF.log 2>&1 || { fail "install failed"; tail -20 /tmp/installF.log; }
+        sleep 1
+        if ! systemctl is-active --quiet numa; then
+            failed=$((failed + 1))
+            statuses="$statuses $(systemctl show -p ExecMainStatus --value numa)"
+        fi
+    done
+    if [ "$failed" -eq 0 ]; then
+        pass "numa came up after each of $runs fresh installs"
+    else
+        fail "numa was down after $failed of $runs fresh installs (exit status:$statuses)"
     fi
     reset_state
 

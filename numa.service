@@ -4,7 +4,9 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+# exec, not simple: systemctl returns only once StateDirectory is set up,
+# and install writes numa.toml into it right after.
+Type=exec
 ExecStart={{exe_path}}
 Restart=always
 RestartSec=2
