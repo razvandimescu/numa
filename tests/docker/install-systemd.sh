@@ -2,7 +2,7 @@
 #
 # Systemd service install verification for the DynamicUser-based Linux
 # service unit. Stands up a privileged ubuntu:24.04 container with systemd
-# as PID 1, builds numa inside, runs four scenarios that CI does not:
+# as PID 1, builds numa inside, runs five scenarios that CI does not:
 #
 #   A. Fresh install — every advertised port is not just bound but
 #      functional (DNS resolves on :53, TLS handshake validates against
@@ -13,6 +13,8 @@
 #      /usr/local/bin/numa and the service starts from there.
 #   D. Without systemd-resolved, the service keeps the original resolv.conf
 #      nameserver as its upstream after install rewrites resolv.conf.
+#   E. Uninstall gives port 53 back to systemd-resolved: its stub listens
+#      on 127.0.0.53 again.
 #
 # First run is slow (~5-10 min): image pull + apt + cold cargo build.
 # Subsequent runs reuse cached docker volumes for cargo + target (~30s).
@@ -272,6 +274,29 @@ if [ "${NUMA_INSIDE:-}" = "1" ]; then
     reset_state
     printf '%s\n' "$resolv_before" > /etc/resolv.conf
     systemctl unmask systemd-resolved >/dev/null 2>&1 || true
+
+    # ---- Scenario E ----
+    # Uninstall restarts resolved without numa's drop-in. If numa still holds
+    # :53 then, resolved turns its stub off for good and a stock Ubuntu
+    # resolv.conf (nameserver 127.0.0.53) is left with no DNS.
+    printf "\n=== Scenario E: uninstall gives port 53 back to systemd-resolved ===\n"
+    reset_state
+    # Installs and uninstalls restart resolved too, so clear its start limit.
+    systemctl reset-failed systemd-resolved 2>/dev/null || true
+    systemctl restart systemd-resolved
+    ss -lnup 'sport = :53' | grep -q systemd-resolve \
+        || fail "setup: systemd-resolved stub is not on port 53" \
+                "$(systemctl status systemd-resolved --no-pager 2>&1 | tail -3)"
+    "$NUMA" install >/tmp/installE.log 2>&1 || { fail "install failed"; tail -20 /tmp/installE.log; }
+    wait_active || true
+    "$NUMA" uninstall >/tmp/uninstallE.log 2>&1 || { fail "uninstall failed"; tail -20 /tmp/uninstallE.log; }
+    if ss -lnup 'sport = :53' | grep -q '127\.0\.0\.53'; then
+        pass "resolved's stub listens on 127.0.0.53:53 after uninstall"
+    else
+        fail "resolved's stub is off after uninstall:" \
+             "$(journalctl -u systemd-resolved --no-pager | grep 'stub support' | tail -1)"
+    fi
+    reset_state
 
     echo
     if [ "$FAIL" -eq 0 ]; then

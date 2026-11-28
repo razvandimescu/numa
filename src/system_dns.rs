@@ -1854,14 +1854,15 @@ fn install_service_linux(skip_system_dns: bool) -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 fn uninstall_service_linux() -> Result<(), String> {
-    // Restore DNS first, while numa is still running
+    // Stop numa first: resolved restarts into its stub on 127.0.0.53:53 and
+    // turns the stub off for good if the port is still taken.
+    if let Err(e) = run_systemctl(&["stop", "numa"]) {
+        eprintln!("  warning: {}", e);
+    }
     if let Err(e) = uninstall_linux() {
         eprintln!("  warning: failed to restore system DNS: {}", e);
     }
 
-    if let Err(e) = run_systemctl(&["stop", "numa"]) {
-        eprintln!("  warning: {}", e);
-    }
     if let Err(e) = run_systemctl(&["disable", "numa"]) {
         eprintln!("  warning: {}", e);
     }
