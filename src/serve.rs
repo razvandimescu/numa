@@ -260,6 +260,8 @@ pub async fn run(load: ConfigLoad) -> crate::Result<()> {
     );
 
     spawn_background_services(&ctx, &config, api_port)?;
+    #[cfg(target_os = "linux")]
+    notify_systemd_ready();
 
     // UDP DNS listener — shares `[server.proxy_protocol]` with TCP, which
     // already logged any parse error. Silently disable on Err.
@@ -281,6 +283,23 @@ pub async fn run(load: ConfigLoad) -> crate::Result<()> {
             info!("shutting down");
             Ok(())
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn notify_systemd_ready() {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+    let Some(path) = std::env::var_os("NOTIFY_SOCKET") else {
+        return;
+    };
+    let addr = match path.as_encoded_bytes().strip_prefix(b"@") {
+        Some(name) => SocketAddr::from_abstract_name(name),
+        None => SocketAddr::from_pathname(&path),
+    };
+    let sent = addr.and_then(|addr| UnixDatagram::unbound()?.send_to_addr(b"READY=1", &addr));
+    if let Err(e) = sent {
+        warn!("could not tell systemd that numa is ready: {e}");
     }
 }
 
