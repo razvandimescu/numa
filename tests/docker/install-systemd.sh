@@ -2,7 +2,7 @@
 #
 # Systemd service install verification for the DynamicUser-based Linux
 # service unit. Stands up a privileged ubuntu:24.04 container with systemd
-# as PID 1, builds numa inside, runs five scenarios that CI does not:
+# as PID 1, builds numa inside, runs six scenarios that CI does not:
 #
 #   A. Fresh install — every advertised port is not just bound but
 #      functional (DNS resolves on :53, TLS handshake validates against
@@ -15,6 +15,8 @@
 #      nameserver as its upstream after install rewrites resolv.conf.
 #   E. Uninstall gives port 53 back to systemd-resolved: its stub listens
 #      on 127.0.0.53 again.
+#   F. A fresh install waits for systemd to set up the StateDirectory
+#      before writing numa.toml into it.
 #
 # First run is slow (~5-10 min): image pull + apt + cold cargo build.
 # Subsequent runs reuse cached docker volumes for cargo + target (~30s).
@@ -310,6 +312,27 @@ if [ "${NUMA_INSIDE:-}" = "1" ]; then
     else
         fail "resolved's stub is off after uninstall:" \
              "$(journalctl -u systemd-resolved --no-pager | grep 'stub support' | tail -1)"
+    fi
+    reset_state
+
+    # ---- Scenario F ----
+    printf "\n=== Scenario F: a fresh install waits for the StateDirectory setup ===\n"
+    systemctl stop systemd-resolved 2>/dev/null || true
+    reset_state
+    # A cold machine: no DynamicUser service has kept state yet.
+    rm -rf /var/lib/private
+    "$NUMA" install --no-system-dns >/tmp/installF.log 2>&1 || { fail "install failed"; tail -20 /tmp/installF.log; }
+    unit_type=$(systemctl show -p Type --value numa)
+    if [ "$unit_type" = exec ]; then
+        pass "numa.service is Type=exec"
+    else
+        fail "numa.service is Type=$unit_type: systemctl returns before the StateDirectory exists"
+    fi
+    sleep 1
+    if systemctl is-active --quiet numa; then
+        pass "numa came up after a fresh install"
+    else
+        fail "numa is down after a fresh install (exit status $(systemctl show -p ExecMainStatus --value numa))"
     fi
     reset_state
 
