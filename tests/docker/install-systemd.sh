@@ -15,8 +15,8 @@
 #      nameserver as its upstream after install rewrites resolv.conf.
 #   E. Uninstall gives port 53 back to systemd-resolved: its stub listens
 #      on 127.0.0.53 again.
-#   F. Repeated fresh installs all come up: writing numa.toml never races
-#      systemd setting up the StateDirectory.
+#   F. A fresh install waits for systemd to set up the StateDirectory
+#      before writing numa.toml into it.
 #
 # First run is slow (~5-10 min): image pull + apt + cold cargo build.
 # Subsequent runs reuse cached docker volumes for cargo + target (~30s).
@@ -301,29 +301,23 @@ if [ "${NUMA_INSIDE:-}" = "1" ]; then
     reset_state
 
     # ---- Scenario F ----
-    # install writes numa.toml into /var/lib/numa right after starting the
-    # unit. If that beats systemd to the StateDirectory symlink, a plain
-    # directory sits where the symlink goes and every start fails with
-    # 238/STATE_DIRECTORY. The window is widest on a cold machine where no
-    # DynamicUser service has kept state yet, so recreate that before each run.
-    printf "\n=== Scenario F: fresh installs never race the StateDirectory setup ===\n"
+    printf "\n=== Scenario F: a fresh install waits for the StateDirectory setup ===\n"
     systemctl stop systemd-resolved 2>/dev/null || true
-    runs=20 failed=0 statuses=""
-    for _ in $(seq 1 "$runs"); do
-        reset_state
-        rm -rf /var/lib/private
-        sync && echo 3 > /proc/sys/vm/drop_caches
-        "$NUMA" install --no-system-dns >/tmp/installF.log 2>&1 || { fail "install failed"; tail -20 /tmp/installF.log; }
-        sleep 1
-        if ! systemctl is-active --quiet numa; then
-            failed=$((failed + 1))
-            statuses="$statuses $(systemctl show -p ExecMainStatus --value numa)"
-        fi
-    done
-    if [ "$failed" -eq 0 ]; then
-        pass "numa came up after each of $runs fresh installs"
+    reset_state
+    # A cold machine: no DynamicUser service has kept state yet.
+    rm -rf /var/lib/private
+    "$NUMA" install --no-system-dns >/tmp/installF.log 2>&1 || { fail "install failed"; tail -20 /tmp/installF.log; }
+    unit_type=$(systemctl show -p Type --value numa)
+    if [ "$unit_type" = exec ]; then
+        pass "numa.service is Type=exec"
     else
-        fail "numa was down after $failed of $runs fresh installs (exit status:$statuses)"
+        fail "numa.service is Type=$unit_type: systemctl returns before the StateDirectory exists"
+    fi
+    sleep 1
+    if systemctl is-active --quiet numa; then
+        pass "numa came up after a fresh install"
+    else
+        fail "numa is down after a fresh install (exit status $(systemctl show -p ExecMainStatus --value numa))"
     fi
     reset_state
 
