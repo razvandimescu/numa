@@ -6,7 +6,8 @@
 #
 #   A. Fresh install — every advertised port is not just bound but
 #      functional (DNS resolves on :53, TLS handshake validates against
-#      numa's CA on :853/:443, HTTP responds on :80, API on :5380).
+#      numa's CA on :853/:443, HTTP responds on :80, API on :5380) and
+#      the system trust store accepts numa's certificate.
 #   B. Upgrade from pre-drop layout (root-owned /var/lib/numa) preserves
 #      the CA fingerprint — users' browser-installed CA trust survives.
 #   C. Install from a 0700 source directory stages the binary under
@@ -160,6 +161,12 @@ if [ "${NUMA_INSIDE:-}" = "1" ]; then
     assert_tls_handshake 443
     assert_http_responds
     assert_api_healthy
+    if openssl s_client -connect 127.0.0.1:443 -servername numa.numa \
+            -verify_return_error </dev/null >/dev/null 2>&1; then
+        pass "system trust store accepts numa's certificate on :443"
+    else
+        fail "system trust store rejects numa's certificate on :443" "$(grep 'trust CA' /tmp/installA.log)"
+    fi
 
     # ---- Scenario B ----
     # Pre-drop installs left /var/lib/numa as a plain root-owned tree.
