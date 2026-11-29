@@ -15,10 +15,10 @@
 #      nameserver as its upstream after install rewrites resolv.conf.
 #   E. Uninstall gives port 53 back to systemd-resolved: its stub listens
 #      on 127.0.0.53 again.
-#   F. With dnsmasq holding :53, install rolls back instead of printing
-#      "Numa is live" over a crashloop, restores DNS and works once the
-#      port is free. It refuses while a numa started by hand holds the API
-#      port (issue #299).
+#   F. When the daemon cannot start (dnsmasq holds :53, or systemctl restart
+#      fails), install rolls back instead of printing "Numa is live" over a
+#      crashloop, restores DNS and works once the port is free. It refuses
+#      while a numa started by hand holds the API port (issue #299).
 #
 # First run is slow (~5-10 min): image pull + apt + cold cargo build.
 # Subsequent runs reuse cached docker volumes for cargo + target (~30s).
@@ -329,6 +329,15 @@ if [ "${NUMA_INSIDE:-}" = "1" ]; then
     fi
     kill "$(cat /run/dnsmasq-bridge.pid)"
     ip addr del 10.99.0.1/32 dev lo
+
+    # A restart that fails outright (226/NAMESPACE, start limit) rolls back too.
+    mkdir -p /etc/systemd/system/numa.service.d
+    printf '[Service]\nExecStartPre=/bin/false\n' > /etc/systemd/system/numa.service.d/fail.conf
+    "$NUMA" install >/tmp/installF-restart.log 2>&1 && fail "install reported success while systemctl restart fails"
+    [ -e /etc/systemd/system/numa.service ] && fail "unit file left behind after a failed restart" || pass "unit file removed after a failed restart"
+    [ -e /etc/systemd/resolved.conf.d/numa.conf ] && fail "resolved drop-in left behind after a failed restart" || pass "resolved drop-in removed after a failed restart"
+    rm -r /etc/systemd/system/numa.service.d
+    reset_state
 
     # Without resolved, install rewrites resolv.conf, so the rollback restores it.
     # Masked: starting dnsmasq would bring resolved back otherwise.

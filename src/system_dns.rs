@@ -1870,20 +1870,19 @@ fn install_service_linux(skip_system_dns: bool) -> Result<(), String> {
 
     // restart, not start: on re-install the service is already running
     // the previous binary; restart picks up the new one.
-    run_systemctl(&["restart", "numa"])?;
-
-    if !answers_within(api, 20) {
-        if let Err(e) = remove_service_linux(!skip_system_dns) {
-            eprintln!("  warning: {}", e);
+    let failure = match run_systemctl(&["restart", "numa"]) {
+        Err(e) => Some(e),
+        Ok(()) => {
+            (!answers_within(api, 20)).then(|| format!("nothing answered on {api} within 10s"))
         }
-        let dns = if skip_system_dns {
-            ""
-        } else {
-            " and your DNS settings restored"
+    };
+    if let Some(why) = failure {
+        let undo = match remove_service_linux(!skip_system_dns) {
+            Ok(()) => "The service was removed.".to_string(),
+            Err(e) => format!("Removing the service failed too ({e})."),
         };
         return Err(format!(
-            "numa did not start: nothing answered on {api} within 10s.\n\n  \
-             The service was removed{dns}. See why:\n\n    journalctl -u numa -e"
+            "numa did not start: {why}.\n\n  {undo} See why:\n\n    journalctl -u numa -e"
         ));
     }
 
