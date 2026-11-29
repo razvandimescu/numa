@@ -18,8 +18,8 @@
 #      on 127.0.0.53 again.
 #   F. A fresh install waits for systemd to set up the StateDirectory
 #      before writing numa.toml into it.
-#   G. Install rolls back when numa never starts and refuses while a numa
-#      started by hand holds the API port (issue #299).
+#   G. Install rolls back when numa never starts, even while another program
+#      holds its API port and keeps a numa whose API port is taken (#299).
 #
 # First run is slow (~5-10 min): image pull + apt + cold cargo build.
 # Subsequent runs reuse cached docker volumes for cargo + target (~30s).
@@ -332,10 +332,10 @@ if [ "${NUMA_INSIDE:-}" = "1" ]; then
     rm -rf /var/lib/private
     "$NUMA" install --no-system-dns >/tmp/installF.log 2>&1 || { fail "install failed"; tail -20 /tmp/installF.log; }
     unit_type=$(systemctl show -p Type --value numa)
-    if [ "$unit_type" = exec ]; then
-        pass "numa.service is Type=exec"
+    if [ "$unit_type" = notify ]; then
+        pass "numa.service is Type=notify"
     else
-        fail "numa.service is Type=$unit_type: systemctl returns before the StateDirectory exists"
+        fail "numa.service is Type=$unit_type: systemctl returns before numa serves DNS"
     fi
     sleep 1
     if systemctl is-active --quiet numa; then
@@ -408,21 +408,23 @@ if [ "${NUMA_INSIDE:-}" = "1" ]; then
     reset_state
     systemctl unmask systemd-resolved >/dev/null 2>&1
 
-    printf '[server]\nbind_addr = ["127.0.0.1:5354"]\n' > /tmp/by-hand.toml
-    "$NUMA" /tmp/by-hand.toml >/tmp/by-hand.log 2>&1 &
-    by_hand=$!
-    for _ in $(seq 1 20); do
-        curl -fs http://127.0.0.1:5380/health >/dev/null && break
-        sleep 0.5
-    done
-    if "$NUMA" install >/tmp/installG4.log 2>&1; then
-        fail "install reported success while a numa started by hand holds the API port"
-    else
-        pass "install refuses while a numa started by hand holds the API port"
-    fi
-    [ -e /etc/systemd/system/numa.service ] && fail "unit file written" || pass "no unit file written"
-    kill "$by_hand"
-    wait "$by_hand" 2>/dev/null
+    "$NUMA" install >/tmp/installG4-full.log 2>&1 || { fail "install failed"; tail -20 /tmp/installG4-full.log; }
+    printf '[server]\napi_port = 5381\nallow_from = ["bogus"]\n' > /var/lib/numa/numa.toml
+    dnsmasq -C /dev/null --port=5381 --listen-address=127.0.0.1 --bind-interfaces \
+        --no-resolv --no-hosts --pid-file=/run/dnsmasq-api.pid
+    "$NUMA" install >/tmp/installG4.log 2>&1 \
+        && fail "install reported success while another program answers on numa's API port" \
+        || pass "install fails while another program answers on numa's API port"
+    kill "$(cat /run/dnsmasq-api.pid)"
+    reset_state
+
+    dnsmasq -C /dev/null --port=5380 --listen-address=127.0.0.1 --bind-interfaces \
+        --no-resolv --no-hosts --pid-file=/run/dnsmasq-api.pid
+    "$NUMA" install >/tmp/installG5.log 2>&1 \
+        && pass "install succeeds while another program holds numa's API port" \
+        || fail "install failed while only numa's API port is taken" "$(tail -5 /tmp/installG5.log)"
+    assert_dns_works
+    kill "$(cat /run/dnsmasq-api.pid)"
     reset_state
 
     echo

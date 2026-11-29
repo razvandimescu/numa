@@ -1498,26 +1498,6 @@ fn replace_exe_path(service: &str) -> Result<String, String> {
     Ok(service.replace("{{exe_path}}", &exe_path.to_string_lossy()))
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn daemon_api_addr() -> SocketAddr {
-    let config_path = crate::data_dir().join("numa.toml");
-    let server = crate::config::load_config(&config_path.to_string_lossy())
-        .map(|load| load.config.server)
-        .unwrap_or_default();
-    crate::config_cli::probe_addr(&server)
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn answers_within(addr: SocketAddr, attempts: u32) -> bool {
-    let half_second = std::time::Duration::from_millis(500);
-    (0..attempts).any(|i| {
-        if i > 0 {
-            std::thread::sleep(half_second);
-        }
-        std::net::TcpStream::connect_timeout(&addr, half_second).is_ok()
-    })
-}
-
 #[cfg(target_os = "macos")]
 fn install_service_macos(skip_system_dns: bool) -> Result<(), String> {
     // Create log directory
@@ -1547,7 +1527,13 @@ fn install_service_macos(skip_system_dns: bool) -> Result<(), String> {
     )?;
 
     // Wait for numa to be ready before redirecting DNS
-    if !answers_within(daemon_api_addr(), 10) {
+    let api_up = (0..10).any(|i| {
+        if i > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        std::net::TcpStream::connect(("127.0.0.1", crate::config::DEFAULT_API_PORT)).is_ok()
+    });
+    if !api_up {
         // Service failed to start — don't redirect DNS to a dead endpoint
         let _ = Command::new("launchctl")
             .args(["bootout", "system", PLIST_DEST])
@@ -1849,15 +1835,6 @@ fn install_service_binary_linux() -> Result<std::path::PathBuf, String> {
 
 #[cfg(target_os = "linux")]
 fn install_service_linux(skip_system_dns: bool) -> Result<(), String> {
-    let api = daemon_api_addr();
-    if !command_succeeds(Command::new("systemctl").args(["is-active", "--quiet", "numa"]))
-        && answers_within(api, 1)
-    {
-        return Err(format!(
-            "something already answers on {api}, where numa's API listens (a numa \
-             started by hand?).\n\n  Stop it, then run install again. Nothing was changed."
-        ));
-    }
     let exe = install_service_binary_linux()?;
     let unit = include_str!("../numa.service").replace("{{exe_path}}", &exe.to_string_lossy());
     std::fs::write(SYSTEMD_UNIT, unit)
@@ -1875,13 +1852,7 @@ fn install_service_linux(skip_system_dns: bool) -> Result<(), String> {
 
     // restart, not start: on re-install the service is already running
     // the previous binary; restart picks up the new one.
-    let failure = match run_systemctl(&["restart", "numa"]) {
-        Err(e) => Some(e),
-        Ok(()) => {
-            (!answers_within(api, 20)).then(|| format!("nothing answered on {api} within 10s"))
-        }
-    };
-    if let Some(why) = failure {
+    if let Err(why) = run_systemctl(&["restart", "numa"]) {
         let undo = match remove_service_linux(numa_owns_system_dns_linux()) {
             Ok(()) => "The service was removed.".to_string(),
             Err(e) => format!("Removing the service failed too ({e})."),

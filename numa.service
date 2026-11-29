@@ -4,9 +4,10 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-# exec, not simple: systemctl returns only once StateDirectory is set up,
-# and install writes numa.toml into it right after.
-Type=exec
+# notify: systemctl start/restart returns only once numa serves DNS, so
+# install sees a numa that never starts and StateDirectory exists by then.
+Type=notify
+TimeoutStartSec=30
 ExecStart={{exe_path}}
 Restart=always
 RestartSec=2
