@@ -2,7 +2,7 @@
 #
 # Systemd service install verification for the DynamicUser-based Linux
 # service unit. Stands up a privileged ubuntu:24.04 container with systemd
-# as PID 1, builds numa inside, runs six scenarios that CI does not:
+# as PID 1, builds numa inside, runs seven scenarios that CI does not:
 #
 #   A. Fresh install — every advertised port is not just bound but
 #      functional (DNS resolves on :53, TLS handshake validates against
@@ -16,7 +16,9 @@
 #      nameserver as its upstream after install rewrites resolv.conf.
 #   E. Uninstall gives port 53 back to systemd-resolved: its stub listens
 #      on 127.0.0.53 again.
-#   F. Install rolls back when numa never starts and refuses while a numa
+#   F. A fresh install waits for systemd to set up the StateDirectory
+#      before writing numa.toml into it.
+#   G. Install rolls back when numa never starts and refuses while a numa
 #      started by hand holds the API port (issue #299).
 #
 # First run is slow (~5-10 min): image pull + apt + cold cargo build.
@@ -289,6 +291,21 @@ if [ "${NUMA_INSIDE:-}" = "1" ]; then
     # :53 then, resolved turns its stub off for good and a stock Ubuntu
     # resolv.conf (nameserver 127.0.0.53) is left with no DNS.
     printf "\n=== Scenario E: uninstall gives port 53 back to systemd-resolved ===\n"
+    systemctl reset-failed systemd-resolved 2>/dev/null || true
+    systemctl restart systemd-resolved
+    "$NUMA" install >/tmp/installE1.log 2>&1 || { fail "install failed"; tail -20 /tmp/installE1.log; }
+    mkdir -p /etc/systemd/system/systemd-resolved.service.d
+    printf '[Service]\nExecStartPre=/bin/false\n' > /etc/systemd/system/systemd-resolved.service.d/fail.conf
+    systemctl daemon-reload
+    "$NUMA" uninstall >/tmp/uninstallE1.log 2>&1
+    if grep -q "DNS restored" /tmp/uninstallE1.log; then
+        fail "uninstall says DNS restored while systemd-resolved is down"
+    elif grep -q "failed to restore system DNS: systemctl restart systemd-resolved" /tmp/uninstallE1.log; then
+        pass "uninstall warns when systemd-resolved does not come back"
+    else
+        fail "uninstall says nothing about DNS" "$(tail -5 /tmp/uninstallE1.log)"
+    fi
+    rm -r /etc/systemd/system/systemd-resolved.service.d
     reset_state
     # Installs and uninstalls restart resolved too, so clear its start limit.
     systemctl reset-failed systemd-resolved 2>/dev/null || true
@@ -308,19 +325,40 @@ if [ "${NUMA_INSIDE:-}" = "1" ]; then
     reset_state
 
     # ---- Scenario F ----
-    printf "\n=== Scenario F: an install whose daemon never starts rolls back ===\n"
+    printf "\n=== Scenario F: a fresh install waits for the StateDirectory setup ===\n"
+    systemctl stop systemd-resolved 2>/dev/null || true
+    reset_state
+    # A cold machine: no DynamicUser service has kept state yet.
+    rm -rf /var/lib/private
+    "$NUMA" install --no-system-dns >/tmp/installF.log 2>&1 || { fail "install failed"; tail -20 /tmp/installF.log; }
+    unit_type=$(systemctl show -p Type --value numa)
+    if [ "$unit_type" = exec ]; then
+        pass "numa.service is Type=exec"
+    else
+        fail "numa.service is Type=$unit_type: systemctl returns before the StateDirectory exists"
+    fi
+    sleep 1
+    if systemctl is-active --quiet numa; then
+        pass "numa came up after a fresh install"
+    else
+        fail "numa is down after a fresh install (exit status $(systemctl show -p ExecMainStatus --value numa))"
+    fi
+    reset_state
+
+    # ---- Scenario G ----
+    printf "\n=== Scenario G: an install whose daemon never starts rolls back ===\n"
     reset_state
     systemctl reset-failed systemd-resolved 2>/dev/null || true
     systemctl restart systemd-resolved
     ip addr add 10.99.0.1/32 dev lo
     dnsmasq -C /dev/null --listen-address=10.99.0.1 --bind-interfaces \
         --no-resolv --no-hosts --pid-file=/run/dnsmasq-bridge.pid
-    if "$NUMA" install >/tmp/installF.log 2>&1; then
+    if "$NUMA" install >/tmp/installG.log 2>&1; then
         fail "install reported success while dnsmasq holds 10.99.0.1:53"
-    elif grep -q "numa did not start" /tmp/installF.log; then
+    elif grep -q "numa did not start" /tmp/installG.log; then
         pass "install fails and says numa did not start"
     else
-        fail "install failed without saying why" "$(tail -5 /tmp/installF.log)"
+        fail "install failed without saying why" "$(tail -5 /tmp/installG.log)"
     fi
     [ -e /etc/systemd/system/numa.service ] && fail "unit file left behind" || pass "unit file removed"
     [ -e /etc/systemd/resolved.conf.d/numa.conf ] && fail "resolved drop-in left behind" || pass "resolved drop-in removed"
@@ -334,7 +372,7 @@ if [ "${NUMA_INSIDE:-}" = "1" ]; then
 
     mkdir -p /etc/systemd/system/numa.service.d
     printf '[Service]\nExecStartPre=/bin/false\n' > /etc/systemd/system/numa.service.d/fail.conf
-    "$NUMA" install >/tmp/installF-restart.log 2>&1 && fail "install reported success while systemctl restart fails"
+    "$NUMA" install >/tmp/installG-restart.log 2>&1 && fail "install reported success while systemctl restart fails"
     [ -e /etc/systemd/system/numa.service ] && fail "unit file left behind after a failed restart" || pass "unit file removed after a failed restart"
     [ -e /etc/systemd/resolved.conf.d/numa.conf ] && fail "resolved drop-in left behind after a failed restart" || pass "resolved drop-in removed after a failed restart"
     rm -r /etc/systemd/system/numa.service.d
@@ -345,20 +383,20 @@ if [ "${NUMA_INSIDE:-}" = "1" ]; then
     systemctl mask systemd-resolved >/dev/null 2>&1
     resolv_before=$(cat /etc/resolv.conf)
     systemctl start dnsmasq.service
-    if "$NUMA" install >/tmp/installF2.log 2>&1; then
+    if "$NUMA" install >/tmp/installG2.log 2>&1; then
         fail "install reported success while dnsmasq holds :53"
     else
         pass "install fails while dnsmasq holds :53"
     fi
-    grep -q 'Set /etc/resolv.conf' /tmp/installF2.log \
-        || fail "setup: install did not rewrite resolv.conf" "$(tail -5 /tmp/installF2.log)"
+    grep -q 'Set /etc/resolv.conf' /tmp/installG2.log \
+        || fail "setup: install did not rewrite resolv.conf" "$(tail -5 /tmp/installG2.log)"
     if [ "$(cat /etc/resolv.conf)" = "$resolv_before" ]; then
         pass "/etc/resolv.conf restored"
     else
         fail "/etc/resolv.conf not restored: $(tr '\n' ' ' < /etc/resolv.conf)"
     fi
     systemctl stop dnsmasq.service
-    "$NUMA" install >/tmp/installF3.log 2>&1 || { fail "install failed after freeing :53"; tail -20 /tmp/installF3.log; }
+    "$NUMA" install >/tmp/installG3.log 2>&1 || { fail "install failed after freeing :53"; tail -20 /tmp/installG3.log; }
     wait_active || true
     assert_dns_works
     reset_state
@@ -371,7 +409,7 @@ if [ "${NUMA_INSIDE:-}" = "1" ]; then
         curl -fs http://127.0.0.1:5380/health >/dev/null && break
         sleep 0.5
     done
-    if "$NUMA" install >/tmp/installF4.log 2>&1; then
+    if "$NUMA" install >/tmp/installG4.log 2>&1; then
         fail "install reported success while a numa started by hand holds the API port"
     else
         pass "install refuses while a numa started by hand holds the API port"
