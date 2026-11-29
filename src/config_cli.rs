@@ -193,7 +193,7 @@ where
     }
 }
 
-fn probe_addr(server: &ServerConfig) -> SocketAddr {
+pub(crate) fn probe_addr(server: &ServerConfig) -> SocketAddr {
     let ip = match server.api_bind_addr.parse::<IpAddr>() {
         Ok(IpAddr::V4(ip)) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
         Ok(IpAddr::V6(ip)) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),

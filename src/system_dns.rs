@@ -1498,6 +1498,27 @@ fn replace_exe_path(service: &str) -> Result<String, String> {
     Ok(service.replace("{{exe_path}}", &exe_path.to_string_lossy()))
 }
 
+/// Where the service's API listens, per the config the daemon reads.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn daemon_api_addr() -> SocketAddr {
+    let config_path = crate::data_dir().join("numa.toml");
+    let server = crate::config::load_config(&config_path.to_string_lossy())
+        .map(|load| load.config.server)
+        .unwrap_or_default();
+    crate::config_cli::probe_addr(&server)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn answers_within(addr: SocketAddr, attempts: u32) -> bool {
+    let half_second = std::time::Duration::from_millis(500);
+    (0..attempts).any(|i| {
+        if i > 0 {
+            std::thread::sleep(half_second);
+        }
+        std::net::TcpStream::connect_timeout(&addr, half_second).is_ok()
+    })
+}
+
 #[cfg(target_os = "macos")]
 fn install_service_macos(skip_system_dns: bool) -> Result<(), String> {
     // Create log directory
@@ -1527,13 +1548,7 @@ fn install_service_macos(skip_system_dns: bool) -> Result<(), String> {
     )?;
 
     // Wait for numa to be ready before redirecting DNS
-    let api_up = (0..10).any(|i| {
-        if i > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
-        std::net::TcpStream::connect(("127.0.0.1", crate::config::DEFAULT_API_PORT)).is_ok()
-    });
-    if !api_up {
+    if !answers_within(daemon_api_addr(), 10) {
         // Service failed to start — don't redirect DNS to a dead endpoint
         let _ = Command::new("launchctl")
             .args(["bootout", "system", PLIST_DEST])
@@ -1828,6 +1843,16 @@ fn install_service_binary_linux() -> Result<std::path::PathBuf, String> {
 
 #[cfg(target_os = "linux")]
 fn install_service_linux(skip_system_dns: bool) -> Result<(), String> {
+    let api = daemon_api_addr();
+    // Whatever answers there before the service runs would pass for it below.
+    if !command_succeeds(Command::new("systemctl").args(["is-active", "--quiet", "numa"]))
+        && answers_within(api, 1)
+    {
+        return Err(format!(
+            "something already answers on {api}, where numa's API listens (a numa \
+             started by hand?).\n\n  Stop it, then run install again. Nothing was changed."
+        ));
+    }
     let exe = install_service_binary_linux()?;
     let unit = include_str!("../numa.service").replace("{{exe_path}}", &exe.to_string_lossy());
     std::fs::write(SYSTEMD_UNIT, unit)
@@ -1847,6 +1872,21 @@ fn install_service_linux(skip_system_dns: bool) -> Result<(), String> {
     // the previous binary; restart picks up the new one.
     run_systemctl(&["restart", "numa"])?;
 
+    if !answers_within(api, 20) {
+        if let Err(e) = remove_service_linux(!skip_system_dns) {
+            eprintln!("  warning: {}", e);
+        }
+        let dns = if skip_system_dns {
+            ""
+        } else {
+            " and your DNS settings restored"
+        };
+        return Err(format!(
+            "numa did not start: nothing answered on {api} within 10s.\n\n  \
+             The service was removed{dns}. See why:\n\n    journalctl -u numa -e"
+        ));
+    }
+
     eprintln!("  Service installed and started (auto-starts on boot, restarts if killed)");
     eprintln!("  Logs: journalctl -u numa -f");
     Ok(())
@@ -1854,13 +1894,23 @@ fn install_service_linux(skip_system_dns: bool) -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 fn uninstall_service_linux() -> Result<(), String> {
+    remove_service_linux(true)?;
+    eprintln!("  Service uninstalled. Numa will no longer auto-start.\n");
+    Ok(())
+}
+
+/// `restore_dns` undoes what `install_linux` changed.
+#[cfg(target_os = "linux")]
+fn remove_service_linux(restore_dns: bool) -> Result<(), String> {
     // Stop numa first: resolved restarts into its stub on 127.0.0.53:53 and
     // turns the stub off for good if the port is still taken.
     if let Err(e) = run_systemctl(&["stop", "numa"]) {
         eprintln!("  warning: {}", e);
     }
-    if let Err(e) = uninstall_linux() {
-        eprintln!("  warning: failed to restore system DNS: {}", e);
+    if restore_dns {
+        if let Err(e) = uninstall_linux() {
+            eprintln!("  warning: failed to restore system DNS: {}", e);
+        }
     }
 
     if let Err(e) = run_systemctl(&["disable", "numa"]) {
@@ -1873,8 +1923,6 @@ fn uninstall_service_linux() -> Result<(), String> {
         }
     }
     let _ = run_systemctl(&["daemon-reload"]);
-
-    eprintln!("  Service uninstalled. Numa will no longer auto-start.\n");
     Ok(())
 }
 

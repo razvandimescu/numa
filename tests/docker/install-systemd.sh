@@ -2,7 +2,7 @@
 #
 # Systemd service install verification for the DynamicUser-based Linux
 # service unit. Stands up a privileged ubuntu:24.04 container with systemd
-# as PID 1, builds numa inside, runs five scenarios that CI does not:
+# as PID 1, builds numa inside, runs six scenarios that CI does not:
 #
 #   A. Fresh install — every advertised port is not just bound but
 #      functional (DNS resolves on :53, TLS handshake validates against
@@ -15,6 +15,10 @@
 #      nameserver as its upstream after install rewrites resolv.conf.
 #   E. Uninstall gives port 53 back to systemd-resolved: its stub listens
 #      on 127.0.0.53 again.
+#   F. With dnsmasq holding :53, install rolls back instead of printing
+#      "Numa is live" over a crashloop, restores DNS and works once the
+#      port is free. It refuses while a numa started by hand holds the API
+#      port (issue #299).
 #
 # First run is slow (~5-10 min): image pull + apt + cold cargo build.
 # Subsequent runs reuse cached docker volumes for cargo + target (~30s).
@@ -298,6 +302,77 @@ if [ "${NUMA_INSIDE:-}" = "1" ]; then
     fi
     reset_state
 
+    # ---- Scenario F ----
+    # Issue #299: with another resolver on :53 numa can only crashloop.
+    printf "\n=== Scenario F: an install whose daemon never starts rolls back ===\n"
+    reset_state
+    systemctl reset-failed systemd-resolved 2>/dev/null || true
+    systemctl restart systemd-resolved
+    # Beside resolved's stub, a dnsmasq on one bridge address, as libvirt and
+    # LXD run it. Install frees the stub only, so numa cannot bind 0.0.0.0:53.
+    ip addr add 10.99.0.1/32 dev lo
+    dnsmasq -C /dev/null --listen-address=10.99.0.1 --bind-interfaces \
+        --no-resolv --no-hosts --pid-file=/run/dnsmasq-bridge.pid
+    if "$NUMA" install >/tmp/installF.log 2>&1; then
+        fail "install reported success while dnsmasq holds 10.99.0.1:53"
+    elif grep -q "numa did not start" /tmp/installF.log; then
+        pass "install fails and says numa did not start"
+    else
+        fail "install failed without saying why" "$(tail -5 /tmp/installF.log)"
+    fi
+    [ -e /etc/systemd/system/numa.service ] && fail "unit file left behind" || pass "unit file removed"
+    [ -e /etc/systemd/resolved.conf.d/numa.conf ] && fail "resolved drop-in left behind" || pass "resolved drop-in removed"
+    if ss -lnup 'sport = :53' | grep -q '127\.0\.0\.53'; then
+        pass "resolved's stub is back"
+    else
+        fail "resolved's stub is off after the rollback"
+    fi
+    kill "$(cat /run/dnsmasq-bridge.pid)"
+    ip addr del 10.99.0.1/32 dev lo
+
+    # Without resolved, install rewrites resolv.conf, so the rollback restores it.
+    # Masked: starting dnsmasq would bring resolved back otherwise.
+    systemctl stop systemd-resolved
+    systemctl mask systemd-resolved >/dev/null 2>&1
+    resolv_before=$(cat /etc/resolv.conf)
+    systemctl start dnsmasq.service
+    if "$NUMA" install >/tmp/installF2.log 2>&1; then
+        fail "install reported success while dnsmasq holds :53"
+    else
+        pass "install fails while dnsmasq holds :53"
+    fi
+    grep -q 'Set /etc/resolv.conf' /tmp/installF2.log \
+        || fail "setup: install did not rewrite resolv.conf" "$(tail -5 /tmp/installF2.log)"
+    if [ "$(cat /etc/resolv.conf)" = "$resolv_before" ]; then
+        pass "/etc/resolv.conf restored"
+    else
+        fail "/etc/resolv.conf not restored: $(tr '\n' ' ' < /etc/resolv.conf)"
+    fi
+    systemctl stop dnsmasq.service
+    "$NUMA" install >/tmp/installF3.log 2>&1 || { fail "install failed after freeing :53"; tail -20 /tmp/installF3.log; }
+    wait_active || true
+    assert_dns_works
+    reset_state
+    systemctl unmask systemd-resolved >/dev/null 2>&1
+
+    # A numa started by hand would answer the readiness check for the service.
+    printf '[server]\nbind_addr = ["127.0.0.1:5354"]\n' > /tmp/by-hand.toml
+    "$NUMA" /tmp/by-hand.toml >/tmp/by-hand.log 2>&1 &
+    by_hand=$!
+    for _ in $(seq 1 20); do
+        curl -fs http://127.0.0.1:5380/health >/dev/null && break
+        sleep 0.5
+    done
+    if "$NUMA" install >/tmp/installF4.log 2>&1; then
+        fail "install reported success while a numa started by hand holds the API port"
+    else
+        pass "install refuses while a numa started by hand holds the API port"
+    fi
+    [ -e /etc/systemd/system/numa.service ] && fail "unit file written" || pass "no unit file written"
+    kill "$by_hand"
+    wait "$by_hand" 2>/dev/null
+    reset_state
+
     echo
     if [ "$FAIL" -eq 0 ]; then
         printf "${GREEN}── all scenarios passed ──${RESET}\n"
@@ -326,12 +401,13 @@ RUN apt-get update -qq && apt-get install -y -qq \
       systemd systemd-sysv systemd-resolved \
       ca-certificates curl build-essential \
       pkg-config libssl-dev cmake make perl \
-      dnsutils iproute2 openssl \
+      dnsutils iproute2 openssl dnsmasq \
     && rm -rf /var/lib/apt/lists/* \
     && for u in dev-hugepages.mount sys-fs-fuse-connections.mount \
                 systemd-logind.service getty.target console-getty.service; do \
          systemctl mask $u; \
-       done
+       done \
+    && systemctl disable dnsmasq.service
 STOPSIGNAL SIGRTMIN+3
 CMD ["/lib/systemd/systemd"]
 DOCKERFILE
