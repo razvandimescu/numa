@@ -1498,7 +1498,6 @@ fn replace_exe_path(service: &str) -> Result<String, String> {
     Ok(service.replace("{{exe_path}}", &exe_path.to_string_lossy()))
 }
 
-/// Where the service's API listens, per the config the daemon reads.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn daemon_api_addr() -> SocketAddr {
     let config_path = crate::data_dir().join("numa.toml");
@@ -1844,7 +1843,6 @@ fn install_service_binary_linux() -> Result<std::path::PathBuf, String> {
 #[cfg(target_os = "linux")]
 fn install_service_linux(skip_system_dns: bool) -> Result<(), String> {
     let api = daemon_api_addr();
-    // Whatever answers there before the service runs would pass for it below.
     if !command_succeeds(Command::new("systemctl").args(["is-active", "--quiet", "numa"]))
         && answers_within(api, 1)
     {
@@ -1898,7 +1896,6 @@ fn uninstall_service_linux() -> Result<(), String> {
     Ok(())
 }
 
-/// `restore_dns` undoes what `install_linux` changed.
 #[cfg(target_os = "linux")]
 fn remove_service_linux(restore_dns: bool) -> Result<(), String> {
     // Stop numa first: resolved restarts into its stub on 127.0.0.53:53 and

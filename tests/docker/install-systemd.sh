@@ -15,10 +15,8 @@
 #      nameserver as its upstream after install rewrites resolv.conf.
 #   E. Uninstall gives port 53 back to systemd-resolved: its stub listens
 #      on 127.0.0.53 again.
-#   F. When the daemon cannot start (dnsmasq holds :53, or systemctl restart
-#      fails), install rolls back instead of printing "Numa is live" over a
-#      crashloop, restores DNS and works once the port is free. It refuses
-#      while a numa started by hand holds the API port (issue #299).
+#   F. Install rolls back when numa never starts and refuses while a numa
+#      started by hand holds the API port (issue #299).
 #
 # First run is slow (~5-10 min): image pull + apt + cold cargo build.
 # Subsequent runs reuse cached docker volumes for cargo + target (~30s).
@@ -303,13 +301,10 @@ if [ "${NUMA_INSIDE:-}" = "1" ]; then
     reset_state
 
     # ---- Scenario F ----
-    # Issue #299: with another resolver on :53 numa can only crashloop.
     printf "\n=== Scenario F: an install whose daemon never starts rolls back ===\n"
     reset_state
     systemctl reset-failed systemd-resolved 2>/dev/null || true
     systemctl restart systemd-resolved
-    # Beside resolved's stub, a dnsmasq on one bridge address, as libvirt and
-    # LXD run it. Install frees the stub only, so numa cannot bind 0.0.0.0:53.
     ip addr add 10.99.0.1/32 dev lo
     dnsmasq -C /dev/null --listen-address=10.99.0.1 --bind-interfaces \
         --no-resolv --no-hosts --pid-file=/run/dnsmasq-bridge.pid
@@ -330,7 +325,6 @@ if [ "${NUMA_INSIDE:-}" = "1" ]; then
     kill "$(cat /run/dnsmasq-bridge.pid)"
     ip addr del 10.99.0.1/32 dev lo
 
-    # A restart that fails outright (226/NAMESPACE, start limit) rolls back too.
     mkdir -p /etc/systemd/system/numa.service.d
     printf '[Service]\nExecStartPre=/bin/false\n' > /etc/systemd/system/numa.service.d/fail.conf
     "$NUMA" install >/tmp/installF-restart.log 2>&1 && fail "install reported success while systemctl restart fails"
@@ -339,7 +333,6 @@ if [ "${NUMA_INSIDE:-}" = "1" ]; then
     rm -r /etc/systemd/system/numa.service.d
     reset_state
 
-    # Without resolved, install rewrites resolv.conf, so the rollback restores it.
     # Masked: starting dnsmasq would bring resolved back otherwise.
     systemctl stop systemd-resolved
     systemctl mask systemd-resolved >/dev/null 2>&1
@@ -364,7 +357,6 @@ if [ "${NUMA_INSIDE:-}" = "1" ]; then
     reset_state
     systemctl unmask systemd-resolved >/dev/null 2>&1
 
-    # A numa started by hand would answer the readiness check for the service.
     printf '[server]\nbind_addr = ["127.0.0.1:5354"]\n' > /tmp/by-hand.toml
     "$NUMA" /tmp/by-hand.toml >/tmp/by-hand.log 2>&1 &
     by_hand=$!
