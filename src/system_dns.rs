@@ -1734,7 +1734,7 @@ fn uninstall_linux() -> Result<(), String> {
     if drop_in.exists() {
         std::fs::remove_file(drop_in)
             .map_err(|e| format!("failed to remove {}: {}", drop_in.display(), e))?;
-        let _ = run_systemctl(&["restart", "systemd-resolved"]);
+        run_systemctl(&["restart", "systemd-resolved"])?;
         eprintln!("  Removed systemd-resolved drop-in. DNS restored.\n");
         return Ok(());
     }
