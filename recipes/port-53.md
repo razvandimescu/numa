@@ -33,7 +33,7 @@ grep -r '^dns=' /etc/NetworkManager/    # dns=dnsmasq means NetworkManager owns 
 Then:
 
 ```bash
-sudo tee /etc/NetworkManager/conf.d/00-numa.conf >/dev/null <<'EOF'
+sudo tee /etc/NetworkManager/conf.d/zz-numa.conf >/dev/null <<'EOF'
 [main]
 dns=none
 EOF
@@ -42,13 +42,9 @@ sudo systemctl restart NetworkManager
 sudo numa install
 ```
 
-`dns=none` stops NetworkManager from spawning dnsmasq and from managing `/etc/resolv.conf`, leaving `numa install` free to point it at 127.0.0.1. To keep NetworkManager in charge of resolv.conf instead, use `dns=default` and pin the connection's DNS so DHCP does not overwrite it:
+`dns=none` stops NetworkManager from spawning dnsmasq and from managing `/etc/resolv.conf`, leaving `numa install` free to point it at 127.0.0.1. The `zz-` prefix makes NetworkManager read this file after any other conf.d file that sets `dns=`.
 
-```bash
-nmcli con mod "<connection>" ipv4.dns 127.0.0.1 ipv4.ignore-auto-dns yes
-```
-
-To undo: `sudo rm /etc/NetworkManager/conf.d/00-numa.conf && sudo systemctl restart NetworkManager`.
+To undo: `sudo numa uninstall`, then `sudo rm /etc/NetworkManager/conf.d/zz-numa.conf && sudo systemctl restart NetworkManager`.
 
 ## unbound, named, pihole-FTL
 
