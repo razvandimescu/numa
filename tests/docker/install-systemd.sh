@@ -370,11 +370,17 @@ if [ "${NUMA_INSIDE:-}" = "1" ]; then
     kill "$(cat /run/dnsmasq-bridge.pid)"
     ip addr del 10.99.0.1/32 dev lo
 
+    "$NUMA" install >/tmp/installG-full.log 2>&1 || { fail "install failed"; tail -20 /tmp/installG-full.log; }
     mkdir -p /etc/systemd/system/numa.service.d
     printf '[Service]\nExecStartPre=/bin/false\n' > /etc/systemd/system/numa.service.d/fail.conf
-    "$NUMA" install >/tmp/installG-restart.log 2>&1 && fail "install reported success while systemctl restart fails"
+    "$NUMA" install --no-system-dns >/tmp/installG-restart.log 2>&1 && fail "install reported success while systemctl restart fails"
     [ -e /etc/systemd/system/numa.service ] && fail "unit file left behind after a failed restart" || pass "unit file removed after a failed restart"
-    [ -e /etc/systemd/resolved.conf.d/numa.conf ] && fail "resolved drop-in left behind after a failed restart" || pass "resolved drop-in removed after a failed restart"
+    [ -e /etc/systemd/resolved.conf.d/numa.conf ] && fail "a failed --no-system-dns reinstall left the resolved drop-in" || pass "a failed --no-system-dns reinstall removed the resolved drop-in"
+    if ss -lnup 'sport = :53' | grep -q '127\.0\.0\.53'; then
+        pass "resolved's stub is back after a failed --no-system-dns reinstall"
+    else
+        fail "resolved's stub is off after a failed --no-system-dns reinstall"
+    fi
     rm -r /etc/systemd/system/numa.service.d
     reset_state
 
