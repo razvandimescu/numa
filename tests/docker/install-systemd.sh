@@ -289,7 +289,7 @@ if [ "${NUMA_INSIDE:-}" = "1" ]; then
     "$NUMA" uninstall >/tmp/uninstallE1.log 2>&1
     if grep -q "DNS restored" /tmp/uninstallE1.log; then
         fail "uninstall says DNS restored while systemd-resolved is down"
-    elif grep -q "failed to restore system DNS" /tmp/uninstallE1.log; then
+    elif grep -q "failed to restore system DNS: systemctl restart systemd-resolved" /tmp/uninstallE1.log; then
         pass "uninstall warns when systemd-resolved does not come back"
     else
         fail "uninstall says nothing about DNS" "$(tail -5 /tmp/uninstallE1.log)"
