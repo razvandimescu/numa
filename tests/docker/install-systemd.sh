@@ -280,6 +280,21 @@ if [ "${NUMA_INSIDE:-}" = "1" ]; then
     # :53 then, resolved turns its stub off for good and a stock Ubuntu
     # resolv.conf (nameserver 127.0.0.53) is left with no DNS.
     printf "\n=== Scenario E: uninstall gives port 53 back to systemd-resolved ===\n"
+    systemctl reset-failed systemd-resolved 2>/dev/null || true
+    systemctl restart systemd-resolved
+    "$NUMA" install >/tmp/installE1.log 2>&1 || { fail "install failed"; tail -20 /tmp/installE1.log; }
+    mkdir -p /etc/systemd/system/systemd-resolved.service.d
+    printf '[Service]\nExecStartPre=/bin/false\n' > /etc/systemd/system/systemd-resolved.service.d/fail.conf
+    systemctl daemon-reload
+    "$NUMA" uninstall >/tmp/uninstallE1.log 2>&1
+    if grep -q "DNS restored" /tmp/uninstallE1.log; then
+        fail "uninstall says DNS restored while systemd-resolved is down"
+    elif grep -q "failed to restore system DNS" /tmp/uninstallE1.log; then
+        pass "uninstall warns when systemd-resolved does not come back"
+    else
+        fail "uninstall says nothing about DNS" "$(tail -5 /tmp/uninstallE1.log)"
+    fi
+    rm -r /etc/systemd/system/systemd-resolved.service.d
     reset_state
     # Installs and uninstalls restart resolved too, so clear its start limit.
     systemctl reset-failed systemd-resolved 2>/dev/null || true
