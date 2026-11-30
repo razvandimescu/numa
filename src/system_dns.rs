@@ -175,7 +175,7 @@ const PORT53_RECIPE_URL: &str =
 #[cfg(target_os = "linux")]
 const WHO_OWNS_53: &str = "sudo ss -lnup 'sport = :53'";
 #[cfg(windows)]
-const WHO_OWNS_53: &str = "netstat -ano -p UDP | findstr :53";
+const WHO_OWNS_53: &str = r#"netstat -ano -p UDP | findstr /C:":53 ""#;
 #[cfg(not(any(target_os = "linux", windows)))]
 const WHO_OWNS_53: &str = "sudo lsof -nP -iUDP:53";
 
