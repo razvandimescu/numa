@@ -2,17 +2,24 @@
 #
 # Systemd service install verification for the DynamicUser-based Linux
 # service unit. Stands up a privileged ubuntu:24.04 container with systemd
-# as PID 1, builds numa inside, runs four scenarios that CI does not:
+# as PID 1, builds numa inside, runs seven scenarios that CI does not:
 #
 #   A. Fresh install — every advertised port is not just bound but
 #      functional (DNS resolves on :53, TLS handshake validates against
-#      numa's CA on :853/:443, HTTP responds on :80, API on :5380).
+#      numa's CA on :853/:443, HTTP responds on :80, API on :5380) and
+#      the system trust store accepts numa's certificate.
 #   B. Upgrade from pre-drop layout (root-owned /var/lib/numa) preserves
 #      the CA fingerprint — users' browser-installed CA trust survives.
 #   C. Install from a 0700 source directory stages the binary under
 #      /usr/local/bin/numa and the service starts from there.
 #   D. Without systemd-resolved, the service keeps the original resolv.conf
 #      nameserver as its upstream after install rewrites resolv.conf.
+#   E. Uninstall gives port 53 back to systemd-resolved: its stub listens
+#      on 127.0.0.53 again.
+#   F. A fresh install waits for systemd to set up the StateDirectory
+#      before writing numa.toml into it.
+#   G. Install rolls back when numa never starts, even while another program
+#      holds its API port and keeps a numa whose API port is taken (#299).
 #
 # First run is slow (~5-10 min): image pull + apt + cold cargo build.
 # Subsequent runs reuse cached docker volumes for cargo + target (~30s).
@@ -156,6 +163,12 @@ if [ "${NUMA_INSIDE:-}" = "1" ]; then
     assert_tls_handshake 443
     assert_http_responds
     assert_api_healthy
+    if openssl s_client -connect 127.0.0.1:443 -servername numa.numa \
+            -verify_return_error </dev/null >/dev/null 2>&1; then
+        pass "system trust store accepts numa's certificate on :443"
+    else
+        fail "system trust store rejects numa's certificate on :443" "$(grep 'trust CA' /tmp/installA.log)"
+    fi
 
     # ---- Scenario B ----
     # Pre-drop installs left /var/lib/numa as a plain root-owned tree.
@@ -273,6 +286,147 @@ if [ "${NUMA_INSIDE:-}" = "1" ]; then
     printf '%s\n' "$resolv_before" > /etc/resolv.conf
     systemctl unmask systemd-resolved >/dev/null 2>&1 || true
 
+    # ---- Scenario E ----
+    # Uninstall restarts resolved without numa's drop-in. If numa still holds
+    # :53 then, resolved turns its stub off for good and a stock Ubuntu
+    # resolv.conf (nameserver 127.0.0.53) is left with no DNS.
+    printf "\n=== Scenario E: uninstall gives port 53 back to systemd-resolved ===\n"
+    systemctl reset-failed systemd-resolved 2>/dev/null || true
+    systemctl restart systemd-resolved
+    "$NUMA" install >/tmp/installE1.log 2>&1 || { fail "install failed"; tail -20 /tmp/installE1.log; }
+    mkdir -p /etc/systemd/system/systemd-resolved.service.d
+    printf '[Service]\nExecStartPre=/bin/false\n' > /etc/systemd/system/systemd-resolved.service.d/fail.conf
+    systemctl daemon-reload
+    "$NUMA" uninstall >/tmp/uninstallE1.log 2>&1
+    if grep -q "DNS restored" /tmp/uninstallE1.log; then
+        fail "uninstall says DNS restored while systemd-resolved is down"
+    elif grep -q "failed to restore system DNS: systemctl restart systemd-resolved" /tmp/uninstallE1.log; then
+        pass "uninstall warns when systemd-resolved does not come back"
+    else
+        fail "uninstall says nothing about DNS" "$(tail -5 /tmp/uninstallE1.log)"
+    fi
+    rm -r /etc/systemd/system/systemd-resolved.service.d
+    reset_state
+    # Installs and uninstalls restart resolved too, so clear its start limit.
+    systemctl reset-failed systemd-resolved 2>/dev/null || true
+    systemctl restart systemd-resolved
+    ss -lnup 'sport = :53' | grep -q systemd-resolve \
+        || fail "setup: systemd-resolved stub is not on port 53" \
+                "$(systemctl status systemd-resolved --no-pager 2>&1 | tail -3)"
+    "$NUMA" install >/tmp/installE.log 2>&1 || { fail "install failed"; tail -20 /tmp/installE.log; }
+    wait_active || true
+    "$NUMA" uninstall >/tmp/uninstallE.log 2>&1 || { fail "uninstall failed"; tail -20 /tmp/uninstallE.log; }
+    if ss -lnup 'sport = :53' | grep -q '127\.0\.0\.53'; then
+        pass "resolved's stub listens on 127.0.0.53:53 after uninstall"
+    else
+        fail "resolved's stub is off after uninstall:" \
+             "$(journalctl -u systemd-resolved --no-pager | grep 'stub support' | tail -1)"
+    fi
+    reset_state
+
+    # ---- Scenario F ----
+    printf "\n=== Scenario F: a fresh install waits for the StateDirectory setup ===\n"
+    systemctl stop systemd-resolved 2>/dev/null || true
+    reset_state
+    # A cold machine: no DynamicUser service has kept state yet.
+    rm -rf /var/lib/private
+    "$NUMA" install --no-system-dns >/tmp/installF.log 2>&1 || { fail "install failed"; tail -20 /tmp/installF.log; }
+    unit_type=$(systemctl show -p Type --value numa)
+    if [ "$unit_type" = notify ]; then
+        pass "numa.service is Type=notify"
+    else
+        fail "numa.service is Type=$unit_type: systemctl returns before numa serves DNS"
+    fi
+    sleep 1
+    if systemctl is-active --quiet numa; then
+        pass "numa came up after a fresh install"
+    else
+        fail "numa is down after a fresh install (exit status $(systemctl show -p ExecMainStatus --value numa))"
+    fi
+    reset_state
+
+    # ---- Scenario G ----
+    printf "\n=== Scenario G: an install whose daemon never starts rolls back ===\n"
+    reset_state
+    systemctl reset-failed systemd-resolved 2>/dev/null || true
+    systemctl restart systemd-resolved
+    ip addr add 10.99.0.1/32 dev lo
+    dnsmasq -C /dev/null --listen-address=10.99.0.1 --bind-interfaces \
+        --no-resolv --no-hosts --pid-file=/run/dnsmasq-bridge.pid
+    if "$NUMA" install >/tmp/installG.log 2>&1; then
+        fail "install reported success while dnsmasq holds 10.99.0.1:53"
+    elif grep -q "numa did not start" /tmp/installG.log; then
+        pass "install fails and says numa did not start"
+    else
+        fail "install failed without saying why" "$(tail -5 /tmp/installG.log)"
+    fi
+    [ -e /etc/systemd/system/numa.service ] && fail "unit file left behind" || pass "unit file removed"
+    [ -e /etc/systemd/resolved.conf.d/numa.conf ] && fail "resolved drop-in left behind" || pass "resolved drop-in removed"
+    if ss -lnup 'sport = :53' | grep -q '127\.0\.0\.53'; then
+        pass "resolved's stub is back"
+    else
+        fail "resolved's stub is off after the rollback"
+    fi
+    kill "$(cat /run/dnsmasq-bridge.pid)"
+    ip addr del 10.99.0.1/32 dev lo
+
+    "$NUMA" install >/tmp/installG-full.log 2>&1 || { fail "install failed"; tail -20 /tmp/installG-full.log; }
+    mkdir -p /etc/systemd/system/numa.service.d
+    printf '[Service]\nExecStartPre=/bin/false\n' > /etc/systemd/system/numa.service.d/fail.conf
+    "$NUMA" install --no-system-dns >/tmp/installG-restart.log 2>&1 && fail "install reported success while systemctl restart fails"
+    [ -e /etc/systemd/system/numa.service ] && fail "unit file left behind after a failed restart" || pass "unit file removed after a failed restart"
+    [ -e /etc/systemd/resolved.conf.d/numa.conf ] && fail "a failed --no-system-dns reinstall left the resolved drop-in" || pass "a failed --no-system-dns reinstall removed the resolved drop-in"
+    if ss -lnup 'sport = :53' | grep -q '127\.0\.0\.53'; then
+        pass "resolved's stub is back after a failed --no-system-dns reinstall"
+    else
+        fail "resolved's stub is off after a failed --no-system-dns reinstall"
+    fi
+    rm -r /etc/systemd/system/numa.service.d
+    reset_state
+
+    # Masked: starting dnsmasq would bring resolved back otherwise.
+    systemctl stop systemd-resolved
+    systemctl mask systemd-resolved >/dev/null 2>&1
+    resolv_before=$(cat /etc/resolv.conf)
+    systemctl start dnsmasq.service
+    if "$NUMA" install >/tmp/installG2.log 2>&1; then
+        fail "install reported success while dnsmasq holds :53"
+    else
+        pass "install fails while dnsmasq holds :53"
+    fi
+    grep -q 'Set /etc/resolv.conf' /tmp/installG2.log \
+        || fail "setup: install did not rewrite resolv.conf" "$(tail -5 /tmp/installG2.log)"
+    if [ "$(cat /etc/resolv.conf)" = "$resolv_before" ]; then
+        pass "/etc/resolv.conf restored"
+    else
+        fail "/etc/resolv.conf not restored: $(tr '\n' ' ' < /etc/resolv.conf)"
+    fi
+    systemctl stop dnsmasq.service
+    "$NUMA" install >/tmp/installG3.log 2>&1 || { fail "install failed after freeing :53"; tail -20 /tmp/installG3.log; }
+    wait_active || true
+    assert_dns_works
+    reset_state
+    systemctl unmask systemd-resolved >/dev/null 2>&1
+
+    "$NUMA" install >/tmp/installG4-full.log 2>&1 || { fail "install failed"; tail -20 /tmp/installG4-full.log; }
+    printf '[server]\napi_port = 5381\nallow_from = ["bogus"]\n' > /var/lib/numa/numa.toml
+    dnsmasq -C /dev/null --port=5381 --listen-address=127.0.0.1 --bind-interfaces \
+        --no-resolv --no-hosts --pid-file=/run/dnsmasq-api.pid
+    "$NUMA" install >/tmp/installG4.log 2>&1 \
+        && fail "install reported success while another program answers on numa's API port" \
+        || pass "install fails while another program answers on numa's API port"
+    kill "$(cat /run/dnsmasq-api.pid)"
+    reset_state
+
+    dnsmasq -C /dev/null --port=5380 --listen-address=127.0.0.1 --bind-interfaces \
+        --no-resolv --no-hosts --pid-file=/run/dnsmasq-api.pid
+    "$NUMA" install >/tmp/installG5.log 2>&1 \
+        && pass "install succeeds while another program holds numa's API port" \
+        || fail "install failed while only numa's API port is taken" "$(tail -5 /tmp/installG5.log)"
+    assert_dns_works
+    kill "$(cat /run/dnsmasq-api.pid)"
+    reset_state
+
     echo
     if [ "$FAIL" -eq 0 ]; then
         printf "${GREEN}── all scenarios passed ──${RESET}\n"
@@ -301,12 +455,13 @@ RUN apt-get update -qq && apt-get install -y -qq \
       systemd systemd-sysv systemd-resolved \
       ca-certificates curl build-essential \
       pkg-config libssl-dev cmake make perl \
-      dnsutils iproute2 openssl \
+      dnsutils iproute2 openssl dnsmasq \
     && rm -rf /var/lib/apt/lists/* \
     && for u in dev-hugepages.mount sys-fs-fuse-connections.mount \
                 systemd-logind.service getty.target console-getty.service; do \
          systemctl mask $u; \
-       done
+       done \
+    && systemctl disable dnsmasq.service
 STOPSIGNAL SIGRTMIN+3
 CMD ["/lib/systemd/systemd"]
 DOCKERFILE
