@@ -15,10 +15,22 @@ The only case Numa handles for you. `sudo numa install` writes `/etc/systemd/res
 
 ## dnsmasq, standalone
 
+If it does not serve DHCP (`grep -rs '^dhcp-range' /etc/dnsmasq.conf /etc/dnsmasq.d/` prints nothing):
+
 ```bash
 sudo systemctl disable --now dnsmasq.service
 sudo numa install
 ```
+
+If it does, disabling it stops DHCP on your network. Turn off only its DNS:
+
+```bash
+printf 'port=0\ndhcp-option=option:dns-server,0.0.0.0\n' | sudo tee -a /etc/dnsmasq.conf >/dev/null
+sudo systemctl restart dnsmasq
+sudo numa install
+```
+
+`port=0` frees port 53. Without the second line, dnsmasq stops telling DHCP clients to use this machine for DNS. To undo: `sudo numa uninstall`, delete the two lines from `/etc/dnsmasq.conf`, then `sudo systemctl restart dnsmasq`.
 
 ## dnsmasq, started by NetworkManager
 
@@ -48,14 +60,14 @@ To undo: `sudo numa uninstall`, then `sudo rm /etc/NetworkManager/conf.d/zz-numa
 
 ## unbound, named, pihole-FTL
 
-Same shape as standalone dnsmasq. Stop the service, then install:
+Stop the service, then install:
 
 ```bash
 sudo systemctl disable --now unbound.service     # or named.service, pihole-FTL.service
 sudo numa install
 ```
 
-Pi-hole is worth a moment's thought before you disable it: Numa's `[blocking]` section covers the same ground, so this is a replacement rather than a coexistence.
+Pi-hole is worth a moment's thought before you disable it: Numa's `[blocking]` section covers the same ground, so this is a replacement rather than a coexistence. If Pi-hole also serves DHCP on your network, turn DHCP back on in your router first, since disabling pihole-FTL stops it.
 
 ## Running alongside, without taking port 53
 
