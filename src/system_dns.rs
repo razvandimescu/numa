@@ -169,6 +169,18 @@ pub fn discover_system_dns() -> SystemDnsInfo {
     }
 }
 
+const PORT53_RECIPE_URL: &str =
+    "https://github.com/razvandimescu/numa/blob/main/recipes/port-53.md";
+
+#[cfg(target_os = "linux")]
+const WHO_OWNS_53: &str = "sudo ss -lnup 'sport = :53'";
+#[cfg(windows)]
+const WHO_OWNS_53: &str = r#"netstat -ano -p UDP | findstr /C:":53 ""#;
+#[cfg(not(any(target_os = "linux", windows)))]
+const WHO_OWNS_53: &str = "sudo lsof -nP -iUDP:53";
+
+const ELEVATE: &str = "Port 53 is privileged. Run it as root:\n\n    sudo numa";
+
 /// Advisory for port-53 bind failures (EADDRINUSE or EACCES); `None`
 /// if not applicable so the caller can fall back to the raw error.
 pub fn try_port53_advisory(bind_addr: &str, err: &std::io::Error) -> Option<String> {
@@ -176,15 +188,17 @@ pub fn try_port53_advisory(bind_addr: &str, err: &std::io::Error) -> Option<Stri
         return None;
     }
     let (title, cause) = match err.kind() {
-        std::io::ErrorKind::AddrInUse => (
+        std::io::ErrorKind::PermissionDenied if cfg!(not(windows)) => {
+            ("permission denied", ELEVATE.to_string())
+        }
+        std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied => (
             "port 53 is already in use",
-            "Another process is already bound to port 53. On Linux this is\n  \
-             typically systemd-resolved; on Windows, the DNS Client service.",
-        ),
-        std::io::ErrorKind::PermissionDenied => (
-            "permission denied",
-            "Port 53 is privileged — binding it requires root on Linux/macOS\n  \
-             or Administrator on Windows.",
+            format!(
+                "Another resolver holds it. Find out which:\n\n    {WHO_OWNS_53}\n\n  \
+                 If it is systemd-resolved, sudo numa install frees the port. For anything\n  \
+                 else (dnsmasq, unbound, named, pihole-FTL), free the port first:\n\n    \
+                 {PORT53_RECIPE_URL}"
+            ),
         ),
         _ => return None,
     };
@@ -197,24 +211,13 @@ pub fn try_port53_advisory(bind_addr: &str, err: &std::io::Error) -> Option<Stri
 
   {cause}
 
-  Fix — pick one:
+  Just testing? Run numa on a spare port:
 
-    1. Install Numa as the system resolver (frees port 53):
+    numa config edit    # [server] bind_addr = \"127.0.0.1:5354\"
+    numa
+    dig @127.0.0.1 -p 5354 example.com
 
-         sudo numa install       (on Windows, run as Administrator)
-
-    2. Run on a non-privileged port for testing.
-       Create {} with:
-
-         [server]
-         bind_addr = \"127.0.0.1:5354\"
-         api_port  = 5380
-
-       Then run:  numa
-       Test with: dig @127.0.0.1 -p 5354 example.com
-
-",
-        crate::suggested_config_path().display()
+"
     ))
 }
 
@@ -2301,8 +2304,10 @@ mod tests {
         let msg = try_port53_advisory("0.0.0.0:53", &err).expect("should advise on port 53");
         assert!(msg.contains("cannot bind to"));
         assert!(msg.contains("already in use"));
-        assert!(msg.contains("numa install"));
-        assert!(msg.contains("bind_addr"));
+        assert!(msg.contains(WHO_OWNS_53));
+        assert!(msg.contains(PORT53_RECIPE_URL));
+        assert!(msg.contains("numa config edit"));
+        assert!(!msg.contains("typically"));
     }
 
     #[test]
@@ -2310,9 +2315,16 @@ mod tests {
         let err = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         let msg = try_port53_advisory("0.0.0.0:53", &err).expect("should advise on port 53");
         assert!(msg.contains("cannot bind to"));
-        assert!(msg.contains("permission denied"));
-        assert!(msg.contains("numa install"));
-        assert!(msg.contains("bind_addr"));
+        assert!(msg.contains("numa config edit"));
+        if cfg!(windows) {
+            assert!(msg.contains("already in use"));
+            assert!(msg.contains(WHO_OWNS_53));
+            assert!(!msg.contains("Administrator"));
+        } else {
+            assert!(msg.contains("permission denied"));
+            assert!(msg.contains(ELEVATE));
+            assert!(!msg.contains("numa install"));
+        }
     }
 
     #[test]
