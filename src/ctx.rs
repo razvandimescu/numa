@@ -145,6 +145,10 @@ pub async fn resolve_query(
         stripped > 0
     };
 
+    if !path.returns_trusted_local_data() {
+        response.header.authoritative_answer = false;
+    }
+
     let filter_aaaa = ctx
         .client_policy
         .effective_filter_aaaa(src_addr.ip(), ctx.filter_aaaa);
@@ -360,13 +364,13 @@ fn resolve_local(
         return Some((resp, QueryPath::Local, DnssecStatus::Indeterminate));
     }
     if let Some(record) = ctx.overrides.read().unwrap().lookup(qname) {
-        let mut resp = DnsPacket::response_from(query, ResultCode::NOERROR);
+        let mut resp = DnsPacket::authoritative_from(query, ResultCode::NOERROR);
         resp.answers.push(record);
         return Some((resp, QueryPath::Overridden, DnssecStatus::Indeterminate));
     }
     if qname == "localhost" || qname.ends_with(".localhost") {
         // RFC 6761: .localhost always resolves to loopback
-        let mut resp = DnsPacket::response_from(query, ResultCode::NOERROR);
+        let mut resp = DnsPacket::authoritative_from(query, ResultCode::NOERROR);
         resp.answers.extend(answer_record(
             qname,
             qtype,
@@ -378,7 +382,7 @@ fn resolve_local(
     }
     // RFC 4592 §2.2.1: empty answers (NODATA) still answer locally — don't leak upstream.
     if let Some(records) = ctx.zone_map.lookup(qname, qtype) {
-        let mut resp = DnsPacket::response_from(query, ResultCode::NOERROR);
+        let mut resp = DnsPacket::authoritative_from(query, ResultCode::NOERROR);
         resp.answers = records;
         return Some((resp, QueryPath::Local, DnssecStatus::Indeterminate));
     }
@@ -399,7 +403,7 @@ fn resolve_local(
         } else {
             ResultCode::NXDOMAIN
         };
-        let resp = DnsPacket::response_from(query, rcode);
+        let resp = DnsPacket::authoritative_from(query, rcode);
         return Some((resp, QueryPath::Local, DnssecStatus::Indeterminate));
     }
     let mut policy_allow = false;
@@ -459,7 +463,7 @@ fn resolve_proxy_tld(
         } else {
             v4.to_ipv6_mapped()
         };
-        let mut resp = DnsPacket::response_from(query, ResultCode::NOERROR);
+        let mut resp = DnsPacket::authoritative_from(query, ResultCode::NOERROR);
         resp.answers
             .extend(answer_record(qname, qtype, Some(v4), Some(v6), 300));
         return Some((resp, QueryPath::Local, DnssecStatus::Indeterminate));
@@ -475,13 +479,13 @@ fn resolve_proxy_tld(
             std::net::IpAddr::V4(v4) => (Some(v4), Some(v4.to_ipv6_mapped())),
             std::net::IpAddr::V6(v6) => (None, Some(v6)),
         };
-        let mut resp = DnsPacket::response_from(query, ResultCode::NOERROR);
+        let mut resp = DnsPacket::authoritative_from(query, ResultCode::NOERROR);
         resp.answers
             .extend(answer_record(qname, qtype, v4, v6, 300));
         return Some((resp, QueryPath::Local, DnssecStatus::Indeterminate));
     }
 
-    let resp = DnsPacket::response_from(query, ResultCode::NXDOMAIN);
+    let resp = DnsPacket::authoritative_from(query, ResultCode::NXDOMAIN);
     Some((resp, QueryPath::Local, DnssecStatus::Indeterminate))
 }
 
@@ -854,10 +858,9 @@ fn strip_svcb_ipv6_hints(pkt: &mut DnsPacket) {
     });
 }
 
-/// Final pass before serialization. Clears `aa`, mirrors the client's
-/// OPT-or-absence (RFC 6891 §6.1.1) preserving upstream options such as
-/// EDE, and strips DNSSEC + SVCB-ipv6hint for non-DO clients (RFC 4035
-/// §3.2.1).
+/// Final pass before serialization. Mirrors the client's OPT-or-absence
+/// (RFC 6891 §6.1.1) preserving upstream options such as EDE and strips
+/// DNSSEC + SVCB-ipv6hint for non-DO clients (RFC 4035 §3.2.1).
 ///
 /// Call on every response built for a client: happy path, TC rebuild,
 /// SERVFAIL/FORMERR. The pre-parse FORMERR is the exception — no parsed
@@ -868,8 +871,6 @@ pub(crate) fn shape_response_for_client(
     filter_aaaa: bool,
 ) {
     let client_do = query.edns.as_ref().is_some_and(|e| e.do_bit);
-
-    response.header.authoritative_answer = false;
 
     // RFC 6840 §5.8: AD answers a question only DO or AD asks. Forward modes
     // pass upstream's claim through and recursive sets its own, so without
@@ -3458,6 +3459,48 @@ mod tests {
             !resp.header.authoritative_answer,
             "aa bit must be cleared even when upstream set it"
         );
+    }
+
+    #[tokio::test]
+    async fn pipeline_sets_aa_only_on_names_numa_holds() {
+        let mut ctx = crate::testutil::test_ctx().await;
+        ctx.zone_map = crate::config::ZoneMap::from_exact(vec![crate::testutil::a_record(
+            "git.lab.test",
+            Ipv4Addr::new(10, 0, 0, 5),
+            60,
+        )]);
+        ctx.overrides
+            .write()
+            .unwrap()
+            .insert_all([OverrideEntry::new("dev.test", "10.0.0.7", 60, None).unwrap()]);
+        ctx.services.lock().unwrap().insert("forgejo", 3000, None);
+        ctx.lan_peers
+            .lock()
+            .unwrap()
+            .update("10.0.0.6".parse().unwrap(), &[("peer".into(), 3000)]);
+        ctx.blocklist
+            .write()
+            .unwrap()
+            .swap_domains(HashSet::from(["ads.test".to_string()]));
+        ctx.filter_aaaa = true;
+        let ctx = Arc::new(ctx);
+
+        for (name, qtype, aa) in [
+            ("git.lab.test", QueryType::A, true),
+            ("git.lab.test", QueryType::AAAA, true),
+            ("dev.test", QueryType::A, true),
+            ("app.localhost", QueryType::A, true),
+            ("forgejo.numa", QueryType::A, true),
+            ("peer.numa", QueryType::A, true),
+            ("nope.numa", QueryType::A, true),
+            ("1.1.168.192.in-addr.arpa", QueryType::PTR, true),
+            ("ads.test", QueryType::A, false),
+            ("git.lab.test", QueryType::ANY, false),
+            ("v6.test", QueryType::AAAA, false),
+        ] {
+            let (resp, _) = resolve_in_test(&ctx, name, qtype).await;
+            assert_eq!(resp.header.authoritative_answer, aa, "{name} {qtype:?}");
+        }
     }
 
     #[tokio::test]
