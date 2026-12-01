@@ -231,6 +231,7 @@ pub fn serialize_with_fallback(
         debug!("response too large, setting TC bit for {}", qname);
         let mut tc = DnsPacket::response_from(query, rescode);
         tc.header.truncated_message = true;
+        tc.header.authoritative_answer = response.header.authoritative_answer;
         shape_response_for_client(&mut tc, query, filter_aaaa);
         let mut out = BytePacketBuffer::new();
         tc.write(&mut out)?;
@@ -393,7 +394,8 @@ fn resolve_local(
             return Some(answer);
         }
     }
-    if is_special_use_domain(qname)
+    let locally_served = is_special_use_domain(qname);
+    if (locally_served || is_reverse_dns_sd(qname))
         && crate::system_dns::match_forwarding_rule(qname, &ctx.forwarding_rules).is_none()
     {
         // RFC 6761: answer locally unless a forwarding rule covers this zone.
@@ -403,7 +405,8 @@ fn resolve_local(
         } else {
             ResultCode::NXDOMAIN
         };
-        let resp = DnsPacket::authoritative_from(query, rcode);
+        let mut resp = DnsPacket::response_from(query, rcode);
+        resp.header.authoritative_answer = locally_served;
         return Some((resp, QueryPath::Local, DnssecStatus::Indeterminate));
     }
     let mut policy_allow = false;
@@ -901,7 +904,6 @@ fn is_special_use_domain(qname: &str) -> bool {
             || qname.ends_with(".127.in-addr.arpa")
             || qname.ends_with(".254.169.in-addr.arpa")
             || qname.ends_with(".0.in-addr.arpa")
-            || qname.contains("_dns-sd._udp")
         {
             return true;
         }
@@ -928,6 +930,10 @@ fn is_special_use_domain(qname: &str) -> bool {
 
 fn is_resolver_arpa(qname: &str) -> bool {
     qname == "resolver.arpa" || qname.ends_with(".resolver.arpa")
+}
+
+fn is_reverse_dns_sd(qname: &str) -> bool {
+    qname.ends_with(".in-addr.arpa") && qname.contains("_dns-sd._udp")
 }
 
 /// Family-appropriate synthesized answer for a locally-handled name (sinkhole,
@@ -3494,6 +3500,7 @@ mod tests {
             ("peer.numa", QueryType::A, true),
             ("nope.numa", QueryType::A, true),
             ("1.1.168.192.in-addr.arpa", QueryType::PTR, true),
+            ("b._dns-sd._udp.8.8.8.8.in-addr.arpa", QueryType::PTR, false),
             ("ads.test", QueryType::A, false),
             ("git.lab.test", QueryType::ANY, false),
             ("v6.test", QueryType::AAAA, false),
@@ -3580,6 +3587,23 @@ mod tests {
 
         assert!(resp.header.truncated_message, "TC bit must be set");
         assert!(resp.edns.is_some(), "TC response must mirror client's OPT");
+    }
+
+    #[tokio::test]
+    async fn pipeline_truncated_local_answer_keeps_aa() {
+        let mut ctx = crate::testutil::test_ctx().await;
+        ctx.zone_map = crate::config::ZoneMap::from_exact(vec![DnsRecord::UNKNOWN {
+            domain: "big.test".into(),
+            qtype: 99,
+            data: vec![0u8; 600],
+            ttl: 60,
+        }]);
+        let ctx = Arc::new(ctx);
+
+        let (resp, _) = resolve_in_test(&ctx, "big.test", QueryType::UNKNOWN(99)).await;
+
+        assert!(resp.header.truncated_message);
+        assert!(resp.header.authoritative_answer);
     }
 
     #[tokio::test]
