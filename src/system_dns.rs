@@ -179,9 +179,6 @@ const WHO_OWNS_53: &str = r#"netstat -ano -p UDP | findstr /C:":53 ""#;
 #[cfg(not(any(target_os = "linux", windows)))]
 const WHO_OWNS_53: &str = "sudo lsof -nP -iUDP:53";
 
-#[cfg(windows)]
-const ELEVATE: &str = "Port 53 is privileged. Run numa from an Administrator prompt.";
-#[cfg(not(windows))]
 const ELEVATE: &str = "Port 53 is privileged. Run it as root:\n\n    sudo numa";
 
 /// Advisory for port-53 bind failures (EADDRINUSE or EACCES); `None`
@@ -191,16 +188,18 @@ pub fn try_port53_advisory(bind_addr: &str, err: &std::io::Error) -> Option<Stri
         return None;
     }
     let (title, cause) = match err.kind() {
-        std::io::ErrorKind::AddrInUse => (
+        std::io::ErrorKind::PermissionDenied if cfg!(not(windows)) => {
+            ("permission denied", ELEVATE.to_string())
+        }
+        std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied => (
             "port 53 is already in use",
             format!(
                 "Another resolver holds it. Find out which:\n\n    {WHO_OWNS_53}\n\n  \
-                 If it is systemd-resolved, sudo numa install frees the port. Anything\n  \
-                 else (dnsmasq, unbound, named, pihole-FTL) has to be stopped first:\n\n    \
+                 If it is systemd-resolved, sudo numa install frees the port. For anything\n  \
+                 else (dnsmasq, unbound, named, pihole-FTL), free the port first:\n\n    \
                  {PORT53_RECIPE_URL}"
             ),
         ),
-        std::io::ErrorKind::PermissionDenied => ("permission denied", ELEVATE.to_string()),
         _ => return None,
     };
     let palette = crate::palette::get();
@@ -2316,10 +2315,16 @@ mod tests {
         let err = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         let msg = try_port53_advisory("0.0.0.0:53", &err).expect("should advise on port 53");
         assert!(msg.contains("cannot bind to"));
-        assert!(msg.contains("permission denied"));
-        assert!(msg.contains(ELEVATE));
         assert!(msg.contains("numa config edit"));
-        assert!(!msg.contains("numa install"));
+        if cfg!(windows) {
+            assert!(msg.contains("already in use"));
+            assert!(msg.contains(WHO_OWNS_53));
+            assert!(!msg.contains("Administrator"));
+        } else {
+            assert!(msg.contains("permission denied"));
+            assert!(msg.contains(ELEVATE));
+            assert!(!msg.contains("numa install"));
+        }
     }
 
     #[test]
