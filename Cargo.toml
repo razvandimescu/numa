@@ -36,7 +36,7 @@ base64 = "0.23"
 # sys_rng re-exports the rand_core odoh-rs (via hpke) bounds on; keep the majors in step.
 getrandom = { version = "0.4", features = ["sys_rng"] }
 rustls-pemfile = "2.2.0"
-qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 # Bundled Mozilla roots (DER) for both the reqwest and DoT TLS paths — see forward.rs.
 webpki-root-certs = "1"
 proxy-header = { version = "0.1", features = ["tokio"] }
