@@ -15,14 +15,7 @@ The only case Numa handles for you. `sudo numa install` writes `/etc/systemd/res
 
 ## dnsmasq, standalone
 
-If it does not serve DHCP (`grep -rs '^dhcp-range' /etc/dnsmasq.conf /etc/dnsmasq.d/` prints nothing):
-
-```bash
-sudo systemctl disable --now dnsmasq.service
-sudo numa install
-```
-
-If it does, disabling it stops DHCP on your network. Turn off only its DNS:
+Turn off only its DNS. Disabling dnsmasq would also stop any DHCP it serves on your network.
 
 ```bash
 printf 'port=0\ndhcp-option=option:dns-server,0.0.0.0\n' | sudo tee -a /etc/dnsmasq.conf >/dev/null
