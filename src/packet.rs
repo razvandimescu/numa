@@ -120,6 +120,12 @@ impl DnsPacket {
         resp
     }
 
+    pub fn authoritative_from(query: &DnsPacket, rescode: crate::header::ResultCode) -> DnsPacket {
+        let mut resp = Self::response_from(query, rescode);
+        resp.header.authoritative_answer = true;
+        resp
+    }
+
     pub fn from_buffer(buffer: &mut BytePacketBuffer) -> Result<DnsPacket> {
         let mut result = DnsPacket::new();
         result.header.read(buffer)?;
