@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -2027,43 +2027,21 @@ impl ZoneMap {
     /// same name, return the CNAME so the chase layer can follow it.
     pub fn lookup(&self, qname: &str, qtype: QueryType) -> Option<Vec<DnsRecord>> {
         if let Some(records) = self.exact.get(qname) {
-            if let Some(rrs) = records.get(&qtype) {
-                return Some(rrs.clone());
-            }
-            if qtype != QueryType::CNAME {
-                if let Some(cnames) = records.get(&QueryType::CNAME) {
-                    return Some(cnames.clone());
-                }
-            }
-            return Some(Vec::new());
+            return Some(rrset_or_cname(records, qtype).to_vec());
         }
         let mut rest = qname;
         while let Some(dot) = rest.find('.') {
-            let parent = &rest[dot + 1..];
-            if parent.is_empty() {
+            rest = &rest[dot + 1..];
+            if rest.is_empty() {
                 break;
             }
-            if let Some(records) = self.wildcard.get(parent) {
-                let rebind = |rrs: &Vec<DnsRecord>| -> Vec<DnsRecord> {
-                    rrs.iter()
-                        .cloned()
-                        .map(|mut r| {
-                            r.set_domain(qname.to_string());
-                            r
-                        })
-                        .collect()
-                };
-                if let Some(rrs) = records.get(&qtype) {
-                    return Some(rebind(rrs));
+            if let Some(records) = self.wildcard.get(rest) {
+                let mut rrs = rrset_or_cname(records, qtype).to_vec();
+                for r in &mut rrs {
+                    r.set_domain(qname.to_string());
                 }
-                if qtype != QueryType::CNAME {
-                    if let Some(cnames) = records.get(&QueryType::CNAME) {
-                        return Some(rebind(cnames));
-                    }
-                }
-                return Some(Vec::new());
+                return Some(rrs);
             }
-            rest = parent;
         }
         None
     }
@@ -2083,6 +2061,13 @@ impl ZoneMap {
     }
 }
 
+fn rrset_or_cname(records: &HashMap<QueryType, Vec<DnsRecord>>, qtype: QueryType) -> &[DnsRecord] {
+    records
+        .get(&qtype)
+        .or_else(|| records.get(&QueryType::CNAME))
+        .map_or(&[], Vec::as_slice)
+}
+
 pub fn build_zone_map(zones: &[ZoneRecord]) -> Result<ZoneMap> {
     let mut map = ZoneMap::default();
 
@@ -2095,89 +2080,62 @@ pub fn build_zone_map(zones: &[ZoneRecord]) -> Result<ZoneMap> {
         }
         let domain = key.to_string();
         let value = zone.value.trim();
-        let (qtype, record) = match zone.record_type.to_uppercase().as_str() {
-            "A" => {
-                let addr: Ipv4Addr = value
+        let record = match QueryType::parse_str(&zone.record_type) {
+            Some(QueryType::A) => DnsRecord::A {
+                domain: domain.clone(),
+                addr: value
                     .parse()
-                    .map_err(|e| format!("invalid A record value '{}': {}", value, e))?;
-                (
-                    QueryType::A,
-                    DnsRecord::A {
-                        domain: domain.clone(),
-                        addr,
-                        ttl: zone.ttl,
-                    },
-                )
-            }
-            "AAAA" => {
-                let addr: Ipv6Addr = value
+                    .map_err(|e| format!("invalid A record value '{}': {}", value, e))?,
+                ttl: zone.ttl,
+            },
+            Some(QueryType::AAAA) => DnsRecord::AAAA {
+                domain: domain.clone(),
+                addr: value
                     .parse()
-                    .map_err(|e| format!("invalid AAAA record value '{}': {}", value, e))?;
-                (
-                    QueryType::AAAA,
-                    DnsRecord::AAAA {
-                        domain: domain.clone(),
-                        addr,
-                        ttl: zone.ttl,
-                    },
-                )
-            }
-            "CNAME" => (
-                QueryType::CNAME,
-                DnsRecord::CNAME {
-                    domain: domain.clone(),
-                    host: canonical_zone_name("CNAME target", value)?,
-                    ttl: zone.ttl,
-                },
-            ),
-            "PTR" => (
-                QueryType::PTR,
-                DnsRecord::PTR {
-                    domain: domain.clone(),
-                    host: canonical_zone_name("PTR target", value)?,
-                    ttl: zone.ttl,
-                },
-            ),
-            "NS" => (
-                QueryType::NS,
-                DnsRecord::NS {
-                    domain: domain.clone(),
-                    host: canonical_zone_name("NS host", value)?,
-                    ttl: zone.ttl,
-                },
-            ),
-            "MX" => {
+                    .map_err(|e| format!("invalid AAAA record value '{}': {}", value, e))?,
+                ttl: zone.ttl,
+            },
+            Some(QueryType::CNAME) => DnsRecord::CNAME {
+                domain: domain.clone(),
+                host: canonical_zone_name("CNAME target", value)?,
+                ttl: zone.ttl,
+            },
+            Some(QueryType::PTR) => DnsRecord::PTR {
+                domain: domain.clone(),
+                host: canonical_zone_name("PTR target", value)?,
+                ttl: zone.ttl,
+            },
+            Some(QueryType::NS) => DnsRecord::NS {
+                domain: domain.clone(),
+                host: canonical_zone_name("NS host", value)?,
+                ttl: zone.ttl,
+            },
+            Some(QueryType::MX) => {
                 let [priority, host] = value.split_whitespace().collect::<Vec<_>>()[..] else {
                     return Err(
                         format!("MX value must be 'priority host', got '{}'", zone.value).into(),
                     );
                 };
-                let priority: u16 = priority
-                    .parse()
-                    .map_err(|e| format!("invalid MX priority '{}': {}", priority, e))?;
-                (
-                    QueryType::MX,
-                    DnsRecord::MX {
-                        domain: domain.clone(),
-                        priority,
-                        host: canonical_zone_name("MX host", host)?,
-                        ttl: zone.ttl,
-                    },
-                )
-            }
-            "TXT" => (
-                QueryType::TXT,
-                DnsRecord::UNKNOWN {
+                DnsRecord::MX {
                     domain: domain.clone(),
-                    qtype: QueryType::TXT.to_num(),
-                    data: crate::record::txt_rdata(&zone.value),
+                    priority: priority
+                        .parse()
+                        .map_err(|e| format!("invalid MX priority '{}': {}", priority, e))?,
+                    host: canonical_zone_name("MX host", host)?,
                     ttl: zone.ttl,
-                },
-            ),
-            other => {
-                return Err(format!("unsupported record type '{}'", other).into());
+                }
+            }
+            Some(QueryType::TXT) => DnsRecord::UNKNOWN {
+                domain: domain.clone(),
+                qtype: QueryType::TXT.to_num(),
+                data: crate::record::txt_rdata(&zone.value),
+                ttl: zone.ttl,
+            },
+            _ => {
+                return Err(format!("unsupported record type '{}'", zone.record_type).into());
             }
         };
+        let qtype = record.query_type();
 
         let bucket = if is_wildcard {
             &mut map.wildcard
