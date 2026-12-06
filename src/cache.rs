@@ -144,6 +144,12 @@ impl DnsCache {
         if crate::wire::is_truncated(wire) {
             return; // "ask again over TCP" is advice to one client, not an answer
         }
+        if crate::wire::rcode(wire) == crate::header::ResultCode::FORMERR as u8 {
+            // FORMERR can mean that this upstream rejects EDNS. Do not pin the
+            // failure even briefly: the next query must be able to retry the
+            // EDNS-free fallback immediately (issue #349).
+            return;
+        }
 
         let meta = match crate::wire::scan_ttl_offsets(wire) {
             Ok(m) => m,
@@ -525,6 +531,15 @@ mod tests {
                 "a cached failure must live 1s..300s, got {total}s for {rcode:?}"
             );
         }
+    }
+
+    #[test]
+    fn formerr_is_not_cached() {
+        let mut cache = DnsCache::new(100, 3600, 86400);
+        insert_failure(&mut cache, crate::header::ResultCode::FORMERR);
+
+        assert!(cache.is_empty(), "FORMERR must not create a cache entry");
+        assert!(cache.lookup("claude.ai", QueryType::A).is_none());
     }
 
     #[test]
