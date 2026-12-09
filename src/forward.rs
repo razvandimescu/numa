@@ -2715,12 +2715,13 @@ mod tests {
         let pool = UpstreamPool::new(vec![Upstream::Udp(plain), doh], vec![]);
         let srtt = RwLock::new(SrttCache::new(true));
 
-        forward_with_failover_raw(
+        forward_in_order(
             &to_wire(&query),
             &pool,
             &srtt,
             Duration::from_secs(2),
             Duration::ZERO,
+            RETEST + 1,
         )
         .await
         .expect("plain primary answers");
