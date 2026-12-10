@@ -41,7 +41,9 @@ curl -fsSL https://raw.githubusercontent.com/razvandimescu/numa/main/install.sh 
 # Arch Linux
 pacman -S numa
 
-# Windows: download from GitHub Releases
+# Windows (administrator terminal), or download from GitHub Releases
+winget install --scope machine RazvanDimescu.Numa
+
 # All platforms
 cargo install numa
 
@@ -67,7 +69,7 @@ Test it with `dig @127.0.0.1 example.com` (`@127.0.0.2` on Windows). The dashboa
 
 `install` registers a service, points system DNS at Numa and trusts its local CA. `uninstall` reverses all three. To check the install, open **http://numa.numa**. If the dashboard loads, Numa is your system DNS.
 
-Update the binary the way you installed it (`brew upgrade`, `cargo install numa`, or rerun install.sh). Re-running `install` restarts the service on the new binary and keeps the token and CA.
+Update the binary the way you installed it (`brew upgrade`, `winget upgrade RazvanDimescu.Numa`, `cargo install numa`, or rerun install.sh). Re-running `install` restarts the service on the new binary and keeps the token and CA.
 
 On Linux, `install` reconfigures systemd-resolved with a drop-in file. `uninstall` removes it. Stop any other process that holds port 53 (dnsmasq, including NetworkManager's) before you install.
 
