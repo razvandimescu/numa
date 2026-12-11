@@ -1095,7 +1095,7 @@ mod tests {
     }
 
     #[test]
-    fn txt_that_cannot_fit_a_response_is_rejected_at_load() {
+    fn rrset_that_cannot_fit_a_response_is_rejected_at_load() {
         let dkim_4096 = "a".repeat(800);
         assert!(build_zone_map(&[zone("k._domainkey.home.lan", "TXT", &dkim_4096)]).is_ok());
 
@@ -1107,6 +1107,17 @@ mod tests {
             .map(|_| zone("many.home.lan", "TXT", &part))
             .collect();
         assert!(build_zone_map(&many).is_err(), "one RRset, 4.5 KB in total");
+
+        let srv: Vec<_> = (0..120)
+            .map(|i| {
+                zone(
+                    "_sip._tcp.home.lan",
+                    "SRV",
+                    &format!("0 0 {i} sip{i}.home.lan"),
+                )
+            })
+            .collect();
+        assert!(build_zone_map(&srv).is_err(), "one RRset, 4.1 KB in total");
     }
 
     #[test]
@@ -2192,8 +2203,8 @@ pub fn build_zone_map(zones: &[ZoneRecord]) -> Result<ZoneMap> {
         };
         let rrset = bucket.entry(domain).or_default().entry(qtype).or_default();
         rrset.push(record);
-        if qtype == QueryType::TXT {
-            check_txt_fits(&raw, rrset)?;
+        if matches!(qtype, QueryType::TXT | QueryType::SRV) {
+            check_rrset_fits(&raw, qtype, rrset)?;
         }
     }
 
@@ -2210,9 +2221,9 @@ fn canonical_zone_name(what: &str, name: &str) -> Result<String> {
 /// Room left in a response after the header, the longest possible question
 /// and an EDNS OPT record. Covers the direct answer only: CNAMEs chased in
 /// front of it can still overflow the buffer (TODO on serialize_with_fallback).
-const TXT_RRSET_BUDGET: usize = crate::buffer::BUF_SIZE - 12 - (255 + 4) - 11;
+const RRSET_BUDGET: usize = crate::buffer::BUF_SIZE - 12 - (255 + 4) - 11;
 
-fn check_txt_fits(name: &str, rrset: &[DnsRecord]) -> Result<()> {
+fn check_rrset_fits(name: &str, qtype: QueryType, rrset: &[DnsRecord]) -> Result<()> {
     // Each answer: owner pointer to the question, fixed fields, RDATA.
     let size: usize = rrset
         .iter()
@@ -2221,9 +2232,10 @@ fn check_txt_fits(name: &str, rrset: &[DnsRecord]) -> Result<()> {
             _ => 0,
         })
         .sum();
-    if size > TXT_RRSET_BUDGET {
+    if size > RRSET_BUDGET {
         return Err(format!(
-            "TXT records at '{name}' need {size} bytes, a response holds {TXT_RRSET_BUDGET}"
+            "{} records at '{name}' need {size} bytes, a response holds {RRSET_BUDGET}",
+            qtype.as_str()
         )
         .into());
     }
