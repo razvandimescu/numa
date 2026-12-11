@@ -3,7 +3,8 @@
 //! wire, and its response side is adversarial: forward mode caches whatever an
 //! upstream sent, up to 3-4KB once DO=1 rides every query (#347). For UDP it
 //! must honor the client's advertised payload budget with a 512 floor
-//! (RFC 6891 §6.2.3 / RFC 1035 §4.2.1) — an oversized answer becomes TC=1 with
+//! (RFC 6891 §6.2.3 / RFC 1035 §4.2.1) and a 1232 ceiling (DNS Flag Day 2020)
+//! — an oversized answer becomes TC=1 with
 //! empty sections, never an oversized datagram, which is the ~85x reflection
 //! surface #348 closed.
 //!
@@ -55,7 +56,7 @@ fuzz_target!(|data: &[u8]| {
 
     if matches!(transport, Transport::Udp) {
         let budget = if has_edns {
-            usize::from(advertised).max(512)
+            usize::from(advertised).clamp(512, 1232)
         } else {
             512
         };
