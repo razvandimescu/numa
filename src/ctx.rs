@@ -2010,6 +2010,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pipeline_zone_srv_parses_in_hickory() {
+        let srv = zone("_sip._tcp.home.lan", "SRV", "10 5 5060 sip.home.lan");
+        let mut ctx = crate::testutil::test_ctx().await;
+        ctx.zone_map = crate::config::build_zone_map(&[srv]).unwrap();
+        let ctx = Arc::new(ctx);
+
+        let query = DnsPacket::query(0xBEEF, "_sip._tcp.home.lan", QueryType::SRV);
+        let mut buf = BytePacketBuffer::new();
+        query.write(&mut buf).unwrap();
+        let src = "127.0.0.1:1234".parse().unwrap();
+        let (wire, _) = resolve_query(query, buf.filled(), src, &ctx, Transport::Udp)
+            .await
+            .unwrap();
+
+        let msg = hickory_proto::op::Message::from_vec(wire.filled()).unwrap();
+        let target = hickory_proto::rr::Name::from_ascii("sip.home.lan.").unwrap();
+        assert_eq!(
+            msg.answers[0].data,
+            hickory_proto::rr::RData::SRV(hickory_proto::rr::rdata::SRV::new(10, 5, 5060, target))
+        );
+    }
+
+    #[tokio::test]
     async fn pipeline_tld_proxy_resolves_service() {
         let ctx = crate::testutil::test_ctx().await;
         ctx.services.lock().unwrap().insert("grafana", 3000, None);

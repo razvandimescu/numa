@@ -15,7 +15,7 @@ This is unrelated to `.numa` services, which are a reverse-proxy registry that h
 ```toml
 [[zones]]
 domain      = "nas.home.lan"
-record_type = "A"              # A, AAAA, CNAME, PTR, NS, MX, TXT
+record_type = "A"              # A, AAAA, CNAME, PTR, NS, MX, TXT, SRV
 value       = "192.168.1.10"
 ttl         = 300
 ```
@@ -51,6 +51,15 @@ value       = "v=spf1 mx -all"
 ```
 
 A TXT value is plain text, without zone-file quotes. Numa splits values longer than 255 bytes, such as DKIM keys, into 255-byte strings.
+
+## Service records
+
+```toml
+[[zones]]
+domain      = "_sip._tcp.home.lan"
+record_type = "SRV"
+value       = "10 5 5060 sip.home.lan"   # priority, weight, port, then target
+```
 
 ## Many records
 
