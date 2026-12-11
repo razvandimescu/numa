@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::buffer::canonical_name;
+use crate::buffer::{canonical_name, BytePacketBuffer};
 use crate::question::QueryType;
 use crate::record::DnsRecord;
 use crate::Result;
@@ -1021,6 +1021,29 @@ mod tests {
             );
         }
         assert!(build_zone_map(&[zone("home.lan", "MX", "10 mail.home.lan extra")]).is_err());
+    }
+
+    #[test]
+    fn srv_value_is_priority_weight_port_target() {
+        let map = build_zone_map(&[zone("_sip._tcp.home.lan", "SRV", "0 0 0 .")]).unwrap();
+        let records = map
+            .lookup("_sip._tcp.home.lan", QueryType::SRV)
+            .expect("hit");
+        assert!(
+            matches!(&records[0], DnsRecord::UNKNOWN { qtype: 33, data, .. } if *data == [0; 7]),
+            "{:?}",
+            records[0]
+        );
+        for value in [
+            "10 5 5060",
+            "10 5 5060 sip.home.lan extra",
+            "10 5 70000 sip.home.lan",
+        ] {
+            assert!(
+                build_zone_map(&[zone("_sip._tcp.home.lan", "SRV", value)]).is_err(),
+                "{value:?}"
+            );
+        }
     }
 
     #[test]
@@ -2131,6 +2154,31 @@ pub fn build_zone_map(zones: &[ZoneRecord]) -> Result<ZoneMap> {
                 data: crate::record::txt_rdata(&zone.value),
                 ttl: zone.ttl,
             },
+            Some(QueryType::SRV) => {
+                let [priority, weight, port, target] =
+                    value.split_whitespace().collect::<Vec<_>>()[..]
+                else {
+                    return Err(format!(
+                        "SRV value must be 'priority weight port target', got '{}'",
+                        zone.value
+                    )
+                    .into());
+                };
+                let mut rdata = BytePacketBuffer::new();
+                for (field, text) in [("priority", priority), ("weight", weight), ("port", port)] {
+                    let number: u16 = text
+                        .parse()
+                        .map_err(|e| format!("invalid SRV {field} '{text}': {e}"))?;
+                    rdata.write_u16(number)?;
+                }
+                rdata.write_qname(&canonical_zone_name("SRV target", target)?)?;
+                DnsRecord::UNKNOWN {
+                    domain: domain.clone(),
+                    qtype: QueryType::SRV.to_num(),
+                    data: rdata.filled().to_vec(),
+                    ttl: zone.ttl,
+                }
+            }
             _ => {
                 return Err(format!("unsupported record type '{}'", zone.record_type).into());
             }

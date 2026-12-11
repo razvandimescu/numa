@@ -424,6 +424,12 @@ value = "v=spf1 mx -all"
 ttl = 60
 
 [[zones]]
+domain = "_sip._tcp.srv.local"
+record_type = "SRV"
+value = "10 5 5060 sip.srv.local"
+ttl = 60
+
+[[zones]]
 domain = "1.0.168.192.in-addr.arpa"
 record_type = "PTR"
 value = "router.lan"
@@ -474,6 +480,10 @@ check "Local MX record (mail.local)" \
 check "Local TXT record (txt.local)" \
     '"v=spf1 mx -all"' \
     "$($DIG txt.local TXT +short)"
+
+check "Local SRV record (_sip._tcp.srv.local)" \
+    "10 5 5060 sip.srv.local." \
+    "$($DIG _sip._tcp.srv.local SRV +short)"
 
 # PTR in 192.168/16 — proves zone_map beats RFC 6303 NXDOMAIN shortcut
 check "Local PTR record (192.168.0.1 → router.lan)" \
