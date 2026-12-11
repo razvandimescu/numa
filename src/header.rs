@@ -1,6 +1,8 @@
 use crate::buffer::BytePacketBuffer;
 use crate::Result;
 
+pub const OPCODE_QUERY: u8 = 0;
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ResultCode {
     NOERROR = 0,

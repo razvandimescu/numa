@@ -22,13 +22,13 @@ use crate::config::{UpstreamMode, ZoneMap};
 #[cfg(test)]
 use crate::forward::Upstream;
 use crate::forward::{forward_with_failover_raw, UpstreamPool};
-use crate::header::ResultCode;
+use crate::header::{ResultCode, OPCODE_QUERY};
 use crate::health::HealthMeta;
 use crate::lan::PeerStore;
 use crate::override_store::OverrideStore;
 use crate::packet::DnsPacket;
 use crate::query_log::{QueryLog, QueryLogEntry};
-use crate::question::QueryType;
+use crate::question::{QueryType, CLASS_IN};
 use crate::record::DnsRecord;
 use crate::service_store::ServiceStore;
 use crate::srtt::SrttCache;
@@ -353,6 +353,10 @@ fn resolve_local(
     qtype: QueryType,
     ctx: &ServerCtx,
 ) -> Option<(DnsPacket, QueryPath, DnssecStatus)> {
+    if query.header.opcode != OPCODE_QUERY || query.questions.iter().any(|q| q.qclass != CLASS_IN) {
+        let resp = DnsPacket::response_from(query, ResultCode::NOTIMP);
+        return Some((resp, QueryPath::Local, DnssecStatus::Indeterminate));
+    }
     // RFC 8482: ANY is answered with a minimal HINFO, never resolved. Kills
     // the amplification value of qtype 255 before any stage can act on it.
     if qtype == QueryType::ANY {
@@ -2010,6 +2014,48 @@ mod tests {
         assert_eq!(strings, [&long.as_bytes()[..255], &long.as_bytes()[255..]]);
     }
 
+    async fn resolve_hickory_query(
+        op_code: hickory_proto::op::OpCode,
+        class: hickory_proto::rr::DNSClass,
+    ) -> hickory_proto::op::Message {
+        use hickory_proto::op::{Message, MessageType, Query};
+        use hickory_proto::rr::{Name, RecordType};
+
+        let mut question = Query::query(Name::from_ascii("localhost.").unwrap(), RecordType::A);
+        question.query_class = class;
+        let mut query = Message::new(0xBEEF, MessageType::Query, op_code);
+        query.add_query(question);
+        let wire = query.to_vec().unwrap();
+
+        let packet = DnsPacket::from_buffer(&mut BytePacketBuffer::from_bytes(&wire)).unwrap();
+        let ctx = Arc::new(crate::testutil::test_ctx().await);
+        let src = "127.0.0.1:1234".parse().unwrap();
+        let (reply, _) = resolve_query(packet, &wire, src, &ctx, Transport::Udp)
+            .await
+            .unwrap();
+        Message::from_vec(reply.filled()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn non_in_class_gets_notimp_with_its_class_echoed() {
+        use hickory_proto::op::{OpCode, ResponseCode};
+        use hickory_proto::rr::DNSClass;
+
+        let reply = resolve_hickory_query(OpCode::Query, DNSClass::CH).await;
+        assert_eq!(reply.metadata.response_code, ResponseCode::NotImp);
+        assert_eq!(reply.queries[0].query_class, DNSClass::CH);
+    }
+
+    #[tokio::test]
+    async fn non_query_opcode_gets_notimp_with_its_opcode_echoed() {
+        use hickory_proto::op::{OpCode, ResponseCode};
+        use hickory_proto::rr::DNSClass;
+
+        let reply = resolve_hickory_query(OpCode::Notify, DNSClass::IN).await;
+        assert_eq!(reply.metadata.response_code, ResponseCode::NotImp);
+        assert_eq!(reply.metadata.op_code, OpCode::Notify);
+    }
+
     #[tokio::test]
     async fn pipeline_tld_proxy_resolves_service() {
         let ctx = crate::testutil::test_ctx().await;
@@ -2336,10 +2382,10 @@ mod tests {
         let mut pkt = DnsPacket::new();
         pkt.header.response = true;
         pkt.header.rescode = ResultCode::NOERROR;
-        pkt.questions.push(crate::question::DnsQuestion {
-            name: "hints.test".to_string(),
-            qtype: QueryType::HTTPS,
-        });
+        pkt.questions.push(crate::question::DnsQuestion::new(
+            "hints.test".to_string(),
+            QueryType::HTTPS,
+        ));
         pkt.answers.push(DnsRecord::UNKNOWN {
             domain: "hints.test".to_string(),
             qtype: 65,
@@ -2400,10 +2446,10 @@ mod tests {
         let mut pkt = DnsPacket::new();
         pkt.header.response = true;
         pkt.header.rescode = ResultCode::NOERROR;
-        pkt.questions.push(crate::question::DnsQuestion {
-            name: "hints.test".to_string(),
-            qtype: QueryType::HTTPS,
-        });
+        pkt.questions.push(crate::question::DnsQuestion::new(
+            "hints.test".to_string(),
+            QueryType::HTTPS,
+        ));
         pkt.answers.push(DnsRecord::UNKNOWN {
             domain: "hints.test".to_string(),
             qtype: 65,
@@ -2754,10 +2800,10 @@ mod tests {
         let mut pkt = DnsPacket::new();
         pkt.header.response = true;
         pkt.header.rescode = ResultCode::NOERROR;
-        pkt.questions.push(crate::question::DnsQuestion {
-            name: "cached.test".to_string(),
-            qtype: QueryType::A,
-        });
+        pkt.questions.push(crate::question::DnsQuestion::new(
+            "cached.test".to_string(),
+            QueryType::A,
+        ));
         pkt.answers.push(DnsRecord::A {
             domain: "cached.test".to_string(),
             addr: Ipv4Addr::new(5, 5, 5, 5),

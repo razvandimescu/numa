@@ -112,6 +112,7 @@ impl DnsPacket {
     pub fn response_from(query: &DnsPacket, rescode: crate::header::ResultCode) -> DnsPacket {
         let mut resp = DnsPacket::new();
         resp.header.id = query.header.id;
+        resp.header.opcode = query.header.opcode;
         resp.header.response = true;
         resp.header.recursion_desired = query.header.recursion_desired;
         resp.header.recursion_available = true;
