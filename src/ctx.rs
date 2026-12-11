@@ -206,11 +206,12 @@ pub async fn resolve_query(
 /// size, 512 when no OPT (RFC 1035 §4.2.1). Values below 512 are treated as 512.
 fn client_udp_budget(query: &DnsPacket, transport: Transport) -> usize {
     const MIN: usize = 512;
+    const MAX: usize = crate::packet::DEFAULT_EDNS_PAYLOAD as usize;
     match transport {
         Transport::Udp => query
             .edns
             .as_ref()
-            .map_or(MIN, |e| usize::from(e.udp_payload_size).max(MIN)),
+            .map_or(MIN, |e| usize::from(e.udp_payload_size).clamp(MIN, MAX)),
         _ => usize::MAX,
     }
 }
@@ -3281,6 +3282,12 @@ mod tests {
     fn advertised_payload_below_512_is_treated_as_512() {
         let parsed = serialize(&edns_query(100), 400, Transport::Udp);
         assert!(!parsed.header.truncated_message);
+    }
+
+    #[test]
+    fn advertised_payload_above_1232_is_treated_as_1232() {
+        let parsed = serialize(&edns_query(4096), 2000, Transport::Udp);
+        assert!(parsed.header.truncated_message);
     }
 
     #[test]
