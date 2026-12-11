@@ -10,6 +10,10 @@ VERSION="$1"
 TAG="v$VERSION"
 
 # Sanity checks
+for tool in gh komac; do
+  command -v "$tool" >/dev/null || { echo "ERROR: $tool not found (brew install $tool)" >&2; exit 1; }
+done
+
 if ! git diff --quiet || ! git diff --cached --quiet; then
   echo "ERROR: working tree is dirty — commit or stash first" >&2
   exit 1
@@ -50,3 +54,14 @@ git push --atomic origin main "$TAG"
 
 echo
 echo "Released $TAG — GitHub Actions will build, publish to crates.io, and create the release."
+
+ZIP=numa-windows-x86_64.zip
+URL="https://github.com/razvandimescu/numa/releases/download/$TAG/$ZIP"
+echo "Waiting up to 20 min for $ZIP, then submitting $TAG to WinGet..."
+for _ in $(seq 40); do
+  gh release view "$TAG" --json assets --jq '.assets[] | select(.state == "uploaded") | .name' 2>/dev/null | grep -x "$ZIP" >/dev/null && break
+  sleep 30
+done
+WINGET=(komac update RazvanDimescu.Numa --version "$VERSION" --urls "$URL" --submit)
+GITHUB_TOKEN=$(gh auth token) "${WINGET[@]}" \
+  || echo "WinGet submission failed. Retry: GITHUB_TOKEN=\$(gh auth token) ${WINGET[*]}" >&2
