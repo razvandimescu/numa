@@ -34,6 +34,7 @@ fn record_type(wire: &[u8], ttl_offset: usize) -> u16 {
 
 const TYPE_OPT: u16 = 41;
 const TYPE_TSIG: u16 = 250;
+const OPTION_PADDING: u16 = 12;
 
 /// Scan a DNS response's wire bytes and return metadata about TTL field locations.
 ///
@@ -131,7 +132,7 @@ pub fn rcode(wire: &[u8]) -> u8 {
 
 pub fn full_rcode(wire: &[u8]) -> u16 {
     let upper = match locate_opt(wire) {
-        Ok(OptSite::Flag(ttl)) => wire[ttl],
+        Ok(OptSite::Flag(ttl, _)) => wire[ttl],
         _ => 0,
     };
     u16::from(upper) << 4 | u16::from(rcode(wire))
@@ -149,10 +150,12 @@ pub fn is_response(wire: &[u8]) -> bool {
 /// (issue #191). Wires we cannot walk go upstream as they came.
 pub fn ensure_do_bit(wire: &[u8]) -> Cow<'_, [u8]> {
     match locate_opt(wire) {
-        Ok(OptSite::Flag(ttl)) if wire[ttl + 2] & DO_FLAG != 0 && payload_in_budget(wire, ttl) => {
+        Ok(OptSite::Flag(ttl, _))
+            if wire[ttl + 2] & DO_FLAG != 0 && payload_in_budget(wire, ttl) =>
+        {
             Cow::Borrowed(wire)
         }
-        Ok(OptSite::Flag(ttl)) => {
+        Ok(OptSite::Flag(ttl, _)) => {
             let mut out = wire.to_vec();
             out[ttl + 2] |= DO_FLAG;
             if !payload_in_budget(&out, ttl) {
@@ -175,13 +178,60 @@ pub fn ensure_do_bit(wire: &[u8]) -> Cow<'_, [u8]> {
 /// no OPT to patch go upstream as they came.
 pub fn maximize_payload(wire: &[u8]) -> Cow<'_, [u8]> {
     match locate_opt(wire) {
-        Ok(OptSite::Flag(ttl)) if payload(wire, ttl) != MAX_UPSTREAM_PAYLOAD => {
+        Ok(OptSite::Flag(ttl, _)) if payload(wire, ttl) != MAX_UPSTREAM_PAYLOAD => {
             let mut out = wire.to_vec();
             set_payload(&mut out, ttl, MAX_UPSTREAM_PAYLOAD);
             Cow::Owned(out)
         }
         _ => Cow::Borrowed(wire),
     }
+}
+
+/// Pad a final OPT to a 128-octet query boundary (RFC 8467). True only when
+/// we introduced padding: only then should we strip it from the reply.
+pub fn pad_query(wire: &mut Vec<u8>) -> bool {
+    rewrite_padding(wire, true) == Some(false)
+}
+
+pub fn strip_padding(wire: &mut Vec<u8>) {
+    rewrite_padding(wire, false);
+}
+
+/// Returns whether the original OPT carried padding. Never move a later RR:
+/// its compression pointers may depend on the layout we received.
+fn rewrite_padding(wire: &mut Vec<u8>, pad: bool) -> Option<bool> {
+    let OptSite::Flag(ttl, Some(end)) = locate_opt(wire).ok()? else {
+        return None;
+    };
+    let start = ttl + 6;
+    let mut options = &wire[start..end];
+    let mut kept = Vec::new();
+    while !options.is_empty() {
+        let header = options.get(..4)?;
+        let (option, rest) = options.split_at_checked(4 + count(header, 2))?;
+        if option[..2] != OPTION_PADDING.to_be_bytes() {
+            kept.extend_from_slice(option);
+        }
+        options = rest;
+    }
+    let bare = start + kept.len();
+    let len = if pad {
+        (bare + 4).next_multiple_of(128)
+    } else {
+        bare
+    };
+    if len > usize::from(u16::MAX) || (!pad && bare == end) {
+        return None;
+    }
+    wire.truncate(start);
+    wire[ttl + 4..start].copy_from_slice(&((len - start) as u16).to_be_bytes());
+    wire.extend_from_slice(&kept);
+    if pad {
+        wire.extend_from_slice(&OPTION_PADDING.to_be_bytes());
+        wire.extend_from_slice(&((len - bare - 4) as u16).to_be_bytes());
+        wire.resize(len, 0);
+    }
+    Some(bare != end)
 }
 
 /// EDNS payload size is hop-by-hop (RFC 6891 §6.2.3) — upstream answers to us,
@@ -234,7 +284,8 @@ fn append_do_opt(wire: &[u8]) -> Option<Vec<u8>> {
 /// Where DO belongs in a query wire.
 enum OptSite {
     /// Offset of the OPT record's TTL field, whose third byte holds DO.
-    Flag(usize),
+    /// Includes the counted end only if the OPT is the last record (resizable).
+    Flag(usize, Option<usize>),
     /// End of the counted records — where an OPT can be appended. Any bytes
     /// past it are uncounted trailing junk that must not survive the append,
     /// or upstream reads them as the record ARCOUNT now reaches.
@@ -254,17 +305,19 @@ fn locate_opt(wire: &[u8]) -> Result<OptSite> {
         skip_record(wire, &mut pos)?;
     }
     let mut opt = None;
-    for _ in 0..count(wire, 10) {
+    for remaining in (0..count(wire, 10)).rev() {
         // A record we cannot skip ends the walk, but not the search: an OPT
         // already found stays patchable, since nothing behind an unwalkable
         // record is a TSIG the upstream could verify either. With no OPT yet
         // there is no trustworthy end to append one at.
         let ttl_offset = match skip_record(wire, &mut pos) {
             Ok(offset) => offset,
-            Err(e) => return opt.map(OptSite::Flag).ok_or(e),
+            Err(e) => return opt.ok_or(e),
         };
         match record_type(wire, ttl_offset) {
-            TYPE_OPT => opt = opt.or(Some(ttl_offset)),
+            TYPE_OPT if opt.is_none() => {
+                opt = Some(OptSite::Flag(ttl_offset, (remaining == 0).then_some(pos)));
+            }
             // A TSIG must stay the last record and its MAC covers the header
             // (RFC 8945 §5.1) — so a signed query's OPT sits in front of it,
             // inside the MAC. Patching that OPT, appending one, or bumping
@@ -275,10 +328,7 @@ fn locate_opt(wire: &[u8]) -> Result<OptSite> {
         }
     }
 
-    match opt {
-        Some(ttl_offset) => Ok(OptSite::Flag(ttl_offset)),
-        None => Ok(OptSite::End(pos)),
-    }
+    Ok(opt.unwrap_or(OptSite::End(pos)))
 }
 
 /// Skip one question entry: name, then QTYPE(2) + QCLASS(2).
@@ -1795,6 +1845,40 @@ mod tests {
             MIN_UPSTREAM_PAYLOAD,
             "budget raised to hold the RRSIGs DO asks for"
         );
+    }
+
+    #[test]
+    fn padding_leaves_unresizable_wires_unchanged() {
+        let unchanged = |wire: Vec<u8>| {
+            let mut out = wire.clone();
+            assert!(!pad_query(&mut out));
+            assert_eq!(out, wire);
+            strip_padding(&mut out);
+            assert_eq!(out, wire);
+        };
+        unchanged(query_wire()); // no OPT
+        let (padded, _) = oversized_padded_query();
+        for later in [tsig_record(), vec![0; 11], vec![0]] {
+            let mut wire = padded.clone();
+            wire[11] = 2; // counted record behind the OPT, possibly truncated
+            wire.extend(later);
+            unchanged(wire);
+        }
+        let mut query = parse_wire(&query_wire());
+        query.edns = Some(EdnsOpt {
+            options: vec![0, 12, 0, 0, 1],
+            ..Default::default()
+        });
+        unchanged(to_wire(&query)); // malformed option after valid padding
+
+        let mut wire = ensure_do_bit(&query_wire()).into_owned();
+        let start = wire.len();
+        let rdlen = u16::MAX as usize - start;
+        wire[start - 2..].copy_from_slice(&(rdlen as u16).to_be_bytes());
+        wire.extend_from_slice(&[0, 10]);
+        wire.extend_from_slice(&((rdlen - 4) as u16).to_be_bytes());
+        wire.resize(u16::MAX as usize, 0);
+        unchanged(wire); // next padded block cannot fit in a DNS frame
     }
 
     #[test]

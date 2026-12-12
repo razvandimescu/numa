@@ -9,8 +9,8 @@
 //! stream upstream, after `ensure_do_bit` — so both orders are exercised here.
 use libfuzzer_sys::fuzz_target;
 use numa::wire::{
-    ensure_do_bit, maximize_payload, min_ttl_from_wire, patch_ttls, scan_ttl_offsets,
-    APPENDED_DO_OPT, MAX_UPSTREAM_PAYLOAD,
+    ensure_do_bit, maximize_payload, min_ttl_from_wire, pad_query, patch_ttls, scan_ttl_offsets,
+    strip_padding, APPENDED_DO_OPT, MAX_UPSTREAM_PAYLOAD,
 };
 
 /// The only legal edit is rewriting one OPT payload field to the receive
@@ -92,4 +92,23 @@ fuzz_target!(|data: &[u8]| {
 
     assert_maximize_invariants(data);
     assert_maximize_invariants(&patched);
+
+    for wire in [data, &patched] {
+        let mut padded = wire.to_vec();
+        if pad_query(&mut padded) || padded != wire {
+            assert_eq!(padded.len() % 128, 0);
+            assert_eq!(padded[..12], wire[..12]);
+            let mut again = padded.clone();
+            assert!(!pad_query(&mut again));
+            assert_eq!(again, padded);
+            strip_padding(&mut again);
+            assert!(pad_query(&mut again));
+            assert_eq!(again, padded);
+        }
+        let mut bare = wire.to_vec();
+        strip_padding(&mut bare);
+        let mut again = bare.clone();
+        strip_padding(&mut again);
+        assert_eq!(again, bare);
+    }
 });
