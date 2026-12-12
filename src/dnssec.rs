@@ -543,15 +543,6 @@ fn validate_chain<'a>(
             .into_iter()
             .filter(|r| r.domain().eq_ignore_ascii_case(zone))
             .collect();
-        // The parent is the zone above that signed the DS, not always one label up.
-        let ds_sigs: Vec<&DnsRecord> = ds_response.iter().collect();
-        let parent = matching_rrsigs_for(&ds_sigs, zone, QueryType::DS)
-            .iter()
-            .find_map(|r| match r {
-                DnsRecord::RRSIG { signer_name, .. } => Some(signer_name.clone()),
-                _ => None,
-            })
-            .unwrap_or_else(|| parent_zone(zone));
         let ds_records: Vec<&DnsRecord> = ds_response
             .iter()
             .filter(|r| matches!(r, DnsRecord::DS { .. }))
@@ -560,7 +551,7 @@ fn validate_chain<'a>(
         if ds_records.is_empty() {
             // Nothing here proves the delegation unsigned (no NSEC/NSEC3 check),
             // so an absent DS must not count as Insecure.
-            debug!("dnssec: no DS for zone '{}' at parent '{}'", zone, parent);
+            debug!("dnssec: no DS for zone '{}'", zone);
             return DnssecStatus::Indeterminate;
         }
 
@@ -595,45 +586,51 @@ fn validate_chain<'a>(
             }
         }
 
-        // Walk up: validate the parent's DNSKEY
-        trace!("dnssec: fetching parent DNSKEY for '{}'", parent);
-        let parent_records = fetch_dnskeys(&parent, cache, root_hints, srtt, stats).await;
-        if parent_records.is_empty() {
-            debug!("dnssec: no parent DNSKEY for '{}' — Indeterminate", parent);
-            return DnssecStatus::Indeterminate;
+        // The parent is the zone above whose signature over the DS verifies, not
+        // always one label up. An insecure parent leaves the zone Insecure.
+        let ds_sigs: Vec<&DnsRecord> = ds_response.iter().collect();
+        for rrsig in matching_rrsigs_for(&ds_sigs, zone, QueryType::DS) {
+            let DnsRecord::RRSIG {
+                signer_name: parent,
+                ..
+            } = rrsig
+            else {
+                continue;
+            };
+            let parent_records = fetch_dnskeys(parent, cache, root_hints, srtt, stats).await;
+            let parent_status = validate_chain(
+                parent,
+                &parent_records,
+                cache,
+                root_hints,
+                srtt,
+                trust_anchors,
+                depth + 1,
+                stats,
+            )
+            .await;
+            match parent_status {
+                DnssecStatus::Insecure => return DnssecStatus::Insecure,
+                DnssecStatus::Secure => {}
+                _ => continue,
+            }
+            // A digest match alone lets a forged DS endorse an attacker's KSK.
+            if parent_records
+                .iter()
+                .any(|dk| rrsig_verified_by(rrsig, dk, &ds_records, stats))
+            {
+                return if has_usable_ds {
+                    DnssecStatus::Secure
+                } else {
+                    DnssecStatus::Insecure
+                };
+            }
         }
-
-        let parent_status = validate_chain(
-            &parent,
-            &parent_records,
-            cache,
-            root_hints,
-            srtt,
-            trust_anchors,
-            depth + 1,
-            stats,
-        )
-        .await;
-        if parent_status != DnssecStatus::Secure {
-            return parent_status;
-        }
-
-        // The DS RRset must itself be signed by the (now-validated) parent.
-        // A digest match alone lets a forged DS endorse an attacker's KSK.
-        if !verify_rrset_signed(&ds_response, QueryType::DS, &parent_records, stats) {
-            debug!("dnssec: DS RRset for '{}' not signed by parent", zone);
-            return DnssecStatus::Bogus;
-        }
-
-        if has_usable_ds {
-            DnssecStatus::Secure
-        } else {
-            debug!(
-                "dnssec: no supported DS algorithm for '{}' — Insecure",
-                zone
-            );
-            DnssecStatus::Insecure
-        }
+        debug!(
+            "dnssec: no parent signature over the DS of '{}' verifies",
+            zone
+        );
+        DnssecStatus::Bogus
     })
 }
 
@@ -1248,6 +1245,11 @@ fn nsec_proves_empty_non_terminal(owner: &str, next: &str, bitmap: &[u8], qname:
     nsec_denies_name(owner, next, bitmap, qname) && zone_in_bailiwick(next, qname)
 }
 
+/// A next name below `name` shows it exists as an empty non-terminal.
+fn nsec_proves_absent(owner: &str, next: &str, bitmap: &[u8], name: &str) -> bool {
+    nsec_denies_name(owner, next, bitmap, name) && !zone_in_bailiwick(next, name)
+}
+
 fn bitmap_proves_nodata(bitmap: &[u8], qtype: u16) -> bool {
     !type_bitmap_contains(bitmap, qtype)
         && !type_bitmap_contains(bitmap, QueryType::CNAME.to_num())
@@ -1487,10 +1489,7 @@ fn nsec_proves_nxdomain(nsecs: &[&DnsRecord], qname: &str) -> bool {
         else {
             continue;
         };
-        // A next name below QNAME shows QNAME exists (an empty non-terminal).
-        if nsec_denies_name(domain, next_domain, type_bitmap, qname)
-            && !zone_in_bailiwick(next_domain, qname)
-        {
+        if nsec_proves_absent(domain, next_domain, type_bitmap, qname) {
             let ce = closest_encloser(qname, domain, next_domain);
             if !enclosers.contains(&ce) {
                 enclosers.push(ce);
@@ -1501,7 +1500,7 @@ fn nsec_proves_nxdomain(nsecs: &[&DnsRecord], qname: &str) -> bool {
         let wildcard = format!("*.{ce}");
         nsecs.iter().any(|r| {
             matches!(r, DnsRecord::NSEC { domain, next_domain, type_bitmap, .. }
-                if nsec_denies_name(domain, next_domain, type_bitmap, &wildcard))
+                if nsec_proves_absent(domain, next_domain, type_bitmap, &wildcard))
         })
     })
 }
@@ -1641,14 +1640,6 @@ fn validate_denial(
     DnssecStatus::Indeterminate
 }
 
-fn parent_zone(zone: &str) -> String {
-    let names = enclosing_names(zone);
-    match names.len() {
-        0 | 1 => ".".into(),
-        n => names[n - 2].into(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1694,15 +1685,6 @@ mod tests {
         // \065 = 'A', must become 'a' in canonical form.
         let wire = name_to_wire("\\065bc.com");
         assert_eq!(wire, vec![3, b'a', b'b', b'c', 3, b'c', b'o', b'm', 0]);
-    }
-
-    #[test]
-    fn parent_zone_cases() {
-        assert_eq!(parent_zone("example.com"), "com");
-        assert_eq!(parent_zone("com"), ".");
-        assert_eq!(parent_zone("."), ".");
-        assert_eq!(parent_zone("sub.example.com"), "example.com");
-        assert_eq!(parent_zone("a\\.b.test"), "test");
     }
 
     #[test]
@@ -2468,7 +2450,15 @@ mod tests {
         let sub_dk = mk_dnskey("sub.test", &sub);
         let selfsig = mk_rrsig(&sub, "sub.test", QueryType::DNSKEY, &[&sub_dk]);
         let sub_records = vec![sub_dk.clone(), selfsig];
-        seed_ds(&cache, "sub.test", &[&sub_dk], None);
+        let sub_ds = mk_ds("sub.test", &sub_dk);
+        let mut pq_sig = mk_rrsig(&sub, "test", QueryType::DS, &[&sub_ds]);
+        if let DnsRecord::RRSIG { algorithm, .. } = &mut pq_sig {
+            *algorithm = 18;
+        }
+        cache
+            .write()
+            .unwrap()
+            .insert("sub.test", QueryType::DS, &mk_pkt(vec![sub_ds, pq_sig]));
         cache
             .write()
             .unwrap()
@@ -2505,10 +2495,10 @@ mod tests {
             stats: &stats,
         };
         let child = mk_signer(257);
-        let verdict = |zone: &'static str, ds: DnsRecord| {
+        let verdict = |zone: &'static str, ds_answer: Vec<DnsRecord>| {
             let child_dk = mk_dnskey(zone, &child);
             let selfsig = mk_rrsig(&child, zone, QueryType::DNSKEY, &[&child_dk]);
-            let ds_answer = mk_pkt(signed_by_test(&ksk, &[ds]));
+            let ds_answer = mk_pkt(ds_answer);
             cache
                 .write()
                 .unwrap()
@@ -2524,13 +2514,21 @@ mod tests {
             async move { verify_rrset(a.domain(), QueryType::A, &[&a], &[&rrsig], ctx).await }
         };
         let grandchild = mk_ds("a.b.test", &mk_dnskey("a.b.test", &child));
+        let mut junk_first = signed_by_test(&ksk, std::slice::from_ref(&grandchild));
+        let junk = mk_rrsig(&mk_signer(257), "b.test", QueryType::DS, &[&grandchild]);
+        junk_first.insert(1, junk);
         assert_eq!(
-            verdict("a.b.test", grandchild).await,
+            verdict("a.b.test", junk_first).await,
             RrsetVerdict::Verified
         );
+        let forged_sig = mk_rrsig(&mk_signer(257), "test", QueryType::DS, &[&grandchild]);
+        let forged = verdict("a.b.test", vec![grandchild, forged_sig]).await;
+        assert_eq!(forged, RrsetVerdict::Bogus);
         let sibling = mk_ds("other.test", &mldsa_dnskey("other.test"));
+        let sibling = signed_by_test(&ksk, &[sibling]);
         assert_eq!(verdict("sub.test", sibling).await, RrsetVerdict::Bogus);
         let foreign = mk_ds("victim.example", &mk_dnskey("victim.example", &child));
+        let foreign = signed_by_test(&ksk, &[foreign]);
         let signed_by_an_unrelated_zone = verdict("victim.example", foreign).await;
         assert_eq!(signed_by_an_unrelated_zone, RrsetVerdict::Bogus);
     }
@@ -2988,7 +2986,20 @@ mod tests {
         let apex = typed_nsec("test", "a.b.test", APEX_TYPES);
         let nx = validate_denial(std::slice::from_ref(&apex), "b.test", 1, true);
         let nodata = validate_denial(std::slice::from_ref(&apex), "b.test", 1, false);
-        assert_eq!((nx, nodata), (DnssecStatus::Bogus, DnssecStatus::Secure));
+        // *.test exists only through a.*.test, so x.test matches the wildcard.
+        let wildcard = [
+            typed_nsec("test", "a.*.test", APEX_TYPES),
+            nsec("a.*.test", "test"),
+        ];
+        let under_wildcard = validate_denial(&wildcard, "x.test", 1, true);
+        assert_eq!(
+            (nx, nodata, under_wildcard),
+            (
+                DnssecStatus::Bogus,
+                DnssecStatus::Secure,
+                DnssecStatus::Bogus
+            )
+        );
     }
 
     // `a\.b.test` is one label below test, so test is its closest encloser and
