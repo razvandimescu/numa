@@ -478,12 +478,11 @@ fn find_closest_ns(
 
     // A DS RRset lives on the parent side of the zone cut (RFC 4035 §3.1.4.1);
     // the child's own servers answer NODATA, so start the search above qname.
-    let mut pos = match qtype {
-        QueryType::DS => qname.find('.').map_or(qname.len(), |dot| dot + 1),
-        _ => 0,
-    };
-    loop {
-        let zone = &qname[pos..];
+    let mut zones = enclosing_names(qname);
+    if qtype == QueryType::DS {
+        zones.pop();
+    }
+    for zone in zones.into_iter().rev() {
         if let Some(cached) = guard.lookup(zone, QueryType::NS) {
             let mut addrs = Vec::new();
             let ns_records = if cached
@@ -508,11 +507,6 @@ fn find_closest_ns(
                 debug!("recursive: starting from cached NS for zone '{}'", zone);
                 return (zone.to_string(), addrs);
             }
-        }
-
-        match qname[pos..].find('.') {
-            Some(dot) => pos += dot + 1,
-            None => break,
         }
     }
 
@@ -595,6 +589,26 @@ pub(crate) fn zone_in_bailiwick(zone: &str, parent: &str) -> bool {
     bytes[dot] == b'.' && backslashes % 2 == 0 && zone[dot + 1..].eq_ignore_ascii_case(parent)
 }
 
+/// `name` and its ancestors below the root, root side first; `\.` stays in its label.
+pub(crate) fn enclosing_names(name: &str) -> Vec<&str> {
+    let mut starts = vec![0];
+    let mut escaped = false;
+    for (i, b) in name.bytes().enumerate() {
+        match b {
+            _ if escaped => escaped = false,
+            b'\\' => escaped = true,
+            b'.' => starts.push(i + 1),
+            _ => {}
+        }
+    }
+    starts
+        .iter()
+        .rev()
+        .map(|&start| &name[start..])
+        .filter(|n| !n.is_empty() && *n != ".")
+        .collect()
+}
+
 /// RFC 7816 query minimization (conservative): only minimize at root.
 fn minimize_query<'a>(
     qname: &'a str,
@@ -605,8 +619,8 @@ fn minimize_query<'a>(
         return (qname, qtype);
     }
     // At root: extract TLD (last label)
-    match qname.rfind('.') {
-        Some(dot) if dot > 0 => (&qname[dot + 1..], QueryType::NS),
+    match enclosing_names(qname).first() {
+        Some(&tld) if tld.len() < qname.len() => (tld, QueryType::NS),
         _ => (qname, qtype),
     }
 }
@@ -1466,6 +1480,7 @@ mod tests {
         assert_eq!(zone("ai", QueryType::DS), ".");
         assert_eq!(zone("ai", QueryType::DNSKEY), "ai");
         assert_eq!(zone("nic.ai", QueryType::DS), "ai");
+        assert_eq!(zone("x\\.ai", QueryType::A), "."); // one label, "x.ai"
     }
 
     #[test]
@@ -1473,6 +1488,7 @@ mod tests {
         // At root, only reveal TLD
         let (name, qt) = minimize_query("www.example.com", QueryType::A, ".");
         assert_eq!(name, "com");
+        assert_eq!(minimize_query("www.b\\.c", QueryType::A, ".").0, "b\\.c");
         assert_eq!(qt, QueryType::NS);
     }
 
