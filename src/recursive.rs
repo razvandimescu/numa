@@ -578,20 +578,10 @@ fn referral_zone(response: &DnsPacket) -> Option<String> {
 /// while we walk under `attacker.com`) and poison its NS in cache. Names carry
 /// no trailing dot; the root (`.`, or `` off the wire) is above everything.
 pub(crate) fn zone_in_bailiwick(zone: &str, parent: &str) -> bool {
-    if parent == "." || parent.is_empty() || zone.eq_ignore_ascii_case(parent) {
-        return true;
-    }
-    // The dot before `parent` must end a label: an odd run of backslashes escapes it.
-    let Some(dot) = zone.len().checked_sub(parent.len() + 1) else {
-        return false;
-    };
-    let bytes = zone.as_bytes();
-    let backslashes = bytes[..dot]
-        .iter()
-        .rev()
-        .take_while(|&&b| b == b'\\')
-        .count();
-    bytes[dot] == b'.' && backslashes % 2 == 0 && zone[dot + 1..].eq_ignore_ascii_case(parent)
+    matches!(parent, "." | "")
+        || enclosing_names(zone)
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(parent))
 }
 
 /// `name` and its ancestors below the root, root side first; `\.` stays in its label.
@@ -1737,50 +1727,6 @@ mod tests {
         );
     }
 
-    // An unrelated record of the query type must not end the chase early: the
-    // answer would then lose its target once validation drops the stray.
-    #[tokio::test]
-    async fn an_unrelated_record_does_not_end_the_cname_chase() {
-        let _guard = UDP_STATE_LOCK.lock().unwrap();
-        reset_udp_state();
-        let server = spawn_udp_dns_server(|query| {
-            let mut resp = DnsPacket::response_from(query, ResultCode::NOERROR);
-            match query.questions.first().map(|q| q.name.as_str()) {
-                Some("alias") => {
-                    resp.answers.push(DnsRecord::CNAME {
-                        domain: "alias".into(),
-                        host: "target".into(),
-                        ttl: 300,
-                    });
-                    resp.answers.push(DnsRecord::A {
-                        domain: "stray".into(),
-                        addr: Ipv4Addr::new(10, 6, 6, 6),
-                        ttl: 300,
-                    });
-                }
-                Some("target") => resp.answers.push(DnsRecord::A {
-                    domain: "target".into(),
-                    addr: Ipv4Addr::new(10, 0, 0, 9),
-                    ttl: 300,
-                }),
-                _ => {}
-            }
-            resp
-        })
-        .await;
-        let cache = RwLock::new(DnsCache::new(100, 60, 86400));
-        let srtt = RwLock::new(SrttCache::new(true));
-        let query = DnsPacket::query(0x79, "alias", QueryType::A);
-        let resp = resolve_recursive("alias", QueryType::A, &cache, &query, &[server], &srtt)
-            .await
-            .unwrap();
-        let reached = resp
-            .answers
-            .iter()
-            .any(|r| matches!(r, DnsRecord::A { domain, .. } if domain == "target"));
-        assert!(reached, "{:?}", resp.answers);
-    }
-
     // An RRSIG query is answered at the queried name, even when it holds a
     // CNAME: chasing on would trade the answer for the target's error.
     #[tokio::test]
@@ -1822,6 +1768,9 @@ mod tests {
         assert_eq!(resp.header.rescode, ResultCode::NOERROR);
     }
 
+    // A stray record of the query type in the alias answer must not end the
+    // chase early: validation would drop it and leave the alias without its
+    // target.
     #[tokio::test]
     async fn cname_chase_leaves_the_target_out_of_the_cache() {
         let _guard = UDP_STATE_LOCK.lock().unwrap();
@@ -1829,11 +1778,18 @@ mod tests {
         let server = spawn_udp_dns_server(|query| {
             let mut resp = DnsPacket::response_from(query, ResultCode::NOERROR);
             match query.questions.first().map(|q| q.name.as_str()) {
-                Some("alias") => resp.answers.push(DnsRecord::CNAME {
-                    domain: "alias".into(),
-                    host: "target".into(),
-                    ttl: 300,
-                }),
+                Some("alias") => resp.answers.extend([
+                    DnsRecord::CNAME {
+                        domain: "alias".into(),
+                        host: "target".into(),
+                        ttl: 300,
+                    },
+                    DnsRecord::A {
+                        domain: "stray".into(),
+                        addr: Ipv4Addr::new(10, 6, 6, 6),
+                        ttl: 300,
+                    },
+                ]),
                 Some("target") => resp.answers.push(DnsRecord::A {
                     domain: "target".into(),
                     addr: Ipv4Addr::new(10, 0, 0, 9),
@@ -1852,9 +1808,14 @@ mod tests {
             .await
             .unwrap();
 
+        let reached = resp
+            .answers
+            .iter()
+            .any(|r| matches!(r, DnsRecord::A { domain, .. } if domain == "target"));
         assert!(
-            answers_at_chain_end(&resp, "alias", QueryType::A),
-            "the chase must still reach the target"
+            reached,
+            "the chase must still reach the target: {:?}",
+            resp.answers
         );
         assert!(
             cache
