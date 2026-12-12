@@ -99,13 +99,11 @@ section {
 
 @media (prefers-reduced-motion: reduce) {
   .reveal { opacity: 1; transform: none; transition: none; }
-  .hero .wordmark, .hero .tagline, .hero .description, .hero-actions { opacity: 1; animation: none; }
+  .hero .wordmark, .hero .tagline, .hero .epigraph, .hero .description, .install, .hero-shot { opacity: 1 !important; animation: none !important; }
 }
 
 /* --- Accessibility --- */
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); border: 0; }
-.btn:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
-.btn-ghost:focus-visible { outline: 2px solid var(--amber-dim); outline-offset: 2px; }
 
 /* --- Roman road brick pattern --- */
 .roman-bricks {
@@ -235,7 +233,7 @@ p.lead {
   display: flex;
   align-items: center;
   position: relative;
-  padding: 6rem 0;
+  padding: 4rem 0;
   overflow: hidden;
 }
 
@@ -264,18 +262,19 @@ p.lead {
 .hero-content {
   position: relative;
   z-index: 1;
+  width: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 30rem) minmax(0, 1fr);
+  gap: 4rem;
+  align-items: center;
 }
 
 .hero .wordmark {
   font-family: var(--font-display);
   font-weight: 400;
-  font-size: clamp(4.5rem, 12vw, 9rem);
+  font-size: clamp(4rem, 9vw, 6.5rem);
   line-height: 0.9;
   letter-spacing: -0.03em;
-  background: linear-gradient(135deg, #2c2418 0%, var(--amber) 55%, var(--teal) 100%);
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  background-clip: text;
   margin-bottom: 1rem;
   opacity: 0;
   animation: wordmark-in 1s cubic-bezier(0.22, 1, 0.36, 1) 0.2s forwards;
@@ -316,86 +315,54 @@ p.lead {
   color: var(--text-secondary);
   max-width: 560px;
   line-height: 1.8;
-  margin-bottom: 3rem;
+  margin-bottom: 2rem;
   opacity: 0;
   animation: fade-up 0.8s cubic-bezier(0.22, 1, 0.36, 1) 0.7s forwards;
 }
 
-.hero-actions {
+.install {
   display: flex;
   gap: 1rem;
   flex-wrap: wrap;
+  align-items: center;
   opacity: 0;
   animation: fade-up 0.8s cubic-bezier(0.22, 1, 0.36, 1) 0.9s forwards;
 }
-
-.btn {
-  font-family: var(--font-body);
-  font-weight: 500;
-  font-size: 0.9rem;
-  padding: 0.75rem 1.75rem;
-  border-radius: 2px;
-  text-decoration: none;
-  transition: all 0.25s ease;
-  cursor: pointer;
-  border: none;
-}
-
-.btn-primary {
-  background: var(--amber);
-  color: #faf7f2;
-}
-.btn-primary:hover {
-  background: #a85230;
-  box-shadow: 0 4px 20px rgba(192, 98, 58, 0.25);
-}
-
-.btn-ghost {
-  background: transparent;
+.install label {
+  padding: 0.35rem 0.25rem;
+  font-size: 0.85rem;
   color: var(--text-secondary);
-  border: 1px solid var(--border);
+  border-bottom: 2px solid transparent;
+  cursor: pointer;
 }
-.btn-ghost:hover {
-  border-color: var(--amber-dim);
-  color: var(--amber);
+.install label:hover, .install label:has(:checked) { color: var(--text-primary); }
+.install label:has(:checked) { border-bottom-color: var(--amber); }
+.install label:has(:focus-visible) { outline: 2px solid var(--amber); outline-offset: 2px; }
+.install button {
+  margin-left: auto;
+  padding: 0.35rem 0.9rem;
+  font: 500 0.8rem var(--font-body);
+  color: #faf7f2;
+  background: var(--amber-dim);
+  border: 0;
+  cursor: pointer;
 }
+.install button:hover { background: #874227; }
+.install pre, .install p { order: 1; flex-basis: 100%; }
+.install pre { display: none; white-space: pre; }
+.install pre::before { content: none; }
+.install label:has(:checked) + pre { display: block; }
+.install span::before { content: '$ '; color: #8baa6e; }
+.install p { font-size: 0.85rem; color: var(--text-secondary); }
+.install a { color: var(--amber-dim); }
+.install a:hover { color: var(--text-primary); }
 
-/* Side decoration — vertical line */
-.hero-line {
-  position: absolute;
-  right: 12%;
-  top: 15%;
-  bottom: 15%;
-  width: 1px;
-  background: linear-gradient(to bottom, transparent, var(--teal), var(--amber), var(--violet), transparent);
+.hero-shot {
+  width: 100%;
+  height: auto;
+  border-radius: 6px;
   opacity: 0;
-  animation: line-in 1.5s ease 1.2s forwards;
-}
-@keyframes line-in {
-  to { opacity: 0.35; }
-}
-.hero-line .dot {
-  position: absolute;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  left: -2.5px;
-}
-.hero-line .dot:nth-child(1) { top: 20%; background: var(--teal); animation: pulse-dot-teal 3s ease-in-out infinite 0s; }
-.hero-line .dot:nth-child(2) { top: 50%; background: var(--amber); animation: pulse-dot-amber 3s ease-in-out infinite 1s; }
-.hero-line .dot:nth-child(3) { top: 80%; background: var(--violet); animation: pulse-dot-violet 3s ease-in-out infinite 2s; }
-
-@keyframes pulse-dot-teal {
-  0%, 100% { opacity: 0.5; box-shadow: none; }
-  50% { opacity: 1; box-shadow: 0 0 10px rgba(107, 124, 78, 0.5); }
-}
-@keyframes pulse-dot-amber {
-  0%, 100% { opacity: 0.5; box-shadow: none; }
-  50% { opacity: 1; box-shadow: 0 0 10px rgba(192, 98, 58, 0.5); }
-}
-@keyframes pulse-dot-violet {
-  0%, 100% { opacity: 0.5; box-shadow: none; }
-  50% { opacity: 1; box-shadow: 0 0 10px rgba(100, 116, 139, 0.5); }
+  animation: fade-up 0.8s cubic-bezier(0.22, 1, 0.36, 1) 1s forwards;
 }
 
 /* ===========================
@@ -1026,7 +993,6 @@ p.lead {
   font-family: var(--font-mono);
   font-size: 0.8rem;
   line-height: 1.9;
-  color: var(--text-secondary);
   overflow-x: auto;
   position: relative;
   white-space: pre-wrap;
@@ -1190,7 +1156,7 @@ footer .closing {
   .perf-grid { grid-template-columns: 1fr; }
   .network-grid { grid-template-columns: repeat(2, 1fr); }
   .network-connections { display: none; }
-  .hero-line { display: none; }
+  .hero-content { grid-template-columns: minmax(0, 1fr); }
   .stack-row { grid-template-columns: 120px 1fr; }
 }
 
@@ -1209,7 +1175,7 @@ footer .closing {
   .section-road { height: 20px; }
 }
 </style>
-<noscript><style>.reveal { opacity: 1 !important; transform: none !important; } .hero .wordmark, .hero .tagline, .hero .description, .hero-actions { opacity: 1 !important; animation: none !important; }</style></noscript>
+<noscript><style>.reveal { opacity: 1 !important; transform: none !important; } .install button { display: none; }</style></noscript>
 </head>
 <body>
 
@@ -1225,22 +1191,31 @@ footer .closing {
 <section class="hero">
   <div class="roman-bricks" aria-hidden="true"></div>
   <div class="container hero-content">
-    <h1 class="wordmark">Numa</h1>
-    <div class="tagline">DNS you own. Everywhere you go.</div>
-    <p class="epigraph">After Numa Pompilius, who built institutions that outlasted kings.</p>
-    <p class="description">
-      Block ads and trackers. Override DNS for development. Name your local services with <code style="font-size:0.9em;color:var(--cyan)">.numa</code> domains. A single portable binary built from scratch in Rust &mdash; no Raspberry Pi, no cloud, no account.
-    </p>
-    <div class="hero-actions">
-      <a href="#technical" class="btn btn-primary">Get Started</a>
-      <a href="#architecture" class="btn btn-ghost">Read the Architecture</a>
-      <a href="https://github.com/razvandimescu/numa" class="btn btn-ghost" target="_blank" rel="noopener">View on GitHub</a>
+    <div>
+      <h1 class="wordmark">Numa</h1>
+      <div class="tagline">DNS you own. Everywhere you go.</div>
+      <p class="epigraph">After Numa Pompilius, who built institutions that outlasted kings.</p>
+      <p class="description">
+        Block ads and trackers. Override DNS for development. Name your local services with <code style="font-size:0.9em;color:var(--cyan)">.numa</code> domains. A single portable binary built from scratch in Rust &mdash; no Raspberry Pi, no cloud, no account.
+      </p>
+      <div class="install">
+        <label><input type="radio" name="install" class="sr-only" checked>macOS</label>
+        <pre class="code-block"><span>brew install razvandimescu/tap/numa</span>
+<span>sudo numa install</span></pre>
+        <label><input type="radio" name="install" class="sr-only">Linux</label>
+        <pre class="code-block"><span>curl -fsSL https://raw.githubusercontent.com/razvandimescu/numa/main/install.sh | sh</span>
+<span>sudo numa install</span></pre>
+        <label><input type="radio" name="install" class="sr-only">Arch</label>
+        <pre class="code-block"><span>sudo pacman -S numa</span>
+<span>sudo numa install</span></pre>
+        <label><input type="radio" name="install" class="sr-only">Cargo</label>
+        <pre class="code-block"><span>cargo install numa</span>
+<span>sudo "$(command -v numa)" install</span></pre>
+        <button type="button" aria-live="polite">Copy Commands</button>
+        <p><code>numa install</code> makes Numa your system DNS. <code>numa uninstall</code> restores the previous settings. Windows, Docker and Nix: <a href="https://github.com/razvandimescu/numa#quick-start">see the README</a>.</p>
+      </div>
     </div>
-  </div>
-  <div class="hero-line" aria-hidden="true">
-    <div class="dot"></div>
-    <div class="dot"></div>
-    <div class="dot"></div>
+    <img class="hero-shot" src="/hero-dashboard.webp" width="1600" height="1227" alt="The Numa dashboard: query totals, cache hit rate, blocked trackers, recent queries and .numa services" fetchpriority="high">
   </div>
 </section>
 
@@ -1651,11 +1626,6 @@ footer .closing {
         <dd>Arc&lt;ServerCtx&gt; + RwLock for reads, Mutex for writes (never across .await)</dd>
       </dl>
       <div class="code-block reveal reveal-delay-2">
-<span class="comment"># Install (pick one)</span>
-<span class="prompt">$</span> <span class="cmd">brew install</span> razvandimescu/tap/numa
-<span class="prompt">$</span> <span class="cmd">cargo install</span> numa
-<span class="prompt">$</span> <span class="cmd">curl</span> <span class="flag">-fsSL</span> https://raw.githubusercontent.com/razvandimescu/numa/main/install.sh <span class="flag">|</span> <span class="cmd">sh</span>
-
 <span class="comment"># Run</span>
 <span class="prompt">$</span> <span class="cmd">sudo numa</span>                          <span class="comment"># bind :53, :80, :443, :853, :5380</span>
 <span class="prompt">$</span> <span class="cmd">dig</span> <span class="flag">@127.0.0.1</span> google.com         <span class="comment"># test resolution</span>
@@ -1771,6 +1741,12 @@ const observer = new IntersectionObserver((entries) => {
 });
 
 document.querySelectorAll('.reveal').forEach(el => observer.observe(el));
+
+document.querySelector('.install button').onclick = async function () {
+  await navigator.clipboard.writeText(document.querySelector('.install label:has(:checked) + pre').textContent);
+  this.textContent = 'Copied';
+  setTimeout(() => { this.textContent = 'Copy Commands'; }, 1500);
+};
 </script>
 
 </body>
