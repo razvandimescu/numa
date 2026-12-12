@@ -1,0 +1,88 @@
+# name  type  numa-verdict  reference-verdict ("=" when the same)  [lacks=text] [gap=id]
+# {id} becomes a random hex client ID per run (dnscheck.tools needs hex).
+
+# Secure (AD)
+isc.org                                         DS     NOERROR+AD   =
+nic.ai                                          A      NOERROR+AD   =
+www.gencat.cat                                  A      NOERROR+AD   =
+isc.org                                         A      NOERROR+AD   =
+nx-{id}.isc.org                                 A      NXDOMAIN+AD  =
+www.sidn.nl                                     NAPTR  NOERROR+AD   =
+sigok.verteiltesysteme.net                      A      NOERROR+AD   =
+{id}.test-alg13.dnscheck.tools                  A      NOERROR+AD   =
+{id}.test-alg14.dnscheck.tools                  A      NOERROR+AD   =
+{id}.test-alg15.dnscheck.tools                  A      NOERROR+AD   =
+{id}-compress.test.dnscheck.tools               TXT    NOERROR+AD   =
+{id}-truncate-txtfill2000.test.dnscheck.tools   TXT    NOERROR+AD   =
+secure.d2a8n3.rootcanary.net                    A      NOERROR+AD   =
+secure.d2a10n3.rootcanary.net                   A      NOERROR+AD   =
+secure.d2a13n3.rootcanary.net                   A      NOERROR+AD   =
+secure.d2a14n3.rootcanary.net                   A      NOERROR+AD   =
+secure.d2a15n3.rootcanary.net                   A      NOERROR+AD   =
+secure.d4a13n3.rootcanary.net                   A      NOERROR+AD   =
+google.se                                       DS     NOERROR+AD   =
+
+# Empty non-terminals in NSEC zones; a direct RRSIG query
+_tcp.isc.org                                    A      NOERROR+AD   =
+_domainkey.iis.se                               A      NOERROR+AD   =
+_domainkey.nic.ch                               A      NOERROR+AD   =
+nic.ai                                          RRSIG  NOERROR      =
+
+# Bogus (SERVFAIL in strict mode)
+dnssec-failed.org                               A      SERVFAIL     =
+sigfail.verteiltesysteme.net                    A      SERVFAIL     =
+www.rhybar.cz                                   A      SERVFAIL     =
+brokendnssec.net                                A      SERVFAIL     =
+{id}-badsig.test-alg13.dnscheck.tools           A      SERVFAIL     =
+{id}-expiredsig.test-alg13.dnscheck.tools       A      SERVFAIL     =
+{id}-nosig.test-alg13.dnscheck.tools            A      SERVFAIL     =
+{id}-badsig.test-alg14.dnscheck.tools           A      SERVFAIL     =
+{id}-expiredsig.test-alg14.dnscheck.tools       A      SERVFAIL     =
+{id}-nosig.test-alg14.dnscheck.tools            A      SERVFAIL     =
+{id}-badsig.test-alg15.dnscheck.tools           A      SERVFAIL     =
+{id}-expiredsig.test-alg15.dnscheck.tools       A      SERVFAIL     =
+{id}-nosig.test-alg15.dnscheck.tools            A      SERVFAIL     =
+{id}-nosig-nxdomain.test-alg13.dnscheck.tools   A      SERVFAIL     =
+{id}-badsig-nxdomain.test-alg13.dnscheck.tools  A      SERVFAIL     =
+bogus.d2a8n3.rootcanary.net                     A      SERVFAIL     =
+bogus.d2a10n3.rootcanary.net                    A      SERVFAIL     =
+bogus.d2a13n3.rootcanary.net                    A      SERVFAIL     =
+bogus.d2a14n3.rootcanary.net                    A      SERVFAIL     =
+bogus.d2a15n3.rootcanary.net                    A      SERVFAIL     =
+bogus.d4a13n3.rootcanary.net                    A      SERVFAIL     =
+
+# Insecure: algorithms or digests numa does not validate
+{id}.test-alg18.dnscheck.tools                  A      NOERROR      NOERROR+AD
+{id}-badsig.test-alg18.dnscheck.tools           A      NOERROR      SERVFAIL
+{id}-nosig.test-alg18.dnscheck.tools            A      NOERROR      SERVFAIL
+valid.mldsa44.dnstest.dev                       A      NOERROR      NOERROR+AD
+secure.d2a16n3.rootcanary.net                   A      NOERROR      =
+bogus.d2a16n3.rootcanary.net                    A      NOERROR      =
+secure.d3a13n3.rootcanary.net                   A      NOERROR      =
+
+# Insecure: unsigned delegations under NSEC, NSEC3 and opt-out parents
+www.google.se                                   A      NOERROR      =
+www.google.ch                                   A      NOERROR      =
+www.google.nl                                   A      NOERROR      =
+www.google.cz                                   A      NOERROR      =
+www.google.de                                   A      NOERROR      =
+www.google.fr                                   A      NOERROR      =
+www.google.co.uk                                A      NOERROR      =
+github.com                                      A      NOERROR      =
+www.amazon.com                                  A      NOERROR      =
+www.google.ae                                   A      NOERROR      =
+ae                                              SOA    NOERROR      =
+google.de                                       DS     NOERROR      =
+nx-{id}.google.se                               A      NXDOMAIN     =
+nx-{id}.google.nl                               A      NXDOMAIN     =
+nx-{id}.google.ae                               A      NXDOMAIN     =
+www.gov.uk                                      A      NOERROR      =
+
+# Privacy: no EDNS Client Subnet upstream
+o-o.myaddr.l.google.com                         TXT    NOERROR      =   lacks=edns0-client-subnet
+whoami.ds.akahelp.net                           TXT    NOERROR      =   lacks="ecs"
+
+# Rebinding: public names with private answers are stripped
+127.0.0.1.nip.io                                A      NOERROR      =   lacks=127.0.0.1
+10.0.0.1.sslip.io                               A      NOERROR      =   lacks=10.0.0.1
+localtest.me                                    A      NOERROR      =   lacks=127.0.0.1
