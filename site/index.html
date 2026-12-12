@@ -26,7 +26,6 @@
   --amber: #c0623a;
   --amber-dim: #9e4e2d;
   --amber-glow: rgba(192, 98, 58, 0.07);
-  --amber-glow-strong: rgba(192, 98, 58, 0.14);
   --teal: #6b7c4e;
   --teal-dim: #566540;
   --teal-glow: rgba(107, 124, 78, 0.06);
@@ -36,7 +35,6 @@
   --emerald: #426842;
   --emerald-dim: #3f6340;
   --rose: #a33a31;
-  --rose-dim: #943832;
   --rose-glow: rgba(181, 68, 58, 0.05);
   --cyan: #4a7c8a;
   --text-primary: #2c2418;
@@ -51,8 +49,6 @@
   --font-body: 'DM Sans', system-ui, sans-serif;
   --font-mono: 'JetBrains Mono', monospace;
 }
-
-html { scroll-behavior: smooth; }
 
 body {
   background: var(--bg-deep);
@@ -99,7 +95,6 @@ section {
 .reveal-delay-1 { transition-delay: 0.1s; }
 .reveal-delay-2 { transition-delay: 0.2s; }
 .reveal-delay-3 { transition-delay: 0.3s; }
-.reveal-delay-4 { transition-delay: 0.4s; }
 
 @media (prefers-reduced-motion: reduce) {
   .reveal { opacity: 1; transform: none; transition: none; }
@@ -185,6 +180,9 @@ h3 {
   text-wrap: balance;
 }
 
+a { color: var(--amber-dim); }
+a:hover { color: var(--text-primary); }
+
 p.lead {
   font-size: 1.1rem;
   color: var(--text-secondary);
@@ -213,7 +211,7 @@ p.lead {
   text-decoration: none;
   transition: color 0.2s ease;
 }
-.site-nav a:hover { color: var(--amber); }
+.site-nav a:hover, footer .footer-links a:hover { color: var(--text-primary); text-decoration: underline; }
 
 .site-nav .wordmark {
   font-family: var(--font-display);
@@ -223,7 +221,6 @@ p.lead {
   text-transform: none;
   letter-spacing: -0.02em;
 }
-.site-nav .wordmark:hover { color: var(--amber); }
 
 .site-nav .sep {
   color: var(--text-dim);
@@ -355,8 +352,6 @@ p.lead {
 .install ul { margin: 0.5rem 0 0 1.1rem; }
 .install li + li { margin-top: 0.35rem; }
 .install li code { white-space: nowrap; }
-.install a { color: var(--amber-dim); }
-.install a:hover { color: var(--text-primary); }
 
 .hero-shot {
   width: 100%;
@@ -547,25 +542,12 @@ p.lead {
 .layer-card:nth-child(1) li::before { background: var(--teal-dim); }
 .layer-card:nth-child(2) li::before { background: var(--amber-dim); }
 .layer-card:nth-child(3) li::before { background: var(--violet-dim); }
-.layer-card a { color: var(--text-primary); }
-.layer-card a:hover { color: var(--amber-dim); }
 
 /* ===========================
    ARCHITECTURE
    =========================== */
 .architecture {
   background: var(--bg-surface);
-}
-
-.arch-subsection {
-  margin-top: 4rem;
-}
-
-.arch-subsection h3 {
-  font-family: var(--font-display);
-  font-size: 1.5rem;
-  font-weight: 400;
-  margin-bottom: 2rem;
 }
 
 /* Pipeline diagram */
@@ -594,11 +576,6 @@ p.lead {
   color: var(--text-secondary);
   white-space: nowrap;
   position: relative;
-  transition: border-color 0.3s ease, color 0.3s ease;
-}
-.pipeline-box:hover {
-  border-color: var(--amber-dim);
-  color: var(--amber);
 }
 
 .pipeline-box.highlight {
@@ -611,25 +588,21 @@ p.lead {
   background: rgba(107, 124, 78, 0.06);
   color: var(--teal);
 }
-.pipeline-box.hl-teal:hover { border-color: var(--teal); color: var(--teal); }
 .pipeline-box.hl-violet {
   border-color: var(--violet-dim);
   background: rgba(100, 116, 139, 0.06);
   color: var(--violet);
 }
-.pipeline-box.hl-violet:hover { border-color: var(--violet); color: var(--violet); }
 .pipeline-box.hl-emerald {
   border-color: var(--emerald-dim);
   background: rgba(82, 122, 82, 0.06);
   color: var(--emerald);
 }
-.pipeline-box.hl-emerald:hover { border-color: var(--emerald); color: var(--emerald); }
 .pipeline-box.hl-cyan {
   border-color: rgba(74, 124, 138, 0.35);
   background: rgba(74, 124, 138, 0.06);
   color: var(--cyan);
 }
-.pipeline-box.hl-cyan:hover { border-color: var(--cyan); color: var(--cyan); }
 
 .pipeline-arrow {
   font-family: var(--font-mono);
@@ -637,98 +610,6 @@ p.lead {
   font-size: 0.9rem;
   padding: 0 0.4rem;
   flex-shrink: 0;
-}
-
-/* Layer stack */
-.layer-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 0;
-  max-width: 700px;
-  margin: 2rem 0;
-}
-
-.stack-row {
-  display: grid;
-  grid-template-columns: 180px 1fr;
-  border: 1px solid var(--border);
-  border-bottom: none;
-  transition: background 0.3s ease;
-}
-.stack-row:last-child { border-bottom: 1px solid var(--border); }
-.stack-row:hover { background: var(--bg-elevated); }
-
-.stack-label {
-  font-family: var(--font-mono);
-  font-size: 0.7rem;
-  letter-spacing: 0.05em;
-  color: var(--amber);
-  padding: 0.9rem 1.2rem;
-  border-right: 1px solid var(--border);
-  display: flex;
-  align-items: center;
-}
-
-.stack-value {
-  font-family: var(--font-mono);
-  font-size: 0.78rem;
-  color: var(--text-secondary);
-  padding: 0.9rem 1.2rem;
-  display: flex;
-  align-items: center;
-}
-
-/* Network diagram */
-.network-grid {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 1rem;
-  margin: 2rem 0;
-}
-
-.network-actor {
-  text-align: center;
-  padding: 1.5rem 1rem;
-  border: 1px solid var(--border);
-  background: var(--bg-elevated);
-  position: relative;
-}
-
-.network-actor .actor-icon {
-  font-size: 1.5rem;
-  margin-bottom: 0.75rem;
-  display: block;
-}
-
-.network-actor h4 {
-  font-family: var(--font-mono);
-  font-size: 0.75rem;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: var(--amber);
-  margin-bottom: 0.5rem;
-}
-
-.network-actor p {
-  font-size: 0.8rem;
-  color: var(--text-secondary);
-  line-height: 1.5;
-}
-
-/* Connecting lines between network actors */
-.network-connections {
-  display: flex;
-  justify-content: center;
-  gap: 2rem;
-  margin: -0.5rem 0 0;
-  padding: 0 3rem;
-}
-.network-conn-line {
-  flex: 1;
-  height: 1px;
-  background: var(--border-amber);
-  position: relative;
-  top: 0;
 }
 
 /* ===========================
@@ -798,174 +679,9 @@ p.lead {
 }
 
 /* ===========================
-   PERFORMANCE
-   =========================== */
-.perf-section {
-  background: var(--bg-surface);
-}
-
-.perf-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 3rem;
-  margin-top: 3rem;
-  align-items: start;
-}
-
-.perf-table-wrapper {
-  overflow-x: auto;
-  border: 1px solid var(--border);
-}
-
-.perf-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 0.85rem;
-  min-width: 380px;
-}
-
-.perf-table thead th {
-  font-family: var(--font-mono);
-  font-size: 0.7rem;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--text-secondary);
-  padding: 0.8rem 1rem;
-  text-align: right;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-elevated);
-  font-weight: 500;
-}
-
-.perf-table thead th:first-child {
-  text-align: left;
-}
-
-.perf-table tbody td {
-  padding: 0.65rem 1rem;
-  border-bottom: 1px solid var(--border);
-  color: var(--text-secondary);
-  text-align: right;
-  font-family: var(--font-mono);
-  font-size: 0.82rem;
-}
-
-.perf-table tbody td:first-child {
-  font-family: var(--font-body);
-  font-size: 0.85rem;
-  color: var(--text-primary);
-  text-align: left;
-  font-weight: 400;
-}
-
-.perf-table tbody tr:hover {
-  background: var(--bg-elevated);
-}
-
-.perf-table tbody tr.perf-highlight td {
-  color: var(--emerald);
-  font-weight: 500;
-}
-
-.perf-table tbody tr.perf-highlight td:first-child {
-  color: var(--emerald);
-}
-
-.perf-sidebar {
-  display: flex;
-  flex-direction: column;
-  gap: 1.5rem;
-}
-
-.perf-stat {
-  background: var(--bg-card);
-  border: 1px solid var(--border);
-  padding: 1.5rem;
-  box-shadow: 0 1px 4px rgba(0,0,0,0.04);
-}
-
-.perf-stat-value {
-  font-family: var(--font-display);
-  font-size: 2.2rem;
-  font-weight: 400;
-  line-height: 1.1;
-}
-
-.perf-stat-value.emerald { color: var(--emerald); }
-.perf-stat-value.teal { color: var(--teal); }
-.perf-stat-value.amber { color: var(--amber); }
-
-.perf-stat-label {
-  font-size: 0.82rem;
-  color: var(--text-secondary);
-  margin-top: 0.4rem;
-}
-
-.perf-bar-group {
-  margin-top: 1.5rem;
-}
-
-.perf-bar-row {
-  display: flex;
-  align-items: center;
-  gap: 0.75rem;
-  margin-bottom: 0.6rem;
-}
-
-.perf-bar-label {
-  font-size: 0.75rem;
-  color: var(--text-secondary);
-  width: 80px;
-  flex-shrink: 0;
-  text-align: right;
-}
-
-.perf-bar-track {
-  flex: 1;
-  height: 18px;
-  background: var(--bg-elevated);
-  border-radius: 2px;
-  overflow: hidden;
-  position: relative;
-}
-
-.perf-bar-fill {
-  height: 100%;
-  border-radius: 2px;
-}
-
-.perf-bar-fill.emerald { background: var(--emerald); }
-.perf-bar-fill.teal { background: var(--teal); }
-.perf-bar-fill.dim { background: var(--fill-dim); }
-
-.perf-bar-ms {
-  font-family: var(--font-mono);
-  font-size: 0.7rem;
-  color: var(--text-dim);
-  width: 42px;
-  flex-shrink: 0;
-}
-
-.perf-note {
-  font-size: 0.78rem;
-  color: var(--text-dim);
-  margin-top: 2rem;
-  line-height: 1.6;
-}
-
-.perf-note a {
-  color: var(--teal-dim);
-  text-decoration: none;
-  border-bottom: 1px solid var(--border-teal);
-}
-.perf-note a:hover {
-  color: var(--teal);
-  border-bottom-color: var(--teal);
-}
-
-/* ===========================
    TECHNICAL
    =========================== */
+#technical { background: var(--bg-surface); }
 .tech-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -1028,83 +744,6 @@ p.lead {
 .code-block .str { color: #7dab7d; }
 
 /* ===========================
-   ROADMAP
-   =========================== */
-.roadmap {
-  background: var(--bg-surface);
-}
-
-.roadmap-list {
-  margin-top: 3rem;
-  position: relative;
-  padding-left: 2rem;
-}
-
-/* Vertical line */
-.roadmap-list::before {
-  content: '';
-  position: absolute;
-  left: 5px;
-  top: 0;
-  bottom: 0;
-  width: 1px;
-  background: linear-gradient(to bottom, var(--emerald), var(--teal), var(--amber), var(--violet), var(--border));
-}
-
-.roadmap-item {
-  position: relative;
-  padding: 0.75rem 0;
-  padding-left: 1rem;
-  display: grid;
-  grid-template-columns: auto 1fr;
-  gap: 0.75rem;
-  align-items: baseline;
-}
-
-.roadmap-item::before {
-  content: '';
-  position: absolute;
-  left: -2rem;
-  top: 1.05rem;
-  width: 11px;
-  height: 11px;
-  border-radius: 50%;
-  border: 2px solid var(--fill-dim);
-  background: var(--bg-surface);
-}
-
-.roadmap-item.done::before {
-  background: var(--emerald);
-  border-color: var(--emerald);
-  box-shadow: 0 0 6px rgba(82, 122, 82, 0.4);
-}
-
-.roadmap-item.phase-amber::before { border-color: var(--amber-dim); }
-.roadmap-item.phase-violet::before { border-color: var(--violet-dim); }
-
-.roadmap-item .phase {
-  font-family: var(--font-mono);
-  font-size: 0.7rem;
-  color: var(--text-dim);
-  white-space: nowrap;
-}
-
-.roadmap-item.done .phase {
-  color: var(--emerald);
-}
-.roadmap-item.phase-amber .phase { color: var(--amber-dim); }
-.roadmap-item.phase-violet .phase { color: var(--violet-dim); }
-
-.roadmap-item .phase-desc {
-  font-size: 0.92rem;
-  color: var(--text-secondary);
-}
-
-.roadmap-item.done .phase-desc {
-  color: var(--text-primary);
-}
-
-/* ===========================
    FOOTER
    =========================== */
 footer {
@@ -1138,7 +777,6 @@ footer .footer-links a {
   text-decoration: none;
   transition: color 0.2s ease;
 }
-footer .footer-links a:hover { color: var(--amber); }
 
 
 /* ===========================
@@ -1148,11 +786,7 @@ footer .footer-links a:hover { color: var(--amber); }
   .problem-grid { grid-template-columns: 1fr; gap: 2rem; }
   .layers-grid { grid-template-columns: 1fr; }
   .tech-grid { grid-template-columns: 1fr; }
-  .perf-grid { grid-template-columns: 1fr; }
-  .network-grid { grid-template-columns: repeat(2, 1fr); }
-  .network-connections { display: none; }
   .hero-content { grid-template-columns: minmax(0, 1fr); }
-  .stack-row { grid-template-columns: 120px 1fr; }
 }
 
 @media (max-width: 600px) {
@@ -1161,7 +795,6 @@ footer .footer-links a:hover { color: var(--amber); }
   .site-nav { padding: 1rem 1.25rem; gap: 1rem; }
   .site-nav .wordmark { font-size: 1.2rem; }
   .hero { min-height: calc(100vh - 4rem); }
-  .network-grid { grid-template-columns: 1fr; }
   .pipeline { flex-direction: column; align-items: stretch; gap: 0; }
   .pipeline-arrow { transform: rotate(90deg); padding: 0.15rem 0; align-self: center; }
   .pipeline-node { min-width: 100%; }
@@ -1210,13 +843,13 @@ footer .footer-links a:hover { color: var(--amber); }
         <label><input type="radio" name="install" class="sr-only">Cargo</label>
         <pre class="code-block"><span>cargo install numa</span>
 <span>sudo "$(command -v numa)" install</span></pre>
-        <button type="button" aria-live="polite">Copy Commands</button>
+        <button type="button" aria-live="polite">Copy commands</button>
         <p><code>numa install</code> runs Numa as a system service, makes it your system DNS, serves <code>.numa</code> names on local ports 80 and 443 and adds a local CA to the trust store. <code>numa uninstall</code> reverses all of it. On Windows, use an administrator PowerShell and reboot after either one. Docker and Nix: <a href="https://github.com/razvandimescu/numa#quick-start">see the README</a>.</p>
         <details>
           <summary>Before you install</summary>
           <ul>
             <li>On macOS and Linux, other devices on your network can use Numa as their DNS too. <code>[server] allow_from</code> limits who can.</li>
-            <li>If Numa stops, launchd or systemd restarts it. Until it is back, DNS lookups fail.</li>
+            <li>If Numa stops, launchd, systemd or the Windows service manager restarts it. Until it is back, DNS lookups fail.</li>
             <li>Settings live in one file that <code>numa config edit</code> opens. The dashboard is at <code>localhost:5380</code>. From another device it asks for the token that <code>sudo numa token</code> prints.</li>
             <li>For an iPhone, set <code>[mobile] enabled = true</code> and run <code>numa setup-phone</code>.</li>
           </ul>
@@ -1244,11 +877,10 @@ footer .footer-links a:hover { color: var(--amber); }
       </div>
       <div class="dns-diagram reveal reveal-delay-2">
         <div class="dns-node"><span class="node-dot dim"></span>Your browser</div>
-        <div class="dns-node"><span class="node-dot dim"></span>Your ISP / OS resolver</div>
-        <div class="dns-arrows">|</div>
+        <div class="dns-arrows" aria-hidden="true">|</div>
         <div class="bottleneck-label">Single point of failure</div>
-        <div class="dns-node central"><span class="node-dot red"></span>Cloudflare 1.1.1.1 / Google 8.8.8.8</div>
-        <div class="dns-arrows">|</div>
+        <div class="dns-node central"><span class="node-dot red"></span>Your ISP or a public resolver (1.1.1.1 / 8.8.8.8)</div>
+        <div class="dns-arrows" aria-hidden="true">|</div>
         <div class="dns-node"><span class="node-dot dim"></span>ICANN root servers</div>
         <div class="dns-node"><span class="node-dot dim"></span>TLD nameservers (.com, .io, &hellip;)</div>
         <div class="dns-node"><span class="node-dot dim"></span>Authoritative nameservers</div>
@@ -1304,7 +936,7 @@ footer .footer-links a:hover { color: var(--amber); }
           <li><code>numa friend grant alice wiki</code> shares one service, not your whole network</li>
           <li>A friend is a name plus an Ed25519 key. No account on either side.</li>
           <li>Direct through NAT by hole punching, or through a relay that only sees encrypted traffic</li>
-          <li>Built on <a href="https://github.com/razvandimescu/natty">natty</a>, our open NAT traversal library</li>
+          <li>Built on <a href="https://github.com/razvandimescu/natty">natty</a>, an open-source NAT traversal library by the same author</li>
         </ul>
       </div>
     </div>
@@ -1483,125 +1115,6 @@ footer .footer-links a:hover { color: var(--amber); }
 
 <div class="section-road" aria-hidden="true"><div class="roman-bricks"></div></div>
 
-<!-- ==================== PERFORMANCE ==================== -->
-<section class="perf-section" id="performance">
-  <div class="container">
-    <div class="reveal">
-      <div class="section-label" style="color: var(--emerald)">Performance</div>
-      <h2>Measured, not claimed</h2>
-      <p class="lead">Benchmarked with <code style="font-size:0.85em">dig</code> against public resolvers on the same machine. Cached answers come back in under 1 ms.</p>
-    </div>
-
-    <div class="perf-grid">
-      <div class="reveal reveal-delay-1">
-        <div class="perf-table-wrapper">
-          <table class="perf-table">
-            <caption class="sr-only">DNS resolver latency comparison</caption>
-            <thead>
-              <tr>
-                <th>Resolver</th>
-                <th>Avg</th>
-                <th>P50</th>
-                <th>P99</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr class="perf-highlight">
-                <td>Numa (cached)</td>
-                <td>&lt;1&nbsp;ms</td>
-                <td>&lt;1&nbsp;ms</td>
-                <td>&lt;1&nbsp;ms</td>
-              </tr>
-              <tr>
-                <td>Numa (cold)</td>
-                <td>9&nbsp;ms</td>
-                <td>9&nbsp;ms</td>
-                <td>18&nbsp;ms</td>
-              </tr>
-              <tr>
-                <td>System resolver</td>
-                <td>9&nbsp;ms</td>
-                <td>8&nbsp;ms</td>
-                <td>44&nbsp;ms</td>
-              </tr>
-              <tr>
-                <td>Quad9</td>
-                <td>15&nbsp;ms</td>
-                <td>13&nbsp;ms</td>
-                <td>43&nbsp;ms</td>
-              </tr>
-              <tr>
-                <td>Cloudflare</td>
-                <td>19&nbsp;ms</td>
-                <td>14&nbsp;ms</td>
-                <td>132&nbsp;ms</td>
-              </tr>
-              <tr>
-                <td>Google</td>
-                <td>22&nbsp;ms</td>
-                <td>17&nbsp;ms</td>
-                <td>37&nbsp;ms</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-
-        <div class="perf-bar-group">
-          <div class="perf-bar-row">
-            <span class="perf-bar-label">Numa</span>
-            <div class="perf-bar-track"><div class="perf-bar-fill emerald" style="width: 2%"></div></div>
-            <span class="perf-bar-ms">&lt;1&nbsp;ms</span>
-          </div>
-          <div class="perf-bar-row">
-            <span class="perf-bar-label">System</span>
-            <div class="perf-bar-track"><div class="perf-bar-fill dim" style="width: 20%"></div></div>
-            <span class="perf-bar-ms">9&nbsp;ms</span>
-          </div>
-          <div class="perf-bar-row">
-            <span class="perf-bar-label">Quad9</span>
-            <div class="perf-bar-track"><div class="perf-bar-fill dim" style="width: 33%"></div></div>
-            <span class="perf-bar-ms">15&nbsp;ms</span>
-          </div>
-          <div class="perf-bar-row">
-            <span class="perf-bar-label">Cloudflare</span>
-            <div class="perf-bar-track"><div class="perf-bar-fill dim" style="width: 42%"></div></div>
-            <span class="perf-bar-ms">19&nbsp;ms</span>
-          </div>
-          <div class="perf-bar-row">
-            <span class="perf-bar-label">Google</span>
-            <div class="perf-bar-track"><div class="perf-bar-fill dim" style="width: 49%"></div></div>
-            <span class="perf-bar-ms">22&nbsp;ms</span>
-          </div>
-        </div>
-      </div>
-
-      <div class="perf-sidebar reveal reveal-delay-2">
-        <div class="perf-stat">
-          <div class="perf-stat-value emerald">740&nbsp;ns</div>
-          <div class="perf-stat-label">Cached answer inside the process, with no network: parse the query, look it up in the cache, write the response</div>
-        </div>
-        <div class="perf-stat">
-          <div class="perf-stat-value teal">2.2M</div>
-          <div class="perf-stat-label">Queries per second through the pipeline on one thread, batched</div>
-        </div>
-        <div class="perf-stat">
-          <div class="perf-stat-value amber">10&ndash;27&nbsp;&micro;s</div>
-          <div class="perf-stat-label">DNSSEC signature check: RSA/SHA-256 10&nbsp;&micro;s, Ed25519 19&nbsp;&micro;s, ECDSA P&#8209;256 27&nbsp;&micro;s. DS digest: 0.2&nbsp;&micro;s.</div>
-        </div>
-
-        <p class="perf-note">
-          Cold queries match the system resolver, because the upstream&rsquo;s round-trip time sets their speed, not Numa. We don&rsquo;t claim to be faster when the network is the limit.
-          <br><br>
-          Benchmarks are reproducible: <code style="font-size:0.85em">cargo bench</code> for micro-benchmarks (the figures above are from an Apple M5 Max), <code style="font-size:0.85em">python3 bench/dns-bench.sh</code> for end-to-end.
-          <a href="https://github.com/razvandimescu/numa/tree/main/bench">Methodology <span aria-hidden="true">&rarr;</span></a>
-        </p>
-      </div>
-    </div>
-  </div>
-</section>
-
-<div class="section-road on-surface" aria-hidden="true"><div class="roman-bricks"></div></div>
-
 <!-- ==================== TECHNICAL ==================== -->
 <section id="technical">
   <div class="container">
@@ -1616,7 +1129,7 @@ footer .footer-links a:hover { color: var(--amber); }
         <dd>Rust + tokio async (rt-multi-thread)</dd>
 
         <dt>DNS libraries</dt>
-        <dd>None. The wire protocol is parsed from scratch.</dd>
+        <dd>None, direct or transitive. The wire protocol is parsed from scratch (see <a href="https://github.com/razvandimescu/numa/blob/main/Cargo.toml">Cargo.toml</a>).</dd>
 
         <dt>Resolution modes</dt>
         <dd>Forward (DoH, DoT or plain UDP upstreams), recursive (iterative from root hints, with DNSSEC), ODoH through a relay, or auto (recursive when the root servers answer, forward otherwise)</dd>
@@ -1624,11 +1137,11 @@ footer .footer-links a:hover { color: var(--amber); }
         <dt>Listeners</dt>
         <dd>UDP:53 + TCP:53 (plain DNS), DoT:853 (RFC 7858 + ALPN), HTTP proxy :80 / HTTPS proxy :443 with DoH at /dns-query, dashboard :5380</dd>
 
+        <dt>Benchmarks</dt>
+        <dd>Micro-benchmarks and an end-to-end comparison script live in <a href="https://github.com/razvandimescu/numa/tree/main/bench">bench/</a>.</dd>
         <dt>DNSSEC</dt>
         <dd>Chain of trust checked with ring: RSA/SHA-256, RSA/SHA-512, ECDSA P-256, ECDSA P-384, Ed25519. NSEC/NSEC3 denial proofs. EDNS0 DO bit, 1232-byte payload (DNS Flag Day 2020).</dd>
 
-        <dt>Dependencies</dt>
-        <dd>tokio, axum, hyper, ring (DNSSEC), reqwest (DoH), odoh-rs (ODoH), rcgen + rustls + tokio-rustls (TLS/DoT), socket2 (multicast), serde. No transitive DNS library.</dd>
 
         <dt>Packet format</dt>
         <dd>RFC 1035 compliant. EDNS0 OPT pseudo-record. Parses A, AAAA, NS, CNAME, MX, SOA, SRV, HTTPS, DNSKEY, DS, RRSIG, NSEC, NSEC3.</dd>
@@ -1647,72 +1160,6 @@ footer .footer-links a:hover { color: var(--amber); }
   </div>
 </section>
 
-<div class="section-road" aria-hidden="true"><div class="roman-bricks"></div></div>
-
-<!-- ==================== ROADMAP ==================== -->
-<section class="roadmap">
-  <div class="container">
-    <div class="reveal">
-      <div class="section-label">Roadmap</div>
-      <h2>Where we&rsquo;re going</h2>
-        <p class="lead">Phases 0 to 11 have shipped. Phase 12 is in progress.</p>
-    </div>
-    <div class="roadmap-list reveal reveal-delay-1">
-      <div class="roadmap-item done">
-        <span class="phase">Phase 0</span>
-        <span class="phase-desc">DNS proxy core: zones, caching, forwarding, async tokio runtime</span>
-      </div>
-      <div class="roadmap-item done">
-        <span class="phase">Phase 1</span>
-        <span class="phase-desc">Override layer + REST API for programmatic DNS control</span>
-      </div>
-      <div class="roadmap-item done">
-        <span class="phase">Phase 2</span>
-        <span class="phase-desc">Ad &amp; tracker blocking: Hagezi Pro, live dashboard, one-click allowlist</span>
-      </div>
-      <div class="roadmap-item done">
-        <span class="phase">Phase 3</span>
-        <span class="phase-desc">System integration: auto-discovery of OS DNS routing, one-command install</span>
-      </div>
-      <div class="roadmap-item done">
-        <span class="phase">Phase 4</span>
-        <span class="phase-desc">Local service proxy: .numa domains, HTTP/HTTPS reverse proxy, auto TLS, WebSocket</span>
-      </div>
-      <div class="roadmap-item done">
-        <span class="phase">Phase 5</span>
-        <span class="phase-desc">DNS-over-HTTPS: encrypted upstream, HTTP/2 connection pooling</span>
-      </div>
-      <div class="roadmap-item done">
-        <span class="phase">Phase 6</span>
-        <span class="phase-desc">Recursive resolution: resolve from root nameservers, no upstream dependency</span>
-      </div>
-      <div class="roadmap-item done">
-        <span class="phase">Phase 7</span>
-        <span class="phase-desc">DNSSEC validation: chain-of-trust, NSEC/NSEC3 denial proofs, RSA + ECDSA + Ed25519</span>
-      </div>
-      <div class="roadmap-item done">
-        <span class="phase">Phase 8</span>
-        <span class="phase-desc">Hostile-network resilience: TCP fallback with UDP auto-disable when ISPs block :53, RFC 7816 query minimization</span>
-      </div>
-      <div class="roadmap-item done">
-        <span class="phase">Phase 9</span>
-        <span class="phase-desc">Windows support: cross-platform install/uninstall, <code>netsh</code> DNS config, service integration</span>
-      </div>
-      <div class="roadmap-item done">
-        <span class="phase">Phase 10</span>
-        <span class="phase-desc">DNS-over-TLS listener (RFC 7858): ALPN enforcement, persistent connections, self-signed or BYO cert</span>
-      </div>
-      <div class="roadmap-item done">
-        <span class="phase">Phase 11</span>
-        <span class="phase-desc">Oblivious DoH (RFC 9230): anonymized client mode + public relay (<code>numa relay</code>), no single party sees both who asked and what was asked</span>
-      </div>
-      <div class="roadmap-item phase-amber">
-        <span class="phase">Phase 12</span>
-        <span class="phase-desc">In progress. Friend-to-friend sharing: <code>&lt;service&gt;.&lt;friend&gt;.numa</code> over natty, granted per service</span>
-      </div>
-    </div>
-  </div>
-</section>
 
 <!-- ==================== FOOTER ==================== -->
 <footer>
@@ -1746,7 +1193,7 @@ document.querySelectorAll('.reveal').forEach(el => observer.observe(el));
 document.querySelector('.install button').onclick = async function () {
   await navigator.clipboard.writeText(document.querySelector('.install label:has(:checked) + pre').textContent);
   this.textContent = 'Copied';
-  setTimeout(() => { this.textContent = 'Copy Commands'; }, 1500);
+  setTimeout(() => { this.textContent = 'Copy commands'; }, 1500);
 };
 </script>
 
