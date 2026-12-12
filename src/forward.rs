@@ -836,6 +836,17 @@ where
     Ok(data)
 }
 
+/// The flag records padding we added, not padding the client already requested.
+fn upstream_query(wire: &[u8], transport: UpstreamTransport) -> (Vec<u8>, bool) {
+    use UpstreamTransport::*;
+    let mut sent = match transport {
+        Udp => return (wire.to_vec(), false),
+        _ => crate::wire::maximize_payload(wire).into_owned(),
+    };
+    let added_padding = matches!(transport, Doh | Dot | Odoh) && crate::wire::pad_query(&mut sent);
+    (sent, added_padding)
+}
+
 /// One reply path for every transport: dispatch, validate, and resolve TC=1.
 /// A truncated reply never leaves this function — it is uncacheable, and our
 /// own clients' TCP retries re-enter this same path. UDP keeps the datagram
@@ -856,10 +867,7 @@ pub async fn forward_query_raw(
         return Err("query shorter than a DNS header".into());
     }
     let start = Instant::now();
-    let mut sent = match upstream {
-        Upstream::Udp(_) => wire.to_vec(),
-        _ => crate::wire::maximize_payload(wire).into_owned(),
-    };
+    let (mut sent, added_padding) = upstream_query(wire, upstream.transport());
     crate::wire::patch_id(&mut sent, crate::packet::random_id());
     let resp = match upstream {
         Upstream::Udp(addr) => forward_udp_raw(&sent, *addr, timeout_duration).await,
@@ -906,6 +914,9 @@ pub async fn forward_query_raw(
         if crate::wire::is_truncated(&resp) {
             return Err("upstream truncated the TCP retry".into());
         }
+    }
+    if added_padding {
+        crate::wire::strip_padding(&mut resp);
     }
     resp[..2].copy_from_slice(&wire[..2]);
     Ok(resp)
@@ -2358,6 +2369,62 @@ mod tests {
         let edns = asked.edns.expect("OPT present");
         assert_eq!(edns.udp_payload_size, crate::wire::MAX_UPSTREAM_PAYLOAD);
         assert!(edns.do_bit, "DO survives the payload patch");
+    }
+
+    #[test]
+    fn only_encrypted_transports_pad_the_query() {
+        use UpstreamTransport::*;
+        for name in ["a.test", "a-considerably-longer-name.example.test"] {
+            let query = to_wire(&DnsPacket::query(1, name, QueryType::A));
+            let wire = crate::wire::ensure_do_bit(&query);
+            assert_eq!(upstream_query(&wire, Udp), (wire.to_vec(), false));
+            assert_eq!(
+                upstream_query(&wire, Tcp),
+                (crate::wire::maximize_payload(&wire).into_owned(), false)
+            );
+            for transport in [Doh, Dot, Odoh] {
+                let (sent, added) = upstream_query(&wire, transport);
+                assert!(added);
+                assert_eq!(sent.len(), 128);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn doh_strips_only_our_padding() {
+        let mut query = make_query();
+        let mut reply = make_response(&query);
+        let cookie = [0, 10, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8];
+        let padded = [&[0, 12, 0, 1, 0][..], &cookie].concat();
+        reply.edns = Some(EdnsOpt {
+            options: padded.clone(),
+            ..Default::default()
+        });
+        let (upstream, mut rx) = doh_upstream(to_wire(&reply)).await;
+        for options in [cookie.to_vec(), padded] {
+            query.edns = Some(EdnsOpt {
+                options: options.clone(),
+                ..Default::default()
+            });
+            let resp = forward_query_raw(&to_wire(&query), &upstream, Duration::from_secs(2))
+                .await
+                .unwrap();
+            let sent = rx.recv().await.unwrap();
+            assert_eq!(sent.len(), 128);
+            let parse = |w: &[u8]| {
+                DnsPacket::from_buffer(&mut BytePacketBuffer::from_bytes(w))
+                    .unwrap()
+                    .edns
+                    .unwrap()
+                    .options
+            };
+            let upstream_options = parse(&sent);
+            assert_eq!(&upstream_options[..cookie.len()], &cookie);
+            let padding = &upstream_options[cookie.len()..];
+            assert_eq!(&padding[..4], &[0, 12, 0, (padding.len() - 4) as u8]);
+            assert!(padding[4..].iter().all(|b| *b == 0));
+            assert_eq!(parse(&resp), options);
+        }
     }
 
     #[tokio::test]
