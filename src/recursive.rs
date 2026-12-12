@@ -579,12 +579,20 @@ fn referral_zone(response: &DnsPacket) -> Option<String> {
 /// while we walk under `attacker.com`) and poison its NS in cache. Names carry
 /// no trailing dot; the root (`.`, or `` off the wire) is above everything.
 pub(crate) fn zone_in_bailiwick(zone: &str, parent: &str) -> bool {
-    parent == "."
-        || parent.is_empty()
-        || zone.eq_ignore_ascii_case(parent)
-        || zone
-            .to_ascii_lowercase()
-            .ends_with(&format!(".{}", parent.to_ascii_lowercase()))
+    if parent == "." || parent.is_empty() || zone.eq_ignore_ascii_case(parent) {
+        return true;
+    }
+    // The dot before `parent` must end a label: an odd run of backslashes escapes it.
+    let Some(dot) = zone.len().checked_sub(parent.len() + 1) else {
+        return false;
+    };
+    let bytes = zone.as_bytes();
+    let backslashes = bytes[..dot]
+        .iter()
+        .rev()
+        .take_while(|&&b| b == b'\\')
+        .count();
+    bytes[dot] == b'.' && backslashes % 2 == 0 && zone[dot + 1..].eq_ignore_ascii_case(parent)
 }
 
 /// RFC 7816 query minimization (conservative): only minimize at root.
@@ -1223,6 +1231,8 @@ mod tests {
         ));
         assert!(zone_in_bailiwick("amazon.com", "amazon.com")); // NODATA re-lists own NS
         assert!(zone_in_bailiwick("Amazon.COM", "com")); // case-insensitive
+        assert!(zone_in_bailiwick("a\\.b.example.com", "example.com"));
+        assert!(zone_in_bailiwick("a\\\\.b.example.com", "b.example.com"));
     }
 
     #[test]
@@ -1234,6 +1244,7 @@ mod tests {
         assert!(!zone_in_bailiwick("com", "amazon.com")); // refer up
         assert!(!zone_in_bailiwick("evil.com", "com.evil.com")); // suffix-substring, not label boundary
         assert!(!zone_in_bailiwick("notamazon.com", "amazon.com")); // shares suffix, wrong label
+        assert!(!zone_in_bailiwick("a\\.b.example.com", "b.example.com")); // `\.` is inside a label
     }
 
     #[test]
