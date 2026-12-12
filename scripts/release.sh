@@ -31,6 +31,12 @@ if git tag -l "$TAG" | grep -q .; then
   exit 1
 fi
 
+# DNSSEC verdicts against public test zones; a FAIL stops the release here.
+cargo build --release
+rows=(tests/live-zones.txt)
+[ -f docs/security/live-zones-gaps.txt ] && rows+=(docs/security/live-zones-gaps.txt)
+tests/live-zones.sh "${rows[@]}"
+
 CURRENT=$(grep '^version = ' Cargo.toml | head -1 | sed 's/version = "\(.*\)"/\1/')
 echo "Bumping $CURRENT -> $VERSION"
 
