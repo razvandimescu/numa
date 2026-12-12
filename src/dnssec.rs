@@ -26,8 +26,8 @@ pub struct ValidationStats {
 }
 
 // KeyTrap (CVE-2023-50387): colliding key tags make RRSIGs x DNSKEYs checks
-// quadratic, and each valid signature re-walks its chain. Headroom covers long
-// CNAME chains, which re-walk a chain per RRset.
+// quadratic. A validation walks each name once and every step deeper costs a
+// check, so the same budget bounds the walk.
 const MAX_SIGNATURE_CHECKS: u16 = 128;
 
 fn signature_budget_spent(stats: &Mutex<ValidationStats>) -> bool {
@@ -185,7 +185,7 @@ async fn response_status(
             }
             continue;
         }
-        match verify_rrset(rrset, &matching_rrsigs, ctx).await {
+        match verify_rrset(name, *qtype, rrset, &matching_rrsigs, ctx).await {
             RrsetVerdict::Verified => {}
             RrsetVerdict::Insecure => status = DnssecStatus::Insecure,
             RrsetVerdict::Bogus => {
@@ -315,12 +315,19 @@ fn cut_at<'a>(
     keys: &[DnsRecord],
     stats: &Mutex<ValidationStats>,
 ) -> Cut<'a> {
+    use crate::header::ResultCode::{NOERROR, NXDOMAIN};
+    if !matches!(response.header.rescode, NOERROR | NXDOMAIN) {
+        return Cut::Unproven;
+    }
     let rrsigs = rrsigs_in(response);
-    let ds: Vec<&DnsRecord> = response
-        .answers
-        .iter()
-        .filter(|r| matches!(r, DnsRecord::DS { .. }) && same_name(r.domain(), child))
-        .collect();
+    let owned = |qtype: QueryType| -> Vec<&'a DnsRecord> {
+        response
+            .answers
+            .iter()
+            .filter(|r| r.query_type() == qtype && same_name(r.domain(), child))
+            .collect()
+    };
+    let ds = owned(QueryType::DS);
     if !ds.is_empty() {
         if !signed_by(&rrsigs, &ds, apex, keys, stats) {
             return Cut::Unproven;
@@ -334,15 +341,22 @@ fn cut_at<'a>(
             Cut::Delegated(usable)
         };
     }
+    // The answer for a name that holds a CNAME is that CNAME, and a CNAME
+    // never shares its name with NS (RFC 2181 §10.1).
+    let cname = owned(QueryType::CNAME);
+    if !cname.is_empty() {
+        return if signed_by(&rrsigs, &cname, apex, keys, stats) {
+            Cut::Inside
+        } else {
+            Cut::Unproven
+        };
+    }
     let proof = &response.authorities;
     if !proof_signed_by(proof, &rrsigs, apex, keys, stats) {
         return Cut::Unproven;
     }
-    let nxdomain = response.header.rescode == crate::header::ResultCode::NXDOMAIN;
-    let nodata = response.header.rescode == crate::header::ResultCode::NOERROR;
     let ns = QueryType::NS.to_num();
-    match validate_denial(proof, child, QueryType::DS.to_num(), nxdomain) {
-        DnssecStatus::Secure if !nodata => Cut::Unproven,
+    match validate_denial(proof, child, QueryType::DS.to_num(), false) {
         // A delegation lists NS, so a proof that also denies NS shows none.
         DnssecStatus::Secure
             if validate_denial(proof, child, ns, false) == DnssecStatus::Secure =>
@@ -499,8 +513,11 @@ fn matching_rrsigs_for<'a>(
 }
 
 /// An RRset is Verified when an RRSIG verifies with the keys the walk proves
-/// for its signer, and Insecure when the walk proves the signer unsigned.
+/// for its signer and that zone holds the RRset, and Insecure when the walk
+/// proves the signer unsigned.
 async fn verify_rrset(
+    name: &str,
+    qtype: QueryType,
     rrset: &[&DnsRecord],
     matching_rrsigs: &[&DnsRecord],
     ctx: &ValidationCtx<'_>,
@@ -515,6 +532,7 @@ async fn verify_rrset(
                 if keys
                     .iter()
                     .any(|dk| rrsig_verified_by(rrsig, dk, rrset, ctx.stats))
+                    && zone_holds(&apex, &keys, name, qtype, ctx).await
                 {
                     return RrsetVerdict::Verified;
                 }
@@ -526,9 +544,33 @@ async fn verify_rrset(
     verdict
 }
 
+/// RFC 4035 §5.3.1: the signer must be the zone that holds the RRset. A proof
+/// from `apex` that the name sits in it without NS rules out every cut above
+/// that name too: names below a cut are not in a zone's NSEC or NSEC3 chain.
+async fn zone_holds(
+    apex: &str,
+    keys: &Arc<[DnsRecord]>,
+    owner: &str,
+    qtype: QueryType,
+    ctx: &ValidationCtx<'_>,
+) -> bool {
+    let names = enclosing_names(owner);
+    let name = match qtype {
+        QueryType::DS => names.iter().rev().nth(1).copied().unwrap_or("."),
+        _ => owner,
+    };
+    same_name(name, apex)
+        || matches!(descend(name, apex, keys, ctx).await,
+            Zone::Signed { apex: holder, .. } if same_name(&holder, apex))
+}
+
+const DNSKEY_ZONE: u16 = 0x0100;
+const DNSKEY_REVOKE: u16 = 0x0080;
+
 /// The chain's single signature gate: does `dk` make a time-valid RRSIG `rrsig`
-/// over `rrset`? Matches algorithm + key tag, checks validity window, then
-/// verifies the signature over the canonical RRset bytes.
+/// over `rrset`? Only a zone key of protocol 3 that is not revoked may sign
+/// (RFC 4034 §2.1, RFC 5011 §2.1). Matches algorithm + key tag, checks the
+/// validity window, then verifies the signature over the canonical RRset bytes.
 fn rrsig_verified_by(
     rrsig: &DnsRecord,
     dk: &DnsRecord,
@@ -556,6 +598,9 @@ fn rrsig_verified_by(
         return false;
     };
     if dk_algo != algorithm
+        || flags & DNSKEY_ZONE == 0
+        || flags & DNSKEY_REVOKE != 0
+        || *protocol != 3
         || compute_key_tag(*flags, *protocol, *dk_algo, public_key) != *key_tag
         || !is_rrsig_time_valid(*expiration, *inception)
         || !spend_signature_check(stats)
@@ -2197,7 +2242,7 @@ mod tests {
 
         let ctx = ValidationCtx::new(&cache, &[], &srtt, &anchors, &stats);
         let rrsigs = matching_rrsigs_for(&[&rrsig], owner, QueryType::A);
-        verify_rrset(&[&a], &rrsigs, &ctx).await
+        verify_rrset(a.domain(), QueryType::A, &[&a], &rrsigs, &ctx).await
     }
 
     #[tokio::test]
@@ -2254,7 +2299,7 @@ mod tests {
                 .unwrap()
                 .insert("sub.test", QueryType::DS, &mk_pkt(ds_answer));
             let ctx = ValidationCtx::new(&cache, &[], &srtt, &anchors, &stats);
-            let verdict = verify_rrset(&[&a], &[&rrsig], &ctx).await;
+            let verdict = verify_rrset(a.domain(), QueryType::A, &[&a], &[&rrsig], &ctx).await;
             assert_eq!(verdict, RrsetVerdict::Insecure);
         }
     }
@@ -2284,7 +2329,7 @@ mod tests {
         let a = a_at(&format!("www.{deepest}"));
         let rrsig = mk_rrsig(&mk_signer(257), deepest, QueryType::A, &[&a]);
         let ctx = ValidationCtx::new(&cache, &[], &srtt, &anchors, &stats);
-        let verdict = verify_rrset(&[&a], &[&rrsig], &ctx).await;
+        let verdict = verify_rrset(a.domain(), QueryType::A, &[&a], &[&rrsig], &ctx).await;
         let s = stats.lock().unwrap();
         let lookups = s.ds_cache_hits + s.ds_fetches + s.dnskey_cache_hits + s.dnskey_fetches;
         assert_eq!(verdict, RrsetVerdict::Bogus);
@@ -2314,17 +2359,22 @@ mod tests {
                 .unwrap()
                 .insert(zone, QueryType::DNSKEY, &keys);
             let a = a_at(&format!("www.{zone}"));
+            cache_in_zone(cache, &child, zone, a.domain());
             let rrsig = mk_rrsig(&child, zone, QueryType::A, &[&a]);
             async move {
                 let ctx = ValidationCtx::new(cache, &[], srtt, anchors, stats);
-                verify_rrset(&[&a], &[&rrsig], &ctx).await
+                verify_rrset(a.domain(), QueryType::A, &[&a], &[&rrsig], &ctx).await
             }
         };
-        cache_ds_denial(cache, &ksk, "b.test", &[nsec("test", "a.b.test")]);
+        cache_ds_denial(cache, &ksk, "test", "b.test", &[nsec("test", "a.b.test")]);
         let grandchild = mk_ds("a.b.test", &mk_dnskey("a.b.test", &child));
         let mut junk_first = signed_by_test(&ksk, std::slice::from_ref(&grandchild));
+        let mut corrupt = junk_first[1].clone();
+        if let DnsRecord::RRSIG { signature, .. } = &mut corrupt {
+            signature[0] ^= 0xFF;
+        }
         let junk = mk_rrsig(&mk_signer(257), "b.test", QueryType::DS, &[&grandchild]);
-        junk_first.insert(1, junk);
+        junk_first.splice(1..1, [junk, corrupt]);
         assert_eq!(
             verdict("a.b.test", junk_first).await,
             RrsetVerdict::Verified
@@ -2341,24 +2391,21 @@ mod tests {
         assert_eq!(signed_by_an_unrelated_zone, RrsetVerdict::Bogus);
     }
 
-    // Sign `record` in zone "test" (DNSKEY pre-seeded in cache), corrupt the
-    // signature, and validate the full response.
-    async fn tampered_rrset_status(record: DnsRecord) -> DnssecStatus {
-        let (cache, srtt, _stats) = empty_ctx();
-        let zsk = mk_signer(256);
-        cache.write().unwrap().insert(
-            "test",
-            QueryType::DNSKEY,
-            &mk_pkt(vec![mk_dnskey("test", &zsk)]),
-        );
-
-        let mut rrsig = mk_rrsig(&zsk, "test", record.query_type(), &[&record]);
-        if let DnsRecord::RRSIG { signature, .. } = &mut rrsig {
+    // Sign `record` in the chained zone "test", flip a signature byte when
+    // `tamper`, and validate the full response.
+    async fn signed_rrset_status(record: DnsRecord, tamper: bool) -> DnssecStatus {
+        let (cache, srtt, stats) = empty_ctx();
+        let (ksk, anchors) = seed_chained_test_zone(&cache);
+        cache_in_zone(&cache, &ksk, "test", record.domain());
+        let qtype = QueryType::from_num(record.query_type().to_num());
+        let mut rrsig = mk_rrsig(&ksk, "test", qtype, &[&record]);
+        if let (true, DnsRecord::RRSIG { signature, .. }) = (tamper, &mut rrsig) {
             signature[0] ^= 0xFF;
         }
-
-        let response = mk_pkt(vec![record, rrsig]);
-        validate_response(&response, &cache, &[], &srtt).await.0
+        let mut response = DnsPacket::query(0, record.domain(), qtype);
+        response.answers = vec![record, rrsig];
+        let ctx = ValidationCtx::new(&cache, &[], &srtt, &anchors, &stats);
+        response_status(&response, &rrsigs_in(&response), &ctx).await
     }
 
     // Issue #324: TXT has no DnsRecord variant, so group_rrsets keyed the rrset
@@ -2369,7 +2416,11 @@ mod tests {
     async fn issue_324_tampered_txt_must_not_report_secure() {
         let txt = mk_unknown("www.test", QueryType::TXT, b"\x10v=spf1 -all TAMPERED");
         assert_eq!(
-            tampered_rrset_status(txt).await,
+            signed_rrset_status(txt.clone(), false).await,
+            DnssecStatus::Secure
+        );
+        assert_eq!(
+            signed_rrset_status(txt, true).await,
             DnssecStatus::Bogus,
             "TXT rrset with an unverifiable signature must not report Secure"
         );
@@ -2378,12 +2429,12 @@ mod tests {
     // Control: the identical tamper on a type WITH a DnsRecord variant is caught.
     #[tokio::test]
     async fn issue_324_control_tampered_a_is_bogus() {
-        let a = DnsRecord::A {
-            domain: "www.test".into(),
-            addr: "6.6.6.6".parse().unwrap(),
-            ttl: 3600,
-        };
-        assert_eq!(tampered_rrset_status(a).await, DnssecStatus::Bogus);
+        let a = a_at("www.test");
+        assert_eq!(
+            signed_rrset_status(a.clone(), false).await,
+            DnssecStatus::Secure
+        );
+        assert_eq!(signed_rrset_status(a, true).await, DnssecStatus::Bogus);
     }
 
     fn b64(s: &str) -> Vec<u8> {
@@ -2621,14 +2672,15 @@ mod tests {
     }
 
     // Verifying www.test walks down from the root: DNSKEY(.), check DNSKEY(.),
-    // DS(test), check DS, DNSKEY(test), check DNSKEY(test), check A. Leaving
-    // fewer checks exhausts the budget at each step in turn; no lookup may
-    // follow the last check.
+    // DS(test), check DS, DNSKEY(test), check DNSKEY(test), check A, then
+    // DS(www.test) and a check of its proof. Leaving fewer checks exhausts the
+    // budget at each step in turn; no lookup may follow the last check.
     #[tokio::test]
     async fn spent_signature_budget_stops_validation() {
         let max = MAX_SIGNATURE_CHECKS;
         for (spent, expected, lookups) in [
-            (max - 4, RrsetVerdict::Verified, 3),
+            (max - 5, RrsetVerdict::Verified, 4),
+            (max - 4, RrsetVerdict::Bogus, 3),
             (max - 3, RrsetVerdict::Bogus, 3),
             (max - 2, RrsetVerdict::Bogus, 2),
             (max - 1, RrsetVerdict::Bogus, 1),
@@ -2636,6 +2688,7 @@ mod tests {
         ] {
             let (cache, srtt, stats) = empty_ctx();
             let (ksk, anchors) = seed_chained_test_zone(&cache);
+            cache_in_zone(&cache, &ksk, "test", "www.test");
             stats.lock().unwrap().signature_checks = spent;
             let a = DnsRecord::A {
                 domain: "www.test".into(),
@@ -2644,7 +2697,7 @@ mod tests {
             };
             let rrsig = mk_rrsig(&ksk, "test", QueryType::A, &[&a]);
             let ctx = ValidationCtx::new(&cache, &[], &srtt, &anchors, &stats);
-            let verdict = verify_rrset(&[&a], &[&rrsig], &ctx).await;
+            let verdict = verify_rrset(a.domain(), QueryType::A, &[&a], &[&rrsig], &ctx).await;
             assert_eq!(verdict, expected, "{spent} checks already spent");
             let stats = stats.lock().unwrap();
             assert!(stats.signature_checks <= max);
@@ -2663,12 +2716,137 @@ mod tests {
         let (cache, srtt, stats) = empty_ctx();
         let (ksk, anchors) = seed_chained_test_zone(&cache);
         let records: Vec<DnsRecord> = (0..40).map(|i| a_at(&format!("h{i}.test"))).collect();
+        for record in &records {
+            cache_in_zone(&cache, &ksk, "test", record.domain());
+        }
         let ctx = ValidationCtx::new(&cache, &[], &srtt, &anchors, &stats);
         let mut response = DnsPacket::query(0, "h0.test", QueryType::A);
         response.answers = signed_by_test(&ksk, &records);
         let status = response_status(&response, &rrsigs_in(&response), &ctx).await;
         assert_eq!(status, DnssecStatus::Secure);
-        assert_eq!(stats.lock().unwrap().signature_checks, 3 + 40);
+        assert_eq!(stats.lock().unwrap().signature_checks, 3 + 2 * 40);
+    }
+
+    // An island of security: "test" proves island.test has NS and no DS, so
+    // data island.test signs itself is Insecure, not Bogus.
+    #[tokio::test]
+    async fn signed_island_below_an_unsigned_delegation_is_insecure() {
+        let (cache, srtt, stats) = empty_ctx();
+        let (ksk, anchors) = seed_chained_test_zone(&cache);
+        let delegation = typed_nsec("island.test", "z.test", &[2]);
+        cache_ds_denial(&cache, &ksk, "test", "island.test", &[delegation]);
+        let a = a_at("www.island.test");
+        let rrsig = mk_rrsig(&mk_signer(257), "island.test", QueryType::A, &[&a]);
+        let ctx = ValidationCtx::new(&cache, &[], &srtt, &anchors, &stats);
+        let verdict = verify_rrset(a.domain(), QueryType::A, &[&a], &[&rrsig], &ctx).await;
+        assert_eq!(verdict, RrsetVerdict::Insecure);
+    }
+
+    // The ip6.arpa shape: a zone cut fourteen labels below "test", with an
+    // empty non-terminal at every label between, keeps the chain Secure.
+    #[tokio::test]
+    async fn deep_empty_non_terminals_keep_the_chain() {
+        let (cache, srtt, stats) = empty_ctx();
+        let (ksk, anchors) = seed_chained_test_zone(&cache);
+        let zone = format!("{}test", "a.".repeat(14));
+        let names = enclosing_names(&zone);
+        for name in &names[1..names.len() - 1] {
+            cache_ds_denial(&cache, &ksk, "test", name, &[nsec("test", &zone)]);
+        }
+        let child = mk_signer(257);
+        let child_dk = mk_dnskey(&zone, &child);
+        let ds = signed_by_test(&ksk, &[mk_ds(&zone, &child_dk)]);
+        cache
+            .write()
+            .unwrap()
+            .insert(&zone, QueryType::DS, &mk_pkt(ds));
+        let selfsig = mk_rrsig(&child, &zone, QueryType::DNSKEY, &[&child_dk]);
+        let keys = mk_pkt(vec![child_dk, selfsig]);
+        cache
+            .write()
+            .unwrap()
+            .insert(&zone, QueryType::DNSKEY, &keys);
+        let a = a_at(&format!("www.{zone}"));
+        cache_in_zone(&cache, &child, &zone, a.domain());
+        let rrsig = mk_rrsig(&child, &zone, QueryType::A, &[&a]);
+        let ctx = ValidationCtx::new(&cache, &[], &srtt, &anchors, &stats);
+        let verdict = verify_rrset(a.domain(), QueryType::A, &[&a], &[&rrsig], &ctx).await;
+        assert_eq!(verdict, RrsetVerdict::Verified);
+    }
+
+    // RFC 4035 §5.3.1: "test" signs the DS of its child zone child.test, but
+    // data at and below that cut belongs to child.test, whatever "test" signs.
+    #[tokio::test]
+    async fn parent_signatures_stop_at_the_child_cut() {
+        use QueryType::{A, DS};
+        let (cache, srtt, stats) = empty_ctx();
+        let (ksk, anchors) = seed_chained_test_zone(&cache);
+        let child = mk_signer(257);
+        let child_dk = mk_dnskey("child.test", &child);
+        let ds = signed_by_test(&ksk, &[mk_ds("child.test", &child_dk)]);
+        cache
+            .write()
+            .unwrap()
+            .insert("child.test", DS, &mk_pkt(ds.clone()));
+        let selfsig = mk_rrsig(&child, "child.test", QueryType::DNSKEY, &[&child_dk]);
+        let keys = mk_pkt(vec![child_dk, selfsig]);
+        cache
+            .write()
+            .unwrap()
+            .insert("child.test", QueryType::DNSKEY, &keys);
+        cache_in_zone(&cache, &child, "child.test", "www.child.test");
+        let ctx = ValidationCtx::new(&cache, &[], &srtt, &anchors, &stats);
+        let parent_ds = verify_rrset("child.test", DS, &[&ds[0]], &[&ds[1]], &ctx).await;
+        assert_eq!(parent_ds, RrsetVerdict::Verified);
+        let www = a_at("www.child.test");
+        let cut = a_at("child.test");
+        for (record, key, signer, want) in [
+            (&www, &child, "child.test", RrsetVerdict::Verified),
+            (&www, &ksk, "test", RrsetVerdict::Bogus),
+            (&cut, &ksk, "test", RrsetVerdict::Bogus),
+        ] {
+            let rrsig = mk_rrsig(key, signer, A, &[record]);
+            let verdict = verify_rrset(record.domain(), A, &[record], &[&rrsig], &ctx).await;
+            assert_eq!(verdict, want, "{} signed by {signer}", record.domain());
+        }
+        let mut nxdomain = DnsPacket::query(0, "nope.child.test", A);
+        nxdomain.header.rescode = crate::header::ResultCode::NXDOMAIN;
+        nxdomain.authorities =
+            signed_by_test(&ksk, &[typed_nsec("child.test", "z.test", &[2, 43])]);
+        let status = response_status(&nxdomain, &rrsigs_in(&nxdomain), &ctx).await;
+        assert_eq!(status, DnssecStatus::Bogus);
+    }
+
+    // Only a zone key of protocol 3 that is not revoked may sign (RFC 4034
+    // §2.1, RFC 5011 §2.1).
+    #[test]
+    fn only_live_zone_keys_sign() {
+        let a = a_at("test");
+        let stats = Mutex::new(ValidationStats::default());
+        for (flags, protocol, signs) in [
+            (256, 3, true),
+            (257, 3, true),
+            (1, 3, false),
+            (0x0180, 3, false),
+            (256, 4, false),
+        ] {
+            let signer = mk_signer(flags);
+            let mut dk = mk_dnskey("test", &signer);
+            if let DnsRecord::DNSKEY { protocol: p, .. } = &mut dk {
+                *p = protocol;
+            }
+            let mut rrsig = mk_rrsig(&signer, "test", QueryType::A, &[&a]);
+            if let DnsRecord::RRSIG { key_tag, .. } = &mut rrsig {
+                *key_tag = compute_key_tag(flags, protocol, 13, &signer.pubkey);
+            }
+            let data = build_signed_data(&rrsig, &[&a]).unwrap();
+            let sig = signer.key.sign(&SystemRandom::new(), &data).unwrap();
+            if let DnsRecord::RRSIG { signature, .. } = &mut rrsig {
+                *signature = sig.as_ref().to_vec();
+            }
+            let verified = rrsig_verified_by(&rrsig, &dk, &[&a], &stats);
+            assert_eq!(verified, signs, "flags {flags:#06x} protocol {protocol}");
+        }
     }
 
     // A zone the walk proves unsigned keeps its denials Insecure, whatever
@@ -2695,12 +2873,13 @@ mod tests {
         let (cache, srtt, stats) = empty_ctx();
         let (ksk, anchors) = seed_chained_test_zone(&cache);
         let no_cut = typed_nsec("sub.test", "z.test", &[1]);
-        cache_ds_denial(&cache, &ksk, "sub.test", &[no_cut.clone()]);
+        cache_ds_denial(&cache, &ksk, "test", "sub.test", std::slice::from_ref(&no_cut));
+        cache_in_zone(&cache, &ksk, "test", "www.sub.test");
         let ctx = ValidationCtx::new(&cache, &[], &srtt, &anchors, &stats);
         let a = a_at("www.sub.test");
         let rrsig = mk_rrsig(&ksk, "sub.test", QueryType::A, &[&a]);
         assert_eq!(
-            verify_rrset(&[&a], &[&rrsig], &ctx).await,
+            verify_rrset(a.domain(), QueryType::A, &[&a], &[&rrsig], &ctx).await,
             RrsetVerdict::Bogus
         );
         let sig = mk_rrsig(&ksk, "sub.test", QueryType::NSEC, &[&no_cut]);
@@ -2717,6 +2896,7 @@ mod tests {
     async fn invalid_signature_minority_still_validates() {
         let (cache, srtt, stats) = empty_ctx();
         let (ksk, anchors) = seed_chained_test_zone(&cache);
+        cache_in_zone(&cache, &ksk, "test", "www.test");
         let a = DnsRecord::A {
             domain: "www.test".into(),
             addr: "192.0.2.1".parse().unwrap(),
@@ -2735,22 +2915,22 @@ mod tests {
         sigs.push(good_sig);
         let sig_refs: Vec<&DnsRecord> = sigs.iter().collect();
         let ctx = ValidationCtx::new(&cache, &[], &srtt, &anchors, &stats);
-        let verdict = verify_rrset(&[&a], &sig_refs, &ctx).await;
+        let verdict = verify_rrset(a.domain(), QueryType::A, &[&a], &sig_refs, &ctx).await;
         assert_eq!(verdict, RrsetVerdict::Verified);
     }
 
     #[tokio::test]
     async fn unsigned_answer_with_unrelated_rrsig_must_not_validate_secure() {
-        let (cache, srtt, _) = empty_ctx();
-        let a = DnsRecord::A {
-            domain: "www.test".into(),
-            addr: "192.0.2.1".parse().unwrap(),
-            ttl: 3600,
-        };
-        let unrelated_sig = mk_rrsig(&mk_signer(256), "test", QueryType::AAAA, &[&a]);
-        let response = mk_pkt(vec![a, unrelated_sig]);
-        let (status, _) = validate_response(&response, &cache, &[], &srtt).await;
-        assert_ne!(status, DnssecStatus::Secure);
+        let (cache, srtt, stats) = empty_ctx();
+        let (ksk, anchors) = seed_chained_test_zone(&cache);
+        cache_in_zone(&cache, &ksk, "test", "www.test");
+        let a = a_at("www.test");
+        let unrelated_sig = mk_rrsig(&ksk, "test", QueryType::AAAA, &[&a]);
+        let mut response = DnsPacket::query(0, "www.test", QueryType::A);
+        response.answers = vec![a, unrelated_sig];
+        let ctx = ValidationCtx::new(&cache, &[], &srtt, &anchors, &stats);
+        let status = response_status(&response, &rrsigs_in(&response), &ctx).await;
+        assert_eq!(status, DnssecStatus::Bogus);
     }
 
     // Signers that do not enclose the owner never reach the walk: a hundred
@@ -3239,19 +3419,25 @@ mod tests {
         }
     }
 
-    /// Cache the NODATA answer of zone "test" to the DS query for `name`.
+    /// Cache the NODATA answer of `zone` to the DS query for `name`.
     fn cache_ds_denial(
         cache: &RwLock<DnsCache>,
-        ksk: &TestSigner,
+        key: &TestSigner,
+        zone: &str,
         name: &str,
         proof: &[DnsRecord],
     ) {
         let mut answer = mk_pkt(vec![]);
-        answer.authorities = signed_by_test(ksk, proof);
+        for r in proof {
+            answer.authorities.push(r.clone());
+            answer
+                .authorities
+                .push(mk_rrsig(key, zone, r.query_type(), &[r]));
+        }
         answer.authorities.push(DnsRecord::SOA {
-            domain: "test".into(),
-            mname: "ns.test".into(),
-            rname: "hostmaster.test".into(),
+            domain: zone.into(),
+            mname: format!("ns.{zone}"),
+            rname: format!("hostmaster.{zone}"),
             serial: 1,
             refresh: 7200,
             retry: 3600,
@@ -3260,6 +3446,12 @@ mod tests {
             ttl: 3600,
         });
         cache.write().unwrap().insert(name, QueryType::DS, &answer);
+    }
+
+    /// `name` holds data in `zone` and is no zone cut.
+    fn cache_in_zone(cache: &RwLock<DnsCache>, key: &TestSigner, zone: &str, name: &str) {
+        let nsec = typed_nsec(name, &format!("~.{zone}"), &[1]);
+        cache_ds_denial(cache, key, zone, name, &[nsec]);
     }
 
     /// Each record followed by its RRSIG from the chained zone "test".
@@ -3282,6 +3474,12 @@ mod tests {
         let (ksk, anchors) = seed_chained_test_zone(&cache);
         let ctx = ValidationCtx::new(&cache, &[], &srtt, &anchors, &stats);
         let sign = |records: &[DnsRecord]| signed_by_test(&ksk, records);
+        for i in 0..9 {
+            cache_in_zone(&cache, &ksk, "test", &format!("zzzz{i}.test"));
+        }
+        for name in ["alias.test", "zzzz.test", "other.test"] {
+            cache_in_zone(&cache, &ksk, "test", name);
+        }
         let alias = crate::testutil::cname_record("alias.test", "zzzz.test", 3600);
         let back = crate::testutil::cname_record("zzzz.test", "alias.test", 3600);
         let proof = sign(&[nsec("test", "a.test"), nsec("zzz.test", "test")]);
@@ -3330,7 +3528,7 @@ mod tests {
 
     #[tokio::test]
     async fn unsigned_data_needs_a_signed_proof_of_an_unsigned_delegation() {
-        use crate::header::ResultCode::{NOERROR, NXDOMAIN};
+        use crate::header::ResultCode::{NOERROR, NXDOMAIN, REFUSED, SERVFAIL};
         use DnssecStatus::{Bogus, Indeterminate, Insecure};
         use QueryType::{A, DS};
         let (cache, srtt, stats) = empty_ctx();
@@ -3362,6 +3560,7 @@ mod tests {
         let own_sig = mk_rrsig(&mk_signer(257), "unsigned.test", DS, &[&sha1_ds]);
         let misnamed = mk_rrsig(&ksk, ".", DS, &[&sha1_ds]);
         let ns = typed_nsec("unsigned.test", "z.test", &[2]);
+        let cname = crate::testutil::cname_record("unsigned.test", "elsewhere.example", 3600);
         let forged = mk_rrsig(&mk_signer(257), "test", QueryType::NSEC, &[&ns]);
         let mut over_cap = nsec3(&hash, step(&hash, true), 0, &[2]);
         if let DnsRecord::NSEC3 { iterations, .. } = &mut over_cap {
@@ -3373,7 +3572,16 @@ mod tests {
             (NOERROR, vec![], nsec_at(&[1]), Cut::Inside),
             (NOERROR, vec![], nsec3_at(&[2]), Cut::Unsigned),
             (NOERROR, vec![], nsec3_at(&[1]), Cut::Inside),
-            (NOERROR, vec![], opt_out, Cut::Unsigned),
+            (NOERROR, vec![], opt_out.clone(), Cut::Unsigned),
+            (SERVFAIL, vec![], opt_out, Cut::Unproven),
+            (REFUSED, alg18.answers.clone(), vec![], Cut::Unproven),
+            (
+                NOERROR,
+                sign(std::slice::from_ref(&cname)),
+                vec![],
+                Cut::Inside,
+            ),
+            (NOERROR, vec![cname], vec![], Cut::Unproven),
             (NOERROR, vec![], sign(&[over_cap]), Cut::Unproven),
             (
                 NOERROR,
