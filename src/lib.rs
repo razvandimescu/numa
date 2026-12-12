@@ -120,15 +120,20 @@ fn resolve_suggested_config_path<F>(home: Option<&str>, fallback_dir: F) -> std:
 where
     F: FnOnce() -> std::path::PathBuf,
 {
-    if let Some(home) = home {
-        if !home.is_empty() && home != "/" {
-            return std::path::PathBuf::from(home)
-                .join(".config")
-                .join("numa")
-                .join("numa.toml");
-        }
+    if let Some(home) = home.filter(|home| is_user_home(home)) {
+        return std::path::PathBuf::from(home)
+            .join(".config")
+            .join("numa")
+            .join("numa.toml");
     }
     fallback_dir().join("numa.toml")
+}
+
+/// A daemon's HOME can be `/`, or the data dir when OpenRC's supervise-daemon
+/// sets it from the numa user's passwd entry.
+#[cfg(not(windows))]
+fn is_user_home(home: &str) -> bool {
+    !home.is_empty() && home != "/" && std::path::Path::new(home) != daemon_data_dir()
 }
 
 /// Shared config directory for persistent data (services.json, etc).
@@ -163,7 +168,7 @@ fn config_dir_unix() -> std::path::PathBuf {
     // Normal user (not root)
     if let Ok(home) = std::env::var("HOME") {
         let path = std::path::PathBuf::from(&home);
-        if !home.starts_with("/var/root") && !home.starts_with("/root") {
+        if is_user_home(&home) && !home.starts_with("/var/root") && !home.starts_with("/root") {
             return path.join(".config").join("numa");
         }
     }
@@ -322,6 +327,15 @@ mod tests {
     fn suggested_config_path_falls_back_when_home_is_empty() {
         assert_eq!(
             resolve_suggested_config_path(Some(""), fhs),
+            std::path::PathBuf::from("/var/lib/numa/numa.toml"),
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn suggested_config_path_falls_back_when_home_is_the_data_dir() {
+        assert_eq!(
+            resolve_suggested_config_path(daemon_data_dir().to_str(), fhs),
             std::path::PathBuf::from("/var/lib/numa/numa.toml"),
         );
     }
