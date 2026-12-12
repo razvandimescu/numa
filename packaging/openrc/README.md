@@ -13,4 +13,4 @@ sudo rc-service numa start
 
 The service runs as the `numa` user with only `CAP_NET_BIND_SERVICE` and restarts if it exits. It keeps its state in `/var/lib/numa` and logs to `/var/log/numa.log`. Put your config at `/var/lib/numa/numa.toml`.
 
-Then point the system at Numa: set `/etc/resolv.conf` to `nameserver 127.0.0.1`. If your DHCP client rewrites that file, configure it to keep `127.0.0.1`.
+Once `dig @127.0.0.1 example.org A` returns an address, point the system at Numa: set `/etc/resolv.conf` to `nameserver 127.0.0.1`. If your DHCP client rewrites that file, configure it to keep `127.0.0.1`.
