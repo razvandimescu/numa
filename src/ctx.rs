@@ -3900,12 +3900,8 @@ mod tests {
             ("target.example", target),
         ])
         .await;
-        let mut ctx = crate::testutil::test_ctx().await;
-        ctx.upstream_pool = Mutex::new(crate::forward::UpstreamPool::new(
-            vec![crate::forward::Upstream::Udp(upstream)],
-            vec![],
-        ));
-        let (resp, _) = resolve_in_test(&Arc::new(ctx), "alias.example", QueryType::A).await;
+        let ctx = ctx_with_upstream(upstream).await;
+        let (resp, _) = resolve_in_test(&ctx, "alias.example", QueryType::A).await;
         let reached = resp
             .answers
             .iter()
