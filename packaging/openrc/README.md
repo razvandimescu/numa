@@ -3,7 +3,7 @@
 `numa install` needs systemd. On OpenRC systems such as Gentoo, install the init script in this directory by hand:
 
 ```sh
-sudo useradd --system --user-group --no-create-home --shell /sbin/nologin numa
+sudo useradd --system --user-group --no-create-home --home-dir /var/lib/numa --shell /sbin/nologin numa
 sudo install -m 0755 numa /usr/local/bin/numa
 sudo curl -fsSLo /etc/init.d/numa https://raw.githubusercontent.com/razvandimescu/numa/main/packaging/openrc/numa
 sudo chmod 0755 /etc/init.d/numa
