@@ -11,7 +11,7 @@ use crate::cache::{DnsCache, DnssecStatus};
 use crate::packet::DnsPacket;
 use crate::question::QueryType;
 use crate::record::DnsRecord;
-use crate::recursive::{follow_cname_links, zone_in_bailiwick};
+use crate::recursive::{enclosing_names, follow_cname_links, zone_in_bailiwick};
 use crate::srtt::SrttCache;
 
 #[derive(Debug, Default)]
@@ -182,7 +182,7 @@ async fn response_status(
         .map_or(("", QueryType::UNKNOWN(0)), |q| (q.name.as_str(), q.qtype));
     let mut chain = HashSet::from([qname.to_ascii_lowercase()]);
     let Ok(end) = follow_cname_links(response, qname, &mut chain) else {
-        return DnssecStatus::Indeterminate;
+        return DnssecStatus::Bogus;
     };
     if response.header.rescode == crate::header::ResultCode::NOERROR
         && rrsets
@@ -228,31 +228,14 @@ async fn unsigned_status(name: &str, qtype: QueryType, ctx: &ValidationCtx<'_>) 
     DnssecStatus::Bogus
 }
 
-/// `name` and its ancestors below the root, root side first; `\.` stays in its label.
-fn enclosing_names(name: &str) -> Vec<&str> {
-    let mut starts = vec![0];
-    let mut escaped = false;
-    for (i, b) in name.bytes().enumerate() {
-        match b {
-            _ if escaped => escaped = false,
-            b'\\' => escaped = true,
-            b'.' => starts.push(i + 1),
-            _ => {}
-        }
-    }
-    starts
-        .iter()
-        .rev()
-        .map(|&start| &name[start..])
-        .filter(|n| !n.is_empty() && *n != ".")
-        .collect()
-}
-
 /// Secure when names at and below `child` stay in a signed zone, Insecure when
 /// the parent proves them unsigned, Bogus when its answer proves neither.
 async fn delegation_status(child: &str, pkt: &DnsPacket, ctx: &ValidationCtx<'_>) -> DnssecStatus {
     let rrsets = group_rrsets(&pkt.answers);
-    if let Some((_, _, ds)) = rrsets.iter().find(|(_, t, _)| *t == QueryType::DS) {
+    let child_ds = rrsets
+        .iter()
+        .find(|(owner, t, _)| *t == QueryType::DS && owner.eq_ignore_ascii_case(child));
+    if let Some((_, _, ds)) = child_ds {
         let signatures = matching_rrsigs_for(&rrsigs_in(pkt), child, QueryType::DS);
         return match verify_rrset(child, QueryType::DS, ds, &signatures, ctx).await {
             RrsetVerdict::Verified if ds.iter().any(|r| is_usable_ds(r)) => DnssecStatus::Secure,
@@ -361,6 +344,8 @@ fn matching_rrsigs_for<'a>(
                 domain.eq_ignore_ascii_case(name)
                     && QueryType::from_num(*type_covered) == qtype
                     && zone_in_bailiwick(name, signer_name)
+                    // A DS is signed by the zone above its owner.
+                    && !(qtype == QueryType::DS && signer_name.eq_ignore_ascii_case(name))
             } else {
                 false
             }
@@ -552,8 +537,21 @@ fn validate_chain<'a>(
             );
             return DnssecStatus::Indeterminate;
         }
-        let parent = parent_zone(zone);
-        let ds_response = fetch_ds(zone, cache, root_hints, srtt, stats).await.answers;
+        let ds_response: Vec<DnsRecord> = fetch_ds(zone, cache, root_hints, srtt, stats)
+            .await
+            .answers
+            .into_iter()
+            .filter(|r| r.domain().eq_ignore_ascii_case(zone))
+            .collect();
+        // The parent is the zone above that signed the DS, not always one label up.
+        let ds_sigs: Vec<&DnsRecord> = ds_response.iter().collect();
+        let parent = matching_rrsigs_for(&ds_sigs, zone, QueryType::DS)
+            .iter()
+            .find_map(|r| match r {
+                DnsRecord::RRSIG { signer_name, .. } => Some(signer_name.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| parent_zone(zone));
         let ds_records: Vec<&DnsRecord> = ds_response
             .iter()
             .filter(|r| matches!(r, DnsRecord::DS { .. }))
@@ -1489,7 +1487,10 @@ fn nsec_proves_nxdomain(nsecs: &[&DnsRecord], qname: &str) -> bool {
         else {
             continue;
         };
-        if nsec_denies_name(domain, next_domain, type_bitmap, qname) {
+        // A next name below QNAME shows QNAME exists (an empty non-terminal).
+        if nsec_denies_name(domain, next_domain, type_bitmap, qname)
+            && !zone_in_bailiwick(next_domain, qname)
+        {
             let ce = closest_encloser(qname, domain, next_domain);
             if !enclosers.contains(&ce) {
                 enclosers.push(ce);
@@ -2490,6 +2491,50 @@ mod tests {
         assert_eq!(verdict, RrsetVerdict::Insecure);
     }
 
+    // "test" delegates a.b.test itself: b.test owns no DNSKEY, and test signed
+    // the DS. A DS answer that holds another owner's signed DS decides nothing.
+    #[tokio::test]
+    async fn zone_cut_comes_from_the_ds_signer_and_owner() {
+        let (cache, srtt, stats) = empty_ctx();
+        let (ksk, anchors) = seed_chained_test_zone(&cache);
+        let ctx = ValidationCtx {
+            cache: &cache,
+            root_hints: &[],
+            srtt: &srtt,
+            trust_anchors: &anchors,
+            stats: &stats,
+        };
+        let child = mk_signer(257);
+        let verdict = |zone: &'static str, ds: DnsRecord| {
+            let child_dk = mk_dnskey(zone, &child);
+            let selfsig = mk_rrsig(&child, zone, QueryType::DNSKEY, &[&child_dk]);
+            let ds_answer = mk_pkt(signed_by_test(&ksk, &[ds]));
+            cache
+                .write()
+                .unwrap()
+                .insert(zone, QueryType::DS, &ds_answer);
+            let keys = mk_pkt(vec![child_dk, selfsig]);
+            cache
+                .write()
+                .unwrap()
+                .insert(zone, QueryType::DNSKEY, &keys);
+            let a = a_at(&format!("www.{zone}"));
+            let rrsig = mk_rrsig(&child, zone, QueryType::A, &[&a]);
+            let ctx = &ctx;
+            async move { verify_rrset(a.domain(), QueryType::A, &[&a], &[&rrsig], ctx).await }
+        };
+        let grandchild = mk_ds("a.b.test", &mk_dnskey("a.b.test", &child));
+        assert_eq!(
+            verdict("a.b.test", grandchild).await,
+            RrsetVerdict::Verified
+        );
+        let sibling = mk_ds("other.test", &mldsa_dnskey("other.test"));
+        assert_eq!(verdict("sub.test", sibling).await, RrsetVerdict::Bogus);
+        let foreign = mk_ds("victim.example", &mk_dnskey("victim.example", &child));
+        let signed_by_an_unrelated_zone = verdict("victim.example", foreign).await;
+        assert_eq!(signed_by_an_unrelated_zone, RrsetVerdict::Bogus);
+    }
+
     // Sign `record` in zone "test" (DNSKEY pre-seeded in cache), corrupt the
     // signature, and validate the full response.
     async fn tampered_rrset_status(record: DnsRecord) -> DnssecStatus {
@@ -2936,6 +2981,16 @@ mod tests {
         }
     }
 
+    // b.test is an empty non-terminal: the apex NSEC runs to a.b.test, so the
+    // same record proves NODATA and refutes NXDOMAIN.
+    #[test]
+    fn empty_non_terminal_is_nodata_not_nxdomain() {
+        let apex = typed_nsec("test", "a.b.test", APEX_TYPES);
+        let nx = validate_denial(std::slice::from_ref(&apex), "b.test", 1, true);
+        let nodata = validate_denial(std::slice::from_ref(&apex), "b.test", 1, false);
+        assert_eq!((nx, nodata), (DnssecStatus::Bogus, DnssecStatus::Secure));
+    }
+
     // `a\.b.test` is one label below test, so test is its closest encloser and
     // `*.test` its wildcard; `x\.b.test` is not below b.test.
     #[test]
@@ -3362,7 +3417,7 @@ mod tests {
 
     #[tokio::test]
     async fn cname_answer_rests_on_the_target_denial() {
-        use DnssecStatus::{Bogus, Indeterminate, Secure};
+        use DnssecStatus::{Bogus, Secure};
         use QueryType::{A, CNAME};
         let (cache, srtt, stats) = empty_ctx();
         let (ksk, anchors) = seed_chained_test_zone(&cache);
@@ -3381,6 +3436,13 @@ mod tests {
         let answered = sign(&[alias.clone(), a_at("zzzz.test")]);
         let looped = sign(&[alias.clone(), back, a_at("zzzz.test")]);
         let elsewhere = sign(&[alias.clone(), a_at("other.test")]);
+        let links: Vec<DnsRecord> = std::iter::once(alias.clone())
+            .chain((0..8).map(|i| {
+                let (from, to) = (format!("zzzz{i}.test"), format!("zzzz{}.test", i + 1));
+                crate::testutil::cname_record(if i == 0 { "zzzz.test" } else { &from }, &to, 3600)
+            }))
+            .collect();
+        let too_long = sign(&links);
         for (row, (qtype, nxdomain, answers, authorities, want)) in [
             (A, true, signed_alias.clone(), proof.clone(), Secure),
             (A, true, signed_alias.clone(), vec![], Bogus),
@@ -3390,7 +3452,8 @@ mod tests {
             (A, false, answered.clone(), vec![], Secure),
             (CNAME, false, signed_alias, vec![], Secure),
             (A, true, answered, vec![], Bogus),
-            (A, false, looped, vec![], Indeterminate),
+            (A, false, looped, vec![], Bogus),
+            (A, false, too_long, vec![], Bogus),
             (A, false, elsewhere, vec![], Bogus),
         ]
         .into_iter()
@@ -3437,6 +3500,18 @@ mod tests {
         let alg18 = mk_pkt(sign(std::slice::from_ref(&ds)));
         cache.write().unwrap().insert("unsigned.test", DS, &alg18);
         let opt_out = sign(&opt_out_proof(NSEC3_OPT_OUT));
+        let mut sibling_ds = sign(&[mk_ds("other.test", &mldsa_dnskey("other.test"))]);
+        if let DnsRecord::RRSIG { domain, .. } = &mut sibling_ds[1] {
+            *domain = "unsigned.test".into();
+        }
+        let mut sha1_ds = mk_ds(
+            "unsigned.test",
+            &mk_dnskey("unsigned.test", &mk_signer(257)),
+        );
+        if let DnsRecord::DS { digest_type, .. } = &mut sha1_ds {
+            *digest_type = 1;
+        }
+        let own_sig = mk_rrsig(&mk_signer(257), "unsigned.test", DS, &[&sha1_ds]);
         let mut over_cap = nsec3(&hash, step(&hash, true), 0, &[2]);
         if let DnsRecord::NSEC3 { iterations, .. } = &mut over_cap {
             *iterations = MAX_NSEC3_ITERATIONS + 1;
@@ -3458,6 +3533,8 @@ mod tests {
             (NOERROR, vec![], sign(&[nsec("test", "z.test")]), Bogus),
             (NOERROR, alg18.answers.clone(), vec![], Insecure),
             (NOERROR, vec![ds], vec![], Bogus),
+            (NOERROR, sibling_ds, vec![], Bogus),
+            (NOERROR, vec![sha1_ds, own_sig], vec![], Bogus),
             (NXDOMAIN, vec![], sign(&[nsec("test", "z.test")]), Bogus),
         ] {
             let mut pkt = mk_pkt(answers);
