@@ -196,7 +196,7 @@ Compose recipes:
 
 ## Running Numa as Your Primary DNS
 
-**If Numa stops.** launchd (macOS) and systemd (Linux) restart Numa when it exits. Until it restarts, DNS lookups fail if Numa is your only resolver.
+**If Numa stops.** launchd (macOS), systemd (Linux) and the Windows service manager restart Numa when it exits. Until it restarts, DNS lookups fail if Numa is your only resolver.
 
 If Numa runs but cannot reach its upstreams, it serves cached answers for up to an hour past their TTL (RFC 8767). Names it has not cached fail.
 
