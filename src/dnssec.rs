@@ -193,6 +193,7 @@ async fn response_status(
     }
     // RRSIGs form no RRset, so an answer made of them is not a denial.
     if qtype == QueryType::RRSIG
+        && response.header.rescode == crate::header::ResultCode::NOERROR
         && response.answers.iter().any(|r| {
             matches!(r, DnsRecord::RRSIG { .. }) && chain.contains(&r.domain().to_ascii_lowercase())
         })
@@ -227,8 +228,7 @@ async fn unsigned_status(name: &str, qtype: QueryType, ctx: &ValidationCtx<'_>) 
     DnssecStatus::Bogus
 }
 
-/// `name` and the names above it, root excluded, nearest the root first. An
-/// escaped dot (`\.`) stays inside its label.
+/// `name` and its ancestors below the root, root side first; `\.` stays in its label.
 fn enclosing_names(name: &str) -> Vec<&str> {
     let mut starts = vec![0];
     let mut escaped = false;
@@ -1169,28 +1169,26 @@ pub fn type_bitmap_contains(bitmap: &[u8], qtype: u16) -> bool {
     false
 }
 
+/// RFC 4034 §6.1: lowercased labels compared as octet strings from the root.
 fn canonical_dns_name_order(a: &str, b: &str) -> std::cmp::Ordering {
-    // RFC 4034 §6.1: compare labels right-to-left, case-insensitive.
-    // Two-phase: zip compares common labels from the root, then label count
-    // breaks ties (shorter name sorts first, e.g., "com" < "a.com").
-    let a_iter = a.rsplit('.').filter(|l| !l.is_empty());
-    let b_iter = b.rsplit('.').filter(|l| !l.is_empty());
+    let (a, b) = (name_to_wire(a), name_to_wire(b));
+    wire_labels(&a)
+        .iter()
+        .rev()
+        .cmp(wire_labels(&b).iter().rev())
+}
 
-    for (la, lb) in a_iter.zip(b_iter) {
-        match la
-            .as_bytes()
-            .iter()
-            .map(|b| b.to_ascii_lowercase())
-            .cmp(lb.as_bytes().iter().map(|b| b.to_ascii_lowercase()))
-        {
-            std::cmp::Ordering::Equal => continue,
-            other => return other,
-        }
+fn wire_labels(wire: &[u8]) -> Vec<&[u8]> {
+    let mut labels = Vec::new();
+    let mut pos = 0;
+    while let Some(&len) = wire.get(pos).filter(|&&len| len > 0) {
+        let Some(label) = wire.get(pos + 1..pos + 1 + len as usize) else {
+            break;
+        };
+        labels.push(label);
+        pos += 1 + len as usize;
     }
-
-    let a_count = a.split('.').filter(|l| !l.is_empty()).count();
-    let b_count = b.split('.').filter(|l| !l.is_empty()).count();
-    a_count.cmp(&b_count)
+    labels
 }
 
 #[cfg(test)]
@@ -1216,16 +1214,12 @@ fn nsec_covers_name(owner: &str, next: &str, qname: &str) -> bool {
 /// The closest encloser is the deepest ancestor `qname` shares with the
 /// owner or next name of the NSEC covering it (RFC 4035 §5.4).
 fn closest_encloser(qname: &str, owner: &str, next: &str) -> String {
-    let shared = |other: &str| {
-        qname
-            .rsplit('.')
-            .zip(other.rsplit('.'))
-            .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
-            .count()
-    };
-    let depth = shared(owner).max(shared(next));
-    let labels: Vec<&str> = qname.split('.').collect();
-    labels[labels.len() - depth..].join(".")
+    enclosing_names(qname)
+        .into_iter()
+        .take_while(|name| zone_in_bailiwick(owner, name) || zone_in_bailiwick(next, name))
+        .last()
+        .unwrap_or("")
+        .to_string()
 }
 
 const DNAME: u16 = 39;
@@ -1251,8 +1245,7 @@ fn nsec_proves_nodata(owner: &str, qname: &str, bitmap: &[u8], qtype: u16) -> bo
     owner.eq_ignore_ascii_case(qname) && bitmap_proves_nodata(bitmap, qtype)
 }
 
-/// An empty non-terminal owns no NSEC: the one that covers it has a next name
-/// below it (Unbound `nsec_proves_nodata`).
+/// An empty non-terminal owns no NSEC; the one covering it has a next name below it.
 fn nsec_proves_empty_non_terminal(owner: &str, next: &str, bitmap: &[u8], qname: &str) -> bool {
     nsec_denies_name(owner, next, bitmap, qname) && zone_in_bailiwick(next, qname)
 }
@@ -1406,11 +1399,9 @@ fn nsec3_closest_encloser(
     decoded: &[(Vec<u8>, &DnsRecord)],
     hash: impl Fn(&str) -> Option<Vec<u8>>,
 ) -> Option<(String, Vec<u8>)> {
-    let labels: Vec<&str> = qname.split('.').filter(|l| !l.is_empty()).collect();
     let mut next_closer = hash(qname)?;
-    for i in 1..labels.len() {
-        let name = labels[i..].join(".");
-        let name_hash = hash(&name)?;
+    for name in enclosing_names(qname).into_iter().rev().skip(1) {
+        let name_hash = hash(name)?;
         let Some((_, ce)) = decoded.iter().find(|(oh, _)| *oh == name_hash) else {
             next_closer = name_hash;
             continue;
@@ -1418,7 +1409,7 @@ fn nsec3_closest_encloser(
         let DnsRecord::NSEC3 { type_bitmap, .. } = ce else {
             return None;
         };
-        return (!holds_no_names_below(type_bitmap)).then_some((name, next_closer));
+        return (!holds_no_names_below(type_bitmap)).then_some((name.to_string(), next_closer));
     }
     None
 }
@@ -1650,19 +1641,10 @@ fn validate_denial(
 }
 
 fn parent_zone(zone: &str) -> String {
-    if zone == "." || zone.is_empty() {
-        return ".".into();
-    }
-    match zone.find('.') {
-        Some(pos) => {
-            let parent = &zone[pos + 1..];
-            if parent.is_empty() {
-                ".".into()
-            } else {
-                parent.into()
-            }
-        }
-        None => ".".into(),
+    let names = enclosing_names(zone);
+    match names.len() {
+        0 | 1 => ".".into(),
+        n => names[n - 2].into(),
     }
 }
 
@@ -1719,6 +1701,7 @@ mod tests {
         assert_eq!(parent_zone("com"), ".");
         assert_eq!(parent_zone("."), ".");
         assert_eq!(parent_zone("sub.example.com"), "example.com");
+        assert_eq!(parent_zone("a\\.b.test"), "test");
     }
 
     #[test]
@@ -1828,6 +1811,10 @@ mod tests {
             canonical_dns_name_order("example.com", "example.com"),
             Ordering::Equal
         );
+        assert_eq!(
+            canonical_dns_name_order("a\\.b.test", "b.test"),
+            Ordering::Less // one label "a.b" < "b"
+        );
     }
 
     #[test]
@@ -1887,6 +1874,10 @@ mod tests {
             "b.example.com"
         );
         assert_eq!(closest_encloser("nothing.org", "a.com", "b.com"), "");
+        assert_eq!(
+            closest_encloser("x.b.example.com", "a.example.com", "c.b.example.com"),
+            "b.example.com"
+        );
     }
 
     #[test]
@@ -2945,6 +2936,32 @@ mod tests {
         }
     }
 
+    // `a\.b.test` is one label below test, so test is its closest encloser and
+    // `*.test` its wildcard; `x\.b.test` is not below b.test.
+    #[test]
+    fn escaped_dots_stay_inside_labels_in_denials() {
+        let wildcard_exists = [nsec("*.test", "b.test"), nsec("b.test", "c.test")];
+        let nsec_nx = validate_denial(&wildcard_exists, "a\\.b.test", 1, true);
+        let mut nsec3_proof = ce_proof("b.test", &[1], "a\\.b.test", 0);
+        let wildcard = h("*.b.test");
+        nsec3_proof.push(nsec3(
+            &step(&wildcard, false),
+            step(&wildcard, true),
+            0,
+            &[],
+        ));
+        let nsec3_nx = validate_denial(&nsec3_proof, "a\\.b.test", 1, true);
+        let empty_non_terminal = validate_denial(&[nsec("test", "x\\.b.test")], "b.test", 1, false);
+        assert_eq!(
+            (nsec_nx, nsec3_nx, empty_non_terminal),
+            (
+                DnssecStatus::Bogus,
+                DnssecStatus::Bogus,
+                DnssecStatus::Bogus
+            )
+        );
+    }
+
     #[test]
     fn nxdomain_needs_the_wildcard_at_the_closest_encloser_denied() {
         let covering = nsec("a.example.com", "g.example.com");
@@ -3460,6 +3477,12 @@ mod tests {
         let mut rrsig = DnsPacket::query(0, "www.test", QueryType::RRSIG);
         rrsig.answers.extend(sign(&[a_at("www.test")]).pop());
         let rrsig_answer = response_status(&rrsig, &rrsigs_in(&rrsig), &ctx).await;
+        let mut rrsig_nx = DnsPacket::query(0, "alias.test", QueryType::RRSIG);
+        rrsig_nx.header.rescode = NXDOMAIN;
+        let alias = crate::testutil::cname_record("alias.test", "zzzz.test", 3600);
+        rrsig_nx.answers = sign(&[alias]);
+        let rrsig_nx = response_status(&rrsig_nx, &rrsigs_in(&rrsig_nx), &ctx).await;
+        assert_eq!(rrsig_nx, Bogus, "an NXDOMAIN still needs its denial");
         assert_eq!(
             rrsig_answer, Indeterminate,
             "an RRSIG answer is not a denial"
