@@ -95,14 +95,16 @@ fuzz_target!(|data: &[u8]| {
 
     for wire in [data, &patched] {
         let mut padded = wire.to_vec();
-        if pad_query(&mut padded) || padded != wire {
+        pad_query(&mut padded);
+        if padded != wire {
             assert_eq!(padded.len() % 128, 0);
             assert_eq!(padded[..12], wire[..12]);
             let mut again = padded.clone();
-            assert!(!pad_query(&mut again));
+            pad_query(&mut again);
             assert_eq!(again, padded);
             strip_padding(&mut again);
-            assert!(pad_query(&mut again));
+            assert!(again.len() < padded.len());
+            pad_query(&mut again);
             assert_eq!(again, padded);
         }
         let mut bare = wire.to_vec();
