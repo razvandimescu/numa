@@ -644,6 +644,7 @@ async fn resolve_recursive_validated(
         return Ok((response, DnssecStatus::Indeterminate));
     }
 
+    crate::dnssec::retain_answer_chain(&mut response);
     let (status, vstats) =
         crate::dnssec::validate_response(&response, &ctx.cache, &ctx.root_hints, &ctx.srtt).await;
     debug!(
@@ -2998,6 +2999,23 @@ mod tests {
         ctx.dnssec_enabled = true;
         ctx.dnssec_strict = true;
         ctx
+    }
+
+    #[tokio::test]
+    async fn validation_drops_answers_off_the_cname_chain() {
+        let _guard = crate::recursive::UDP_STATE_LOCK.lock().unwrap();
+        crate::recursive::reset_udp_state();
+        let mut answer =
+            crate::testutil::a_record_response("chain", Ipv4Addr::new(10, 0, 0, 1), 300);
+        let junk = crate::testutil::a_record("junk", Ipv4Addr::new(10, 0, 0, 2), 300);
+        answer.answers.push(junk);
+        let mut ctx = crate::testutil::test_ctx().await;
+        ctx.upstream_mode = UpstreamMode::Recursive;
+        ctx.root_hints = vec![crate::testutil::mock_upstream(answer).await];
+        ctx.dnssec_enabled = true;
+        let (resp, _) = resolve_in_test(&Arc::new(ctx), "chain", QueryType::A).await;
+        let owners: Vec<&str> = resp.answers.iter().map(|r| r.domain()).collect();
+        assert_eq!(owners, ["chain"]);
     }
 
     #[tokio::test]

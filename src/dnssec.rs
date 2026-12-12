@@ -168,6 +168,19 @@ fn rrsigs_in(response: &DnsPacket) -> Vec<&DnsRecord> {
         .collect()
 }
 
+/// Answer records off the CNAME chain from QNAME answer nothing: drop them and
+/// their RRSIGs before validation, caching and serving.
+pub fn retain_answer_chain(response: &mut DnsPacket) {
+    let Some(qname) = response.questions.first().map(|q| q.name.clone()) else {
+        return;
+    };
+    let mut chain = HashSet::from([qname.to_ascii_lowercase()]);
+    let _ = follow_cname_links(response, &qname, &mut chain);
+    response
+        .answers
+        .retain(|r| chain.contains(&r.domain().to_ascii_lowercase()));
+}
+
 async fn response_status(
     response: &DnsPacket,
     all_rrsigs: &[&DnsRecord],
@@ -332,7 +345,12 @@ fn cut_at<'a>(
         if !signed_by(&rrsigs, &ds, apex, keys, stats) {
             return Cut::Unproven;
         }
-        let usable: Vec<&DnsRecord> = ds.into_iter().filter(|r| is_usable_ds(r)).collect();
+        let mut usable: Vec<&DnsRecord> = ds.into_iter().filter(|r| is_usable_ds(r)).collect();
+        // RFC 4509 §3: a SHA-1 digest counts only when no stronger one is usable.
+        let sha1 = |r: &&DnsRecord| matches!(r, DnsRecord::DS { digest_type: 1, .. });
+        if usable.iter().any(|r| !sha1(r)) {
+            usable.retain(|r| !sha1(r));
+        }
         // RFC 4035 §5.2: a DS RRset that names only what Numa cannot verify
         // leaves no authentication path.
         return if usable.is_empty() {
@@ -364,7 +382,7 @@ fn cut_at<'a>(
             Cut::Inside
         }
         DnssecStatus::Secure => Cut::Unsigned,
-        DnssecStatus::Insecure if !nsec3_over_cap(proof) => Cut::Unsigned,
+        DnssecStatus::Insecure => Cut::Unsigned,
         _ => Cut::Unproven,
     }
 }
@@ -710,6 +728,12 @@ pub fn verify_signature(algorithm: u8, public_key: &[u8], signed_data: &[u8], si
     // Most TLD ZSKs are 1024 or 1280 bits, which RFC 5702 permits. ring's
     // default 2048-bit RSA floor would read their valid signatures as Bogus.
     match algorithm {
+        5 | 7 => verify_rsa(
+            &signature::RSA_PKCS1_1024_8192_SHA1_FOR_LEGACY_USE_ONLY,
+            public_key,
+            signed_data,
+            sig,
+        ),
         8 => verify_rsa(
             &signature::RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY,
             public_key,
@@ -858,8 +882,8 @@ fn is_usable_ds(ds: &DnsRecord) -> bool {
     matches!(
         ds,
         DnsRecord::DS {
-            algorithm: 8 | 10 | 13 | 14 | 15,
-            digest_type: 2 | 4,
+            algorithm: 5 | 7 | 8 | 10 | 13 | 14 | 15,
+            digest_type: 1 | 2 | 4,
             ..
         }
     )
@@ -895,19 +919,13 @@ pub fn verify_ds(ds: &DnsRecord, dnskey: &DnsRecord, owner: &str) -> bool {
             return false;
         }
 
-        match *digest_type {
-            2 => {
-                // SHA-256
-                let computed = digest::digest(&digest::SHA256, input.filled());
-                computed.as_ref() == digest.as_slice()
-            }
-            4 => {
-                // SHA-384
-                let computed = digest::digest(&digest::SHA384, input.filled());
-                computed.as_ref() == digest.as_slice()
-            }
-            _ => false,
-        }
+        let algorithm = match *digest_type {
+            1 => &digest::SHA1_FOR_LEGACY_USE_ONLY,
+            2 => &digest::SHA256,
+            4 => &digest::SHA384,
+            _ => return false,
+        };
+        digest::digest(algorithm, input.filled()).as_ref() == digest.as_slice()
     } else {
         false
     }
@@ -1155,7 +1173,8 @@ fn bitmap_proves_nodata(bitmap: &[u8], qtype: u16) -> bool {
 }
 
 /// RFC 9276 recommends 0 iterations; above this, hashing is a DoS vector
-/// (CVE-2023-50868) and the proof is treated as Insecure (RFC 9276 §3.2).
+/// (CVE-2023-50868). Such a proof is never checked against the name, so it is
+/// Bogus (RFC 9276 §3.2 allows SERVFAIL).
 const MAX_NSEC3_ITERATIONS: u16 = 150;
 
 fn nsec3_hash(name: &str, algorithm: u8, iterations: u16, salt: &[u8]) -> Option<Vec<u8>> {
@@ -1339,12 +1358,6 @@ fn usable_nsec3s(authorities: &[DnsRecord]) -> Vec<&DnsRecord> {
         .collect()
 }
 
-/// Over the cap the proof is never hashed, so none of its names were checked.
-fn nsec3_over_cap(authorities: &[DnsRecord]) -> bool {
-    matches!(usable_nsec3s(authorities).first(),
-        Some(DnsRecord::NSEC3 { iterations, .. }) if *iterations > MAX_NSEC3_ITERATIONS)
-}
-
 /// RFC 4035 §5.4: an NSEC covers QNAME and another denies the wildcard at the
 /// closest encloser. Covers share at most one encloser per label of QNAME, so
 /// each wildcard is looked up once however many covers there are.
@@ -1440,8 +1453,8 @@ fn validate_denial(
             ..
         }) = nsec3s.first().copied()
         {
-            if nsec3_over_cap(authorities) {
-                return DnssecStatus::Insecure;
+            if *iterations > MAX_NSEC3_ITERATIONS {
+                return DnssecStatus::Bogus;
             }
             let hash = |name: &str| nsec3_hash(name, *hash_algorithm, *iterations, salt);
             let qname_hash = match hash(qname) {
@@ -1693,7 +1706,7 @@ mod tests {
 
     // RFC 9276 §3.2: a proof hashed past the iteration cap is Insecure.
     #[test]
-    fn nsec3_proof_over_iteration_cap_is_insecure() {
+    fn nsec3_proof_over_iteration_cap_is_bogus() {
         let nsec3 = DnsRecord::NSEC3 {
             domain: "0p9mhaveqvm6t7vbl5lop2u3t2rp3tom.example.com".into(),
             hash_algorithm: 1,
@@ -1712,7 +1725,7 @@ mod tests {
                     1,
                     is_nxdomain
                 ),
-                DnssecStatus::Insecure
+                DnssecStatus::Bogus
             );
         }
     }
@@ -2464,6 +2477,69 @@ mod tests {
         verify_signature(*algorithm, &b64(zsk), &signed_data, signature)
     }
 
+    /// RootCanary records captured 2026-12-12, checked through verify_signature
+    /// so the RRSIG validity window never expires the test.
+    #[test]
+    fn rsasha1_signatures_verify() {
+        for (zone, algorithm, key_tag, key, sig) in [
+            (
+                "d2a5n1.rootcanary.net",
+                5,
+                25456,
+                "AwEAAdalnZC9Wlmb5XsubsjpjnqbVmNdiW5D5Kn9F52y8kOF3DO7MhLsE/LnBTjCa3Xz/j2qG2J2Otpf6dDdOBmhMXW1E1yCygVdaVpggx6l8KK8u+70ajQDjpHHHexidKwuto9BUwGbxTwmFW9J/JZcMA4nsBGeVIqcf9/Rk6BPV/Jh",
+                "YUQYNDxxAziXTX3a6N7GqaLYUC2JJh1uwfOtNDnC8/3qYziQajTVu9i3DiNMChVYpc9vpOVozkVu/JWjGdaupUDN22NwQJfwgKISObcb+5ev0IdxdwOh18kNU2aQIa5PS5oUYt4rnHcQDEcUzdx2v0wu4dPa3vsiOCPbGewKNEo=",
+            ),
+            (
+                "d2a7n3.rootcanary.net",
+                7,
+                29565,
+                "AwEAAe7URrJtNqHOe9g9zV1Sr7pSW/KnzV8vzYS5rUv2YISgMAJBnwWPOujV6L9FE2t437Ra921TBEIW8ynMeSC/4xMtXVDsr+AAHcX5iFaT3fqqTbFiY5Dc7ApiQWI5V2RYJPYFLbQoNShlzMnSvOFRVyGMDAgvwgKUtrGxc/YsgWSF",
+                "By0ONDZR4PtYbxubGcXjfDo3Pj4czTbDAGh/maRVOBKTLjq6PHJssrkHJdDSsKzXmTMroSY74Trccsksmk+x+u+Zfmt0BXqgYKoYcrtl8PL1Q+ik5anldX2PWAfJvPkjGL4trcGKkp9ZwQO+DQ040R32yDTuauGkpUz/s755mnI=",
+            ),
+        ] {
+            let owner = format!("secure.{zone}");
+            let a = crate::testutil::a_record(&owner, "145.97.20.20".parse().unwrap(), 60);
+            let rrsig = DnsRecord::RRSIG {
+                domain: owner,
+                type_covered: QueryType::A.to_num(),
+                algorithm,
+                labels: 4,
+                original_ttl: 60,
+                expiration: 1800689822,
+                inception: 1796715422,
+                key_tag,
+                signer_name: zone.into(),
+                signature: b64(sig),
+                ttl: 60,
+            };
+            let mut data = build_signed_data(&rrsig, &[&a]).unwrap();
+            assert!(verify_signature(algorithm, &b64(key), &data, &b64(sig)), "{zone}");
+            *data.last_mut().unwrap() ^= 1;
+            assert!(!verify_signature(algorithm, &b64(key), &data, &b64(sig)), "{zone}");
+        }
+    }
+
+    #[test]
+    fn sha1_ds_digest_verifies() {
+        let dnskey = DnsRecord::DNSKEY {
+            domain: "d1a13n3.rootcanary.net".into(),
+            flags: 257,
+            protocol: 3,
+            algorithm: 13,
+            public_key: b64("IfK8Y6eS6C+DZo3uvRbqvjd5MdV9FEMChxjBsQQCMkKmuZ9GY1PwmiCgklMeTEbPc2oD3uaSi7UsoQOmzRmz3w=="),
+            ttl: 60,
+        };
+        let ds = DnsRecord::DS {
+            domain: "d1a13n3.rootcanary.net".into(),
+            key_tag: 8340,
+            algorithm: 13,
+            digest_type: 1,
+            digest: hex("A90E47550ADEBA899134A0D099AE591CF4140344"),
+            ttl: 60,
+        };
+        assert!(verify_ds(&ds, &dnskey, "d1a13n3.rootcanary.net"));
+    }
+
     #[test]
     fn rsasha256_1024_bit_zsk_verifies() {
         let ds = DnsRecord::DS {
@@ -2849,6 +2925,35 @@ mod tests {
         }
     }
 
+    // Answer records off the CNAME chain answer nothing, so an attacker's own
+    // signed RRset cannot ride along with the AD bit.
+    #[test]
+    fn answers_off_the_cname_chain_are_dropped() {
+        let ksk = mk_signer(257);
+        let alias = crate::testutil::cname_record("alias.test", "target.test", 3600);
+        let mut response = DnsPacket::query(0, "alias.test", QueryType::A);
+        response.answers = signed_by_test(&ksk, &[alias, a_at("target.test"), a_at("junk.test")]);
+        retain_answer_chain(&mut response);
+        let owners: Vec<&str> = response.answers.iter().map(|r| r.domain()).collect();
+        assert_eq!(
+            owners,
+            ["alias.test", "alias.test", "target.test", "target.test"]
+        );
+    }
+
+    // RFC 5155 §8.1: a leading NSEC3 with an unknown hash algorithm is skipped
+    // and the usable chain decides.
+    #[test]
+    fn unknown_hash_algorithm_does_not_hide_the_usable_chain() {
+        let proof = opt_out_proof(NSEC3_OPT_OUT);
+        let mut foreign = proof[0].clone();
+        if let DnsRecord::NSEC3 { hash_algorithm, .. } = &mut foreign {
+            *hash_algorithm = 2;
+        }
+        let led: Vec<DnsRecord> = std::iter::once(foreign).chain(proof).collect();
+        assert_eq!(ds_nodata(&led, "unsigned.test"), DnssecStatus::Insecure);
+    }
+
     // A zone the walk proves unsigned keeps its denials Insecure, whatever
     // signs them.
     #[tokio::test]
@@ -2873,7 +2978,13 @@ mod tests {
         let (cache, srtt, stats) = empty_ctx();
         let (ksk, anchors) = seed_chained_test_zone(&cache);
         let no_cut = typed_nsec("sub.test", "z.test", &[1]);
-        cache_ds_denial(&cache, &ksk, "test", "sub.test", std::slice::from_ref(&no_cut));
+        cache_ds_denial(
+            &cache,
+            &ksk,
+            "test",
+            "sub.test",
+            std::slice::from_ref(&no_cut),
+        );
         cache_in_zone(&cache, &ksk, "test", "www.sub.test");
         let ctx = ValidationCtx::new(&cache, &[], &srtt, &anchors, &stats);
         let a = a_at("www.sub.test");
@@ -3559,6 +3670,12 @@ mod tests {
         }
         let own_sig = mk_rrsig(&mk_signer(257), "unsigned.test", DS, &[&sha1_ds]);
         let misnamed = mk_rrsig(&ksk, ".", DS, &[&sha1_ds]);
+        let sha1_only = mk_rrsig(&ksk, "test", DS, &[&sha1_ds]);
+        let sha2_ds = mk_ds(
+            "unsigned.test",
+            &mk_dnskey("unsigned.test", &mk_signer(257)),
+        );
+        let both = mk_rrsig(&ksk, "test", DS, &[&sha1_ds, &sha2_ds]);
         let ns = typed_nsec("unsigned.test", "z.test", &[2]);
         let cname = crate::testutil::cname_record("unsigned.test", "elsewhere.example", 3600);
         let forged = mk_rrsig(&mk_signer(257), "test", QueryType::NSEC, &[&ns]);
@@ -3604,7 +3721,24 @@ mod tests {
                 vec![],
                 Cut::Unproven,
             ),
-            (NOERROR, vec![sha1_ds, misnamed], vec![], Cut::Unproven),
+            (
+                NOERROR,
+                vec![sha1_ds.clone(), sha1_only],
+                vec![],
+                Cut::Delegated(vec![&sha1_ds]),
+            ),
+            (
+                NOERROR,
+                vec![sha1_ds.clone(), sha2_ds.clone(), both],
+                vec![],
+                Cut::Delegated(vec![&sha2_ds]),
+            ),
+            (
+                NOERROR,
+                vec![sha1_ds.clone(), misnamed],
+                vec![],
+                Cut::Unproven,
+            ),
             (NOERROR, vec![], vec![ns.clone()], Cut::Unproven),
             (NOERROR, vec![], vec![ns, forged], Cut::Unproven),
             (
