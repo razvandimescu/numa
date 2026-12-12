@@ -211,14 +211,9 @@ fn synthesized_from_dname(answers: &[DnsRecord], record: &DnsRecord) -> bool {
         };
         let below =
             !same_name(dname, ".") && !same_name(owner, dname) && zone_in_bailiwick(owner, dname);
-        let mut target = String::new();
-        if !below
-            || BytePacketBuffer::from_bytes(data)
-                .read_qname(&mut target)
-                .is_err()
-        {
+        let Some(target) = rdata_name(data).filter(|_| below) else {
             return false;
-        }
+        };
         let prefix = &owner[..owner.len() - dname.len() - 1];
         let substituted = match same_name(&target, ".") {
             true => prefix.to_string(),
@@ -226,6 +221,18 @@ fn synthesized_from_dname(answers: &[DnsRecord], record: &DnsRecord) -> bool {
         };
         host.eq_ignore_ascii_case(&substituted)
     })
+}
+
+/// The one uncompressed wire name that fills `data` exactly, as text.
+fn rdata_name(data: &[u8]) -> Option<String> {
+    if downcase_wire_name(&mut data.to_vec(), 0)? != data.len() {
+        return None;
+    }
+    let mut name = String::new();
+    BytePacketBuffer::from_bytes(data)
+        .read_qname(&mut name)
+        .ok()?;
+    Some(name)
 }
 
 /// RFC 4035 §3.2.3: AD vouches for every RRset in the answer and authority
@@ -1075,18 +1082,29 @@ fn canonical_rdata(record: &DnsRecord, buf: &mut BytePacketBuffer) -> Option<Vec
     Some(buf.filled().to_vec())
 }
 
-// RFC 4034 §6.2: SRV and NAPTR embed a domain name that is downcased in
-// canonical form; every other type carried as UNKNOWN (TXT, HTTPS, SVCB, LOC)
-// signs its rdata verbatim.
+// RFC 4034 §6.2: these types carried as UNKNOWN embed domain names that are
+// downcased in canonical form, as (offset of the first name, names in a row).
+// Every other one (TXT, HTTPS, SVCB, LOC; A6, historic since RFC 6563) signs
+// its rdata verbatim.
 fn canonical_unknown_rdata(qtype: QueryType, data: &[u8]) -> Vec<u8> {
-    let name_offset = match qtype {
-        QueryType::SRV => Some(6), // priority + weight + port
-        QueryType::NAPTR => naptr_replacement_offset(data),
+    let names = match qtype.to_num() {
+        3 | 4 | 7 | 8 | 9 | 30 | 39 => Some((0, 1)), // MD MF MB MG MR NXT DNAME
+        14 | 17 => Some((0, 2)),                     // MINFO RP
+        18 | 21 | 36 => Some((2, 1)),                // AFSDB RT KX: preference first
+        26 => Some((2, 2)),                          // PX
+        24 => Some((18, 1)),                         // SIG: signer after the fixed fields
+        33 => Some((6, 1)),                          // SRV: priority, weight, port
+        35 => naptr_replacement_offset(data).map(|off| (off, 1)),
         _ => None,
     };
     let mut rdata = data.to_vec();
-    if let Some(off) = name_offset {
-        downcase_wire_name(&mut rdata, off);
+    if let Some((mut off, count)) = names {
+        for _ in 0..count {
+            let Some(next) = downcase_wire_name(&mut rdata, off) else {
+                break;
+            };
+            off = next;
+        }
     }
     rdata
 }
@@ -1101,15 +1119,21 @@ fn naptr_replacement_offset(data: &[u8]) -> Option<usize> {
     Some(off)
 }
 
-fn downcase_wire_name(buf: &mut [u8], mut off: usize) {
+/// Downcases the wire name at `off`; returns the offset after it, or None for a
+/// compression pointer or a name that runs past the end.
+fn downcase_wire_name(buf: &mut [u8], mut off: usize) -> Option<usize> {
     while let Some(&len) = buf.get(off) {
-        if len == 0 || len > 63 {
-            return; // root, compression pointer, or malformed — stop
+        if len == 0 {
+            return Some(off + 1);
         }
-        let end = (off + 1 + len as usize).min(buf.len());
-        buf[off + 1..end].make_ascii_lowercase();
+        if len > 63 {
+            return None;
+        }
+        let end = off + 1 + usize::from(len);
+        buf.get_mut(off + 1..end)?.make_ascii_lowercase();
         off = end;
     }
+    None
 }
 
 fn group_rrsets(records: &[DnsRecord]) -> Vec<(String, QueryType, Vec<&DnsRecord>)> {
@@ -3085,17 +3109,25 @@ mod tests {
         ] {
             cache_in_zone(&cache, &ksk, "test", name);
         }
-        for (dname_owner, target, want) in [
-            ("b.test", "x.c.test", Secure),
-            ("b.test", "y.c.test", Bogus),
-            ("x.b.test", "x.c.test", Bogus),
-            ("a-longer-name.test", "x.c.test", Bogus),
+        let c_test = b"\x01c\x04test\x00".to_vec();
+        let mut pointer = vec![0xC0, 0x02];
+        pointer.extend_from_slice(&c_test);
+        pointer.resize(194, 0);
+        for (dname_owner, rdata, target, want) in [
+            ("b.test", c_test.clone(), "x.c.test", Secure),
+            ("b.test", c_test.clone(), "y.c.test", Bogus),
+            ("x.b.test", c_test.clone(), "x.c.test", Bogus),
+            ("a-longer-name.test", c_test.clone(), "x.c.test", Bogus),
+            ("b.test", [&c_test[..], b"junk"].concat(), "x.c.test", Bogus),
+            (
+                "b.test",
+                c_test[..c_test.len() - 1].to_vec(),
+                "x.c.test",
+                Bogus,
+            ),
+            ("b.test", pointer.clone(), "x.c.test", Bogus),
         ] {
-            let dname = mk_unknown(
-                dname_owner,
-                QueryType::from_num(DNAME),
-                b"\x01c\x04test\x00",
-            );
+            let dname = mk_unknown(dname_owner, QueryType::from_num(DNAME), &rdata);
             let mut response = DnsPacket::query(0, "x.b.test", QueryType::A);
             response.answers = vec![crate::testutil::cname_record("x.b.test", target, 3600)];
             response
@@ -3103,8 +3135,37 @@ mod tests {
                 .extend(signed_by_test(&ksk, &[dname, a_at(target)]));
             let ctx = ValidationCtx::new(&cache, &[], &srtt, &anchors, &stats);
             let status = response_status(&response, &rrsigs_in(&response), &ctx).await;
-            assert_eq!(status, want, "DNAME at {dname_owner}, target {target}");
+            assert_eq!(
+                status, want,
+                "DNAME at {dname_owner} {rdata:?}, target {target}"
+            );
         }
+    }
+
+    // RFC 4034 §6.2: names inside these types' RDATA are downcased before
+    // signing, so a record published in mixed case verifies against the
+    // signature over its lowercase form.
+    #[test]
+    fn rdata_names_are_downcased_in_canonical_form() {
+        for (qtype, mixed, lower) in [
+            (DNAME, &b"\x01C\x04TeSt\x00"[..], &b"\x01c\x04test\x00"[..]),
+            (17, b"\x02Me\x00\x03TxT\x00", b"\x02me\x00\x03txt\x00"),
+            (18, b"\x00\x01\x02Db\x00", b"\x00\x01\x02db\x00"),
+        ] {
+            let canonical = canonical_unknown_rdata(QueryType::from_num(qtype), mixed);
+            assert_eq!(canonical, lower, "type {qtype}");
+        }
+        let signer = mk_signer(256);
+        let lower = mk_unknown("b.test", QueryType::from_num(DNAME), b"\x01c\x04test\x00");
+        let mixed = mk_unknown("b.test", QueryType::from_num(DNAME), b"\x01C\x04TeSt\x00");
+        let rrsig = mk_rrsig(&signer, "test", QueryType::from_num(DNAME), &[&lower]);
+        let stats = Mutex::new(ValidationStats::default());
+        assert!(rrsig_verified_by(
+            &rrsig,
+            &mk_dnskey("test", &signer),
+            &[&mixed],
+            &stats
+        ));
     }
 
     // A DS RRset signed by its own owner proves nothing, even below a proven
