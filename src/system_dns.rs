@@ -1218,11 +1218,20 @@ const PLIST_DEST: &str = "/Library/LaunchDaemons/com.numa.dns.plist";
 #[cfg(target_os = "linux")]
 const SYSTEMD_UNIT: &str = "/etc/systemd/system/numa.service";
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn unsupported_os_err(op: &str) -> String {
     format!(
-        "{op} not supported on this OS — run `numa` directly under an rc.d/init script and set /etc/resolv.conf to 127.0.0.1 manually"
+        "{op} needs systemd, launchd or the Windows service manager. Run `numa` under your own init system and set /etc/resolv.conf to 127.0.0.1 manually. OpenRC script: https://github.com/razvandimescu/numa/tree/main/packaging/openrc"
     )
+}
+
+#[cfg(target_os = "linux")]
+fn require_systemd(op: &str) -> Result<(), String> {
+    if std::path::Path::new("/run/systemd/system").is_dir() {
+        Ok(())
+    } else {
+        Err(unsupported_os_err(op))
+    }
 }
 
 /// Install Numa as a system service that starts on boot and auto-restarts.
@@ -1385,6 +1394,7 @@ pub fn restart_service() -> Result<(), String> {
     }
     #[cfg(target_os = "linux")]
     {
+        require_systemd("service restart")?;
         let exe_path =
             std::env::current_exe().map_err(|e| format!("failed to get current exe: {}", e))?;
         let version = binary_version(&exe_path);
@@ -1835,6 +1845,7 @@ fn install_service_binary_linux() -> Result<std::path::PathBuf, String> {
 
 #[cfg(target_os = "linux")]
 fn install_service_linux(skip_system_dns: bool) -> Result<(), String> {
+    require_systemd("service installation")?;
     let exe = install_service_binary_linux()?;
     let unit = include_str!("../numa.service").replace("{{exe_path}}", &exe.to_string_lossy());
     std::fs::write(SYSTEMD_UNIT, unit)
@@ -1869,6 +1880,7 @@ fn install_service_linux(skip_system_dns: bool) -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 fn uninstall_service_linux() -> Result<(), String> {
+    require_systemd("service uninstallation")?;
     remove_service_linux(true)?;
     eprintln!("  Service uninstalled. Numa will no longer auto-start.\n");
     Ok(())
@@ -1902,6 +1914,7 @@ fn remove_service_linux(restore_dns: bool) -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 fn service_status_linux() -> Result<(), String> {
+    require_systemd("service status")?;
     let text = stdout_of(Command::new("systemctl").args(["status", "numa"]))
         .map_err(|e| format!("failed to run systemctl: {}", e))?;
     if text.is_empty() {
