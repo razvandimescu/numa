@@ -1366,6 +1366,8 @@ pub fn stop_service() -> Result<(), String> {
 
 /// Uninstall the Numa system service.
 pub fn uninstall_service() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    require_systemd("service uninstallation")?;
     let _ = untrust_ca();
 
     #[cfg(target_os = "macos")]
@@ -1880,7 +1882,6 @@ fn install_service_linux(skip_system_dns: bool) -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 fn uninstall_service_linux() -> Result<(), String> {
-    require_systemd("service uninstallation")?;
     remove_service_linux(true)?;
     eprintln!("  Service uninstalled. Numa will no longer auto-start.\n");
     Ok(())
