@@ -836,15 +836,16 @@ where
     Ok(data)
 }
 
-/// The flag records padding we added, not padding the client already requested.
-fn upstream_query(wire: &[u8], transport: UpstreamTransport) -> (Vec<u8>, bool) {
+fn upstream_query(wire: &[u8], transport: UpstreamTransport) -> Vec<u8> {
     use UpstreamTransport::*;
     let mut sent = match transport {
-        Udp => return (wire.to_vec(), false),
+        Udp => return wire.to_vec(),
         _ => crate::wire::maximize_payload(wire).into_owned(),
     };
-    let added_padding = matches!(transport, Doh | Dot | Odoh) && crate::wire::pad_query(&mut sent);
-    (sent, added_padding)
+    if matches!(transport, Doh | Dot | Odoh) {
+        crate::wire::pad_query(&mut sent);
+    }
+    sent
 }
 
 /// One reply path for every transport: dispatch, validate, and resolve TC=1.
@@ -867,7 +868,7 @@ pub async fn forward_query_raw(
         return Err("query shorter than a DNS header".into());
     }
     let start = Instant::now();
-    let (mut sent, added_padding) = upstream_query(wire, upstream.transport());
+    let mut sent = upstream_query(wire, upstream.transport());
     crate::wire::patch_id(&mut sent, crate::packet::random_id());
     let resp = match upstream {
         Upstream::Udp(addr) => forward_udp_raw(&sent, *addr, timeout_duration).await,
@@ -915,9 +916,7 @@ pub async fn forward_query_raw(
             return Err("upstream truncated the TCP retry".into());
         }
     }
-    if added_padding {
-        crate::wire::strip_padding(&mut resp);
-    }
+    crate::wire::strip_padding(&mut resp);
     resp[..2].copy_from_slice(&wire[..2]);
     Ok(resp)
 }
@@ -2377,21 +2376,19 @@ mod tests {
         for name in ["a.test", "a-considerably-longer-name.example.test"] {
             let query = to_wire(&DnsPacket::query(1, name, QueryType::A));
             let wire = crate::wire::ensure_do_bit(&query);
-            assert_eq!(upstream_query(&wire, Udp), (wire.to_vec(), false));
+            assert_eq!(upstream_query(&wire, Udp), wire.to_vec());
             assert_eq!(
                 upstream_query(&wire, Tcp),
-                (crate::wire::maximize_payload(&wire).into_owned(), false)
+                crate::wire::maximize_payload(&wire).into_owned()
             );
             for transport in [Doh, Dot, Odoh] {
-                let (sent, added) = upstream_query(&wire, transport);
-                assert!(added);
-                assert_eq!(sent.len(), 128);
+                assert_eq!(upstream_query(&wire, transport).len(), 128);
             }
         }
     }
 
     #[tokio::test]
-    async fn doh_strips_only_our_padding() {
+    async fn doh_strips_upstream_padding() {
         let mut query = make_query();
         let mut reply = make_response(&query);
         let cookie = [0, 10, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8];
@@ -2403,7 +2400,7 @@ mod tests {
         let (upstream, mut rx) = doh_upstream(to_wire(&reply)).await;
         for options in [cookie.to_vec(), padded] {
             query.edns = Some(EdnsOpt {
-                options: options.clone(),
+                options,
                 ..Default::default()
             });
             let resp = forward_query_raw(&to_wire(&query), &upstream, Duration::from_secs(2))
@@ -2423,7 +2420,7 @@ mod tests {
             let padding = &upstream_options[cookie.len()..];
             assert_eq!(&padding[..4], &[0, 12, 0, (padding.len() - 4) as u8]);
             assert!(padding[4..].iter().all(|b| *b == 0));
-            assert_eq!(parse(&resp), options);
+            assert_eq!(parse(&resp), cookie);
         }
     }
 

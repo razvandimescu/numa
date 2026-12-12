@@ -187,19 +187,18 @@ pub fn maximize_payload(wire: &[u8]) -> Cow<'_, [u8]> {
     }
 }
 
-/// Pad a final OPT to a 128-octet query boundary (RFC 8467). True only when
-/// we introduced padding: only then should we strip it from the reply.
-pub fn pad_query(wire: &mut Vec<u8>) -> bool {
-    rewrite_padding(wire, true) == Some(false)
+/// Pad a final OPT to a 128-octet query boundary (RFC 8467).
+pub fn pad_query(wire: &mut Vec<u8>) {
+    rewrite_padding(wire, true);
 }
 
 pub fn strip_padding(wire: &mut Vec<u8>) {
     rewrite_padding(wire, false);
 }
 
-/// Returns whether the original OPT carried padding. Never move a later RR:
-/// its compression pointers may depend on the layout we received.
-fn rewrite_padding(wire: &mut Vec<u8>, pad: bool) -> Option<bool> {
+/// Never move a later RR: its compression pointers may depend on the layout
+/// we received.
+fn rewrite_padding(wire: &mut Vec<u8>, pad: bool) -> Option<()> {
     let OptSite::Flag(ttl, Some(end)) = locate_opt(wire).ok()? else {
         return None;
     };
@@ -231,7 +230,7 @@ fn rewrite_padding(wire: &mut Vec<u8>, pad: bool) -> Option<bool> {
         wire.extend_from_slice(&((len - bare - 4) as u16).to_be_bytes());
         wire.resize(len, 0);
     }
-    Some(bare != end)
+    Some(())
 }
 
 /// EDNS payload size is hop-by-hop (RFC 6891 §6.2.3) — upstream answers to us,
@@ -1851,7 +1850,7 @@ mod tests {
     fn padding_leaves_unresizable_wires_unchanged() {
         let unchanged = |wire: Vec<u8>| {
             let mut out = wire.clone();
-            assert!(!pad_query(&mut out));
+            pad_query(&mut out);
             assert_eq!(out, wire);
             strip_padding(&mut out);
             assert_eq!(out, wire);
