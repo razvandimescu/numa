@@ -1007,21 +1007,21 @@ pub(crate) fn follow_cname_links(
     Ok(current)
 }
 
-/// The response holds `qtype` at the end of the CNAME chain from `qname`. A
-/// record of that type anywhere else answers nothing. RRSIGs form no RRset.
+/// The response holds `qtype` at the end of the CNAME chain from `qname`, or at
+/// `qname` itself for a CNAME or RRSIG query. A record of that type anywhere
+/// else answers nothing.
 pub(crate) fn answers_at_chain_end(response: &DnsPacket, qname: &str, qtype: QueryType) -> bool {
     let mut chain = HashSet::from([qname.to_ascii_lowercase()]);
     let Ok(end) = follow_cname_links(response, qname, &mut chain) else {
         return false;
     };
     let owner = match qtype {
-        QueryType::CNAME => qname,
+        QueryType::CNAME | QueryType::RRSIG => qname,
         _ => end.as_deref().unwrap_or(qname),
     };
-    qtype != QueryType::RRSIG
-        && response.answers.iter().any(|r| {
-            r.query_type().to_num() == qtype.to_num() && r.domain().eq_ignore_ascii_case(owner)
-        })
+    response.answers.iter().any(|r| {
+        r.query_type().to_num() == qtype.to_num() && r.domain().eq_ignore_ascii_case(owner)
+    })
 }
 
 pub(crate) fn join_cname_target(
@@ -1779,6 +1779,47 @@ mod tests {
             .iter()
             .any(|r| matches!(r, DnsRecord::A { domain, .. } if domain == "target"));
         assert!(reached, "{:?}", resp.answers);
+    }
+
+    // An RRSIG query is answered at the queried name, even when it holds a
+    // CNAME: chasing on would trade the answer for the target's error.
+    #[tokio::test]
+    async fn rrsig_query_at_an_alias_is_not_chased() {
+        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        reset_udp_state();
+        let server = spawn_udp_dns_server(|query| {
+            if query.questions.first().map(|q| q.name.as_str()) != Some("alias") {
+                return DnsPacket::response_from(query, ResultCode::SERVFAIL);
+            }
+            let mut resp = DnsPacket::response_from(query, ResultCode::NOERROR);
+            resp.answers.push(DnsRecord::CNAME {
+                domain: "alias".into(),
+                host: "target".into(),
+                ttl: 300,
+            });
+            resp.answers.push(DnsRecord::RRSIG {
+                domain: "alias".into(),
+                type_covered: QueryType::CNAME.to_num(),
+                algorithm: 13,
+                labels: 1,
+                original_ttl: 300,
+                expiration: u32::MAX,
+                inception: 0,
+                key_tag: 1,
+                signer_name: "alias".into(),
+                signature: vec![0; 64],
+                ttl: 300,
+            });
+            resp
+        })
+        .await;
+        let cache = RwLock::new(DnsCache::new(100, 60, 86400));
+        let srtt = RwLock::new(SrttCache::new(true));
+        let query = DnsPacket::query(0x7a, "alias", QueryType::RRSIG);
+        let resp = resolve_recursive("alias", QueryType::RRSIG, &cache, &query, &[server], &srtt)
+            .await
+            .unwrap();
+        assert_eq!(resp.header.rescode, ResultCode::NOERROR);
     }
 
     #[tokio::test]
