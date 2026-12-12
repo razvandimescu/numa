@@ -353,6 +353,7 @@ p.lead {
 .install pre::before { content: none; }
 .install label:has(:checked) + pre { display: block; }
 .install span::before { content: '$ '; color: #8baa6e; }
+.install .ps span::before { content: 'PS> '; }
 .install p { font-size: 0.85rem; color: var(--text-secondary); }
 .install a { color: var(--amber-dim); }
 .install a:hover { color: var(--text-primary); }
@@ -1208,11 +1209,16 @@ footer .closing {
         <label><input type="radio" name="install" class="sr-only">Arch</label>
         <pre class="code-block"><span>sudo pacman -S numa</span>
 <span>sudo numa install</span></pre>
+        <label><input type="radio" name="install" class="sr-only">Windows</label>
+        <pre class="code-block ps"><span>cd $env:TEMP</span>
+<span>curl.exe -LO https://github.com/razvandimescu/numa/releases/latest/download/numa-windows-x86_64.zip</span>
+<span>tar -xf numa-windows-x86_64.zip</span>
+<span>.\numa.exe install</span></pre>
         <label><input type="radio" name="install" class="sr-only">Cargo</label>
         <pre class="code-block"><span>cargo install numa</span>
 <span>sudo "$(command -v numa)" install</span></pre>
         <button type="button" aria-live="polite">Copy Commands</button>
-        <p><code>numa install</code> makes Numa your system DNS. <code>numa uninstall</code> restores the previous settings. Windows, Docker and Nix: <a href="https://github.com/razvandimescu/numa#quick-start">see the README</a>.</p>
+        <p><code>numa install</code> runs Numa as a system service, makes it your system DNS, serves <code>.numa</code> names on local ports 80 and 443 and adds a local CA to the trust store. <code>numa uninstall</code> reverses all of it. On Windows, use an administrator PowerShell and reboot after either one. Docker and Nix: <a href="https://github.com/razvandimescu/numa#quick-start">see the README</a>.</p>
       </div>
     </div>
     <img class="hero-shot" src="/hero-dashboard.webp" width="1600" height="1227" alt="The Numa dashboard: query totals, cache hit rate, blocked trackers, recent queries and .numa services" fetchpriority="high">
