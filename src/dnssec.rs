@@ -11,7 +11,9 @@ use crate::cache::{DnsCache, DnssecStatus};
 use crate::packet::DnsPacket;
 use crate::question::QueryType;
 use crate::record::DnsRecord;
-use crate::recursive::{enclosing_names, follow_cname_links, zone_in_bailiwick};
+use crate::recursive::{
+    answers_at_chain_end, enclosing_names, follow_cname_links, zone_in_bailiwick,
+};
 use crate::srtt::SrttCache;
 
 #[derive(Debug, Default)]
@@ -139,6 +141,8 @@ enum Cut<'a> {
     Inside,
     /// A signed DS RRset; only its usable entries.
     Delegated(Vec<&'a DnsRecord>),
+    /// A proof over the NSEC3 iteration cap, never checked against the name.
+    OverCap,
     Unsigned,
     Unproven,
 }
@@ -176,9 +180,37 @@ pub fn retain_answer_chain(response: &mut DnsPacket) {
     };
     let mut chain = HashSet::from([qname.to_ascii_lowercase()]);
     let _ = follow_cname_links(response, &qname, &mut chain);
+    response.answers.retain(|r| {
+        let owner = r.domain().to_ascii_lowercase();
+        // RFC 6672: a DNAME above a name on the chain explains that hop.
+        let explains_a_hop =
+            covered_type(r) == DNAME && chain.iter().any(|name| zone_in_bailiwick(name, &owner));
+        chain.contains(&owner) || explains_a_hop
+    });
+}
+
+/// RFC 4035 §3.2.3: AD vouches for every RRset in the answer and authority
+/// sections. A Secure answer keeps its answer section; a Secure denial keeps
+/// the NSEC, NSEC3 and SOA records validation checked.
+pub fn retain_authenticated(response: &mut DnsPacket) {
+    let Some(q) = response.questions.first() else {
+        return;
+    };
+    let answered = response.header.rescode == crate::header::ResultCode::NOERROR
+        && answers_at_chain_end(response, &q.name, q.qtype);
+    response.resources.clear();
+    let proof = [QueryType::NSEC, QueryType::NSEC3, QueryType::SOA].map(|t| t.to_num());
     response
-        .answers
-        .retain(|r| chain.contains(&r.domain().to_ascii_lowercase()));
+        .authorities
+        .retain(|r| !answered && proof.contains(&covered_type(r)));
+}
+
+/// The type an RRset holds, or for an RRSIG the type it covers.
+fn covered_type(record: &DnsRecord) -> u16 {
+    match record {
+        DnsRecord::RRSIG { type_covered, .. } => *type_covered,
+        _ => record.query_type().to_num(),
+    }
 }
 
 async fn response_status(
@@ -217,9 +249,7 @@ async fn response_status(
         return DnssecStatus::Bogus;
     };
     if response.header.rescode == crate::header::ResultCode::NOERROR
-        && rrsets
-            .iter()
-            .any(|(name, t, _)| *t == qtype && chain.contains(name))
+        && answers_at_chain_end(response, qname, qtype)
     {
         return status;
     }
@@ -316,7 +346,7 @@ async fn descend(
             signed_zone(child, &records, &ksks, ctx.stats)
         }
         Cut::Unsigned => Zone::Unsigned,
-        Cut::Unproven => Zone::Unproven,
+        Cut::OverCap | Cut::Unproven => Zone::Unproven,
     }
 }
 
@@ -373,6 +403,9 @@ fn cut_at<'a>(
     if !proof_signed_by(proof, &rrsigs, apex, keys, stats) {
         return Cut::Unproven;
     }
+    if nsec3_over_cap(proof) {
+        return Cut::OverCap;
+    }
     let ns = QueryType::NS.to_num();
     match validate_denial(proof, child, QueryType::DS.to_num(), false) {
         // A delegation lists NS, so a proof that also denies NS shows none.
@@ -404,11 +437,15 @@ fn signed_zone(
     }
     Zone::Signed {
         apex: apex.to_string(),
-        keys: keys.into_iter().cloned().collect(),
+        keys: keys
+            .into_iter()
+            .filter(|dk| matches!(dk, DnsRecord::DNSKEY { algorithm, .. } if trusted_algorithm(*algorithm)))
+            .cloned()
+            .collect(),
     }
 }
 
-/// Names compare without case; the root is `.` or, off the wire, ``.
+/// Names compare without case; the root is `.`, or `` as a default.
 fn same_name(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b) || matches!((a, b), ("" | ".", "" | "."))
 }
@@ -473,7 +510,19 @@ async fn denial_status(
         debug!("dnssec: no valid signature for the denial of '{}'", qname);
         return DnssecStatus::Bogus;
     }
-    validate_denial(proof, qname, qtype, is_nxdomain)
+    let verdict = validate_denial(proof, qname, qtype, is_nxdomain);
+    // The SOA sets how long clients may cache the denial.
+    let soa: Vec<&DnsRecord> = proof
+        .iter()
+        .filter(|r| matches!(r, DnsRecord::SOA { .. }))
+        .collect();
+    if verdict == DnssecStatus::Secure
+        && !soa.is_empty()
+        && !signed_by(all_rrsigs, &soa, zone, &keys, ctx.stats)
+    {
+        return DnssecStatus::Bogus;
+    }
+    verdict
 }
 
 /// The zone that holds QNAME, or for DS the parent, is the closest
@@ -489,7 +538,7 @@ fn denial_zone<'a>(all_rrsigs: &[&'a DnsRecord], qname: &str, qtype: u16) -> Opt
         .filter(|zone| {
             zone_in_bailiwick(qname, zone) && !(ds_in_parent && zone.eq_ignore_ascii_case(qname))
         })
-        .max_by_key(|zone| zone.len())
+        .max_by_key(|zone| enclosing_names(zone).len())
 }
 
 fn finish(
@@ -550,9 +599,12 @@ async fn verify_rrset(
                 if keys
                     .iter()
                     .any(|dk| rrsig_verified_by(rrsig, dk, rrset, ctx.stats))
-                    && zone_holds(&apex, &keys, name, qtype, ctx).await
                 {
-                    return RrsetVerdict::Verified;
+                    match zone_holds(&apex, &keys, name, qtype, ctx).await {
+                        RrsetVerdict::Verified => return RrsetVerdict::Verified,
+                        RrsetVerdict::Insecure => verdict = RrsetVerdict::Insecure,
+                        RrsetVerdict::Bogus => {}
+                    }
                 }
             }
             Zone::Unsigned => verdict = RrsetVerdict::Insecure,
@@ -571,15 +623,23 @@ async fn zone_holds(
     owner: &str,
     qtype: QueryType,
     ctx: &ValidationCtx<'_>,
-) -> bool {
+) -> RrsetVerdict {
     let names = enclosing_names(owner);
     let name = match qtype {
         QueryType::DS => names.iter().rev().nth(1).copied().unwrap_or("."),
         _ => owner,
     };
-    same_name(name, apex)
-        || matches!(descend(name, apex, keys, ctx).await,
-            Zone::Signed { apex: holder, .. } if same_name(&holder, apex))
+    if same_name(name, apex) {
+        return RrsetVerdict::Verified;
+    }
+    let response = fetch_ds(name, ctx.cache, ctx.root_hints, ctx.srtt, ctx.stats).await;
+    match cut_at(name, &response, apex, keys, ctx.stats) {
+        Cut::Inside => RrsetVerdict::Verified,
+        // RFC 9276 §3.2: past the iteration cap a zone cannot show where its
+        // data sits, so that data is Insecure.
+        Cut::OverCap => RrsetVerdict::Insecure,
+        _ => RrsetVerdict::Bogus,
+    }
 }
 
 const DNSKEY_ZONE: u16 = 0x0100;
@@ -879,14 +939,13 @@ fn asn1_length(len: usize) -> Vec<u8> {
 /// A DS we can follow: `verify_signature` implements its algorithm and
 /// `verify_ds` its digest type.
 fn is_usable_ds(ds: &DnsRecord) -> bool {
-    matches!(
-        ds,
-        DnsRecord::DS {
-            algorithm: 5 | 7 | 8 | 10 | 13 | 14 | 15,
-            digest_type: 1 | 2 | 4,
-            ..
-        }
-    )
+    matches!(ds, DnsRecord::DS { algorithm, digest_type: 1 | 2 | 4, .. } if trusted_algorithm(*algorithm))
+}
+
+/// RFC 9905 §2: RSASHA1 (5) and RSASHA1-NSEC3-SHA1 (7) verify but are not
+/// trusted, so a zone that relies on them is Insecure.
+fn trusted_algorithm(algorithm: u8) -> bool {
+    matches!(algorithm, 8 | 10 | 13 | 14 | 15)
 }
 
 pub fn verify_ds(ds: &DnsRecord, dnskey: &DnsRecord, owner: &str) -> bool {
@@ -1349,6 +1408,12 @@ fn nsec3_opt_out_proven(
     })
 }
 
+/// Over the cap a proof is never hashed, so none of its names were checked.
+fn nsec3_over_cap(authorities: &[DnsRecord]) -> bool {
+    matches!(usable_nsec3s(authorities).first(),
+        Some(DnsRecord::NSEC3 { iterations, .. }) if *iterations > MAX_NSEC3_ITERATIONS)
+}
+
 fn usable_nsec3s(authorities: &[DnsRecord]) -> Vec<&DnsRecord> {
     authorities
         .iter()
@@ -1453,7 +1518,7 @@ fn validate_denial(
             ..
         }) = nsec3s.first().copied()
         {
-            if *iterations > MAX_NSEC3_ITERATIONS {
+            if nsec3_over_cap(authorities) {
                 return DnssecStatus::Bogus;
             }
             let hash = |name: &str| nsec3_hash(name, *hash_algorithm, *iterations, salt);
@@ -2954,6 +3019,158 @@ mod tests {
         assert_eq!(ds_nodata(&led, "unsigned.test"), DnssecStatus::Insecure);
     }
 
+    // RFC 9905 §2: an authenticated key set may hold an RSASHA1 key, but that
+    // key never verifies data.
+    #[tokio::test]
+    async fn rsasha1_keys_are_not_trusted() {
+        let (cache, _, _) = empty_ctx();
+        let anchor = mk_signer(257);
+        let anchor_dk = mk_dnskey(".", &anchor);
+        let mut legacy = mk_dnskey(".", &mk_signer(256));
+        if let DnsRecord::DNSKEY { algorithm, .. } = &mut legacy {
+            *algorithm = 5;
+        }
+        let selfsig = mk_rrsig(&anchor, ".", QueryType::DNSKEY, &[&anchor_dk, &legacy]);
+        let records = vec![anchor_dk.clone(), legacy, selfsig];
+        let anchors = [anchor_dk.clone()];
+        let Zone::Signed { keys, .. } = zone_with_keys(".", records, &cache, &anchors).await else {
+            panic!("the root must stay signed");
+        };
+        let algorithms: Vec<u8> = keys
+            .iter()
+            .filter_map(|k| match k {
+                DnsRecord::DNSKEY { algorithm, .. } => Some(*algorithm),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(algorithms, [13]);
+    }
+
+    // RFC 9276 §3.2: a zone past the NSEC3 iteration cap cannot show where its
+    // data sits, so signed data below its apex is Insecure, not Bogus.
+    #[tokio::test]
+    async fn data_in_an_over_cap_zone_is_insecure() {
+        let (cache, srtt, stats) = empty_ctx();
+        let (ksk, anchors) = seed_chained_test_zone(&cache);
+        let www = h("www.test");
+        let mut over_cap = nsec3(&www, step(&www, true), 0, &[1]);
+        if let DnsRecord::NSEC3 { iterations, .. } = &mut over_cap {
+            *iterations = MAX_NSEC3_ITERATIONS + 1;
+        }
+        cache_ds_denial(&cache, &ksk, "test", "www.test", &[over_cap]);
+        let a = a_at("www.test");
+        let rrsig = mk_rrsig(&ksk, "test", QueryType::A, &[&a]);
+        let ctx = ValidationCtx::new(&cache, &[], &srtt, &anchors, &stats);
+        let verdict = verify_rrset(a.domain(), QueryType::A, &[&a], &[&rrsig], &ctx).await;
+        assert_eq!(verdict, RrsetVerdict::Insecure);
+    }
+
+    // A DS RRset signed by its own owner proves nothing, even below a proven
+    // unsigned delegation.
+    #[tokio::test]
+    async fn ds_signed_by_its_own_owner_is_not_insecure() {
+        let (cache, srtt, stats) = empty_ctx();
+        let (ksk, anchors) = seed_chained_test_zone(&cache);
+        let no_ds = typed_nsec("unsigned.test", "z.test", &[2]);
+        cache_ds_denial(&cache, &ksk, "test", "unsigned.test", &[no_ds]);
+        let ds = mk_ds(
+            "unsigned.test",
+            &mk_dnskey("unsigned.test", &mk_signer(257)),
+        );
+        let own = mk_rrsig(&mk_signer(257), "unsigned.test", QueryType::DS, &[&ds]);
+        let mut response = DnsPacket::query(0, "unsigned.test", QueryType::DS);
+        response.answers = vec![ds, own];
+        let ctx = ValidationCtx::new(&cache, &[], &srtt, &anchors, &stats);
+        let status = response_status(&response, &rrsigs_in(&response), &ctx).await;
+        assert_eq!(status, DnssecStatus::Bogus);
+    }
+
+    // RFC 4035 §3.2.3: AD vouches for the answer and authority sections, so a
+    // Secure response keeps only what validation checked.
+    #[test]
+    fn secure_responses_keep_only_what_validation_checked() {
+        let ksk = mk_signer(257);
+        let ns = DnsRecord::NS {
+            domain: "test".into(),
+            host: "ns.attacker.example".into(),
+            ttl: 300,
+        };
+        let glue = a_at("ns.attacker.example");
+        let mut answer = DnsPacket::query(0, "www.test", QueryType::A);
+        answer.answers = signed_by_test(&ksk, &[a_at("www.test")]);
+        answer.authorities = [
+            vec![ns.clone()],
+            signed_by_test(&ksk, &[nsec("www.test", "z.test")]),
+        ]
+        .concat();
+        answer.resources = vec![glue.clone()];
+        retain_authenticated(&mut answer);
+        assert!(answer.authorities.is_empty() && answer.resources.is_empty());
+        let mut denial = DnsPacket::query(0, "nope.test", QueryType::A);
+        denial.header.rescode = crate::header::ResultCode::NXDOMAIN;
+        denial.authorities = [
+            signed_by_test(&ksk, &[soa("test"), nsec("test", "z.test")]),
+            vec![ns],
+        ]
+        .concat();
+        denial.resources = vec![glue];
+        retain_authenticated(&mut denial);
+        let kept: Vec<u16> = denial.authorities.iter().map(covered_type).collect();
+        let (soa_type, nsec_type) = (QueryType::SOA.to_num(), QueryType::NSEC.to_num());
+        assert_eq!(kept, [soa_type, soa_type, nsec_type, nsec_type]);
+        assert!(denial.resources.is_empty());
+    }
+
+    // The SOA of a Secure denial sets how long clients cache it, so it needs
+    // the denial zone's signature too.
+    #[tokio::test]
+    async fn denial_needs_its_soa_signed() {
+        let (cache, srtt, stats) = empty_ctx();
+        let (ksk, anchors) = seed_chained_test_zone(&cache);
+        let proof = signed_by_test(&ksk, &[nsec("test", "z.test")]);
+        for (soa, want) in [
+            (signed_by_test(&ksk, &[soa("test")]), DnssecStatus::Secure),
+            (vec![soa("test")], DnssecStatus::Bogus),
+        ] {
+            let mut nxdomain = DnsPacket::query(0, "nope.test", QueryType::A);
+            nxdomain.header.rescode = crate::header::ResultCode::NXDOMAIN;
+            nxdomain.authorities = [soa, proof.clone()].concat();
+            let ctx = ValidationCtx::new(&cache, &[], &srtt, &anchors, &stats);
+            let status = response_status(&nxdomain, &rrsigs_in(&nxdomain), &ctx).await;
+            assert_eq!(status, want);
+        }
+    }
+
+    // "." and a one-letter TLD are both one character long; the deeper zone is
+    // the one with more labels.
+    #[test]
+    fn denial_zone_is_the_deepest_signer_by_labels() {
+        let x = mk_rrsig(&mk_signer(257), "x", QueryType::NSEC, &[&nsec("x", "a.x")]);
+        let root = mk_rrsig(&mk_signer(257), ".", QueryType::NSEC, &[&nsec(".", "aaa")]);
+        assert_eq!(denial_zone(&[&x, &root], "a.x", 1), Some("x"));
+    }
+
+    // RFC 6672: the DNAME above a hop explains its CNAME and stays with it.
+    #[test]
+    fn the_dname_behind_a_hop_stays() {
+        let ksk = mk_signer(257);
+        let dname = QueryType::from_num(DNAME);
+        let records = [
+            mk_unknown("b.test", dname, b"\x01c\x04test\x00"),
+            mk_unknown("junk.test", dname, b"\x01d\x04test\x00"),
+            crate::testutil::cname_record("x.b.test", "x.c.test", 3600),
+            a_at("x.c.test"),
+        ];
+        let mut response = DnsPacket::query(0, "x.b.test", QueryType::A);
+        response.answers = signed_by_test(&ksk, &records);
+        retain_answer_chain(&mut response);
+        let owners: Vec<&str> = response.answers.iter().map(|r| r.domain()).collect();
+        let kept = [
+            "b.test", "b.test", "x.b.test", "x.b.test", "x.c.test", "x.c.test",
+        ];
+        assert_eq!(owners, kept);
+    }
+
     // A zone the walk proves unsigned keeps its denials Insecure, whatever
     // signs them.
     #[tokio::test]
@@ -3545,7 +3762,12 @@ mod tests {
                 .authorities
                 .push(mk_rrsig(key, zone, r.query_type(), &[r]));
         }
-        answer.authorities.push(DnsRecord::SOA {
+        answer.authorities.push(soa(zone));
+        cache.write().unwrap().insert(name, QueryType::DS, &answer);
+    }
+
+    fn soa(zone: &str) -> DnsRecord {
+        DnsRecord::SOA {
             domain: zone.into(),
             mname: format!("ns.{zone}"),
             rname: format!("hostmaster.{zone}"),
@@ -3555,8 +3777,7 @@ mod tests {
             expire: 1209600,
             minimum: 3600,
             ttl: 3600,
-        });
-        cache.write().unwrap().insert(name, QueryType::DS, &answer);
+        }
     }
 
     /// `name` holds data in `zone` and is no zone cut.
@@ -3678,6 +3899,14 @@ mod tests {
         let both = mk_rrsig(&ksk, "test", DS, &[&sha1_ds, &sha2_ds]);
         let ns = typed_nsec("unsigned.test", "z.test", &[2]);
         let cname = crate::testutil::cname_record("unsigned.test", "elsewhere.example", 3600);
+        let mut legacy_ds = mk_ds(
+            "unsigned.test",
+            &mk_dnskey("unsigned.test", &mk_signer(257)),
+        );
+        if let DnsRecord::DS { algorithm, .. } = &mut legacy_ds {
+            *algorithm = 5;
+        }
+        let legacy_sig = mk_rrsig(&ksk, "test", DS, &[&legacy_ds]);
         let forged = mk_rrsig(&mk_signer(257), "test", QueryType::NSEC, &[&ns]);
         let mut over_cap = nsec3(&hash, step(&hash, true), 0, &[2]);
         if let DnsRecord::NSEC3 { iterations, .. } = &mut over_cap {
@@ -3699,7 +3928,7 @@ mod tests {
                 Cut::Inside,
             ),
             (NOERROR, vec![cname], vec![], Cut::Unproven),
-            (NOERROR, vec![], sign(&[over_cap]), Cut::Unproven),
+            (NOERROR, vec![], sign(&[over_cap]), Cut::OverCap),
             (
                 NOERROR,
                 vec![],
@@ -3740,6 +3969,13 @@ mod tests {
                 Cut::Unproven,
             ),
             (NOERROR, vec![], vec![ns.clone()], Cut::Unproven),
+            (
+                NOERROR,
+                vec![],
+                [sign(&[nsec("test", "a.test")]), vec![ns.clone()]].concat(),
+                Cut::Unproven,
+            ),
+            (NOERROR, vec![legacy_ds, legacy_sig], vec![], Cut::Unsigned),
             (NOERROR, vec![], vec![ns, forged], Cut::Unproven),
             (
                 NXDOMAIN,

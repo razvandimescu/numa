@@ -360,7 +360,7 @@ async fn walk(
         }
 
         if !response.answers.is_empty() {
-            if response.has_answer_of_type(qtype) || qtype == QueryType::CNAME {
+            if answers_at_chain_end(&response, qname, qtype) || qtype == QueryType::CNAME {
                 return Ok(response);
             }
 
@@ -393,7 +393,12 @@ async fn walk(
                     }
                 };
 
-                return Ok(join_cname_target(response, final_resp, qtype));
+                return Ok(join_cname_target(
+                    response,
+                    &cname_target,
+                    final_resp,
+                    qtype,
+                ));
             }
 
             return Ok(response);
@@ -1002,12 +1007,30 @@ pub(crate) fn follow_cname_links(
     Ok(current)
 }
 
+/// The response holds `qtype` at the end of the CNAME chain from `qname`. A
+/// record of that type anywhere else answers nothing. RRSIGs form no RRset.
+pub(crate) fn answers_at_chain_end(response: &DnsPacket, qname: &str, qtype: QueryType) -> bool {
+    let mut chain = HashSet::from([qname.to_ascii_lowercase()]);
+    let Ok(end) = follow_cname_links(response, qname, &mut chain) else {
+        return false;
+    };
+    let owner = match qtype {
+        QueryType::CNAME => qname,
+        _ => end.as_deref().unwrap_or(qname),
+    };
+    qtype != QueryType::RRSIG
+        && response.answers.iter().any(|r| {
+            r.query_type().to_num() == qtype.to_num() && r.domain().eq_ignore_ascii_case(owner)
+        })
+}
+
 pub(crate) fn join_cname_target(
     mut alias: DnsPacket,
+    target_name: &str,
     target: DnsPacket,
     qtype: QueryType,
 ) -> DnsPacket {
-    if !target.has_answer_of_type(qtype) {
+    if !answers_at_chain_end(&target, target_name, qtype) {
         alias.authorities = target.authorities;
     }
     alias.answers.extend(target.answers);
@@ -1714,6 +1737,50 @@ mod tests {
         );
     }
 
+    // An unrelated record of the query type must not end the chase early: the
+    // answer would then lose its target once validation drops the stray.
+    #[tokio::test]
+    async fn an_unrelated_record_does_not_end_the_cname_chase() {
+        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        reset_udp_state();
+        let server = spawn_udp_dns_server(|query| {
+            let mut resp = DnsPacket::response_from(query, ResultCode::NOERROR);
+            match query.questions.first().map(|q| q.name.as_str()) {
+                Some("alias") => {
+                    resp.answers.push(DnsRecord::CNAME {
+                        domain: "alias".into(),
+                        host: "target".into(),
+                        ttl: 300,
+                    });
+                    resp.answers.push(DnsRecord::A {
+                        domain: "stray".into(),
+                        addr: Ipv4Addr::new(10, 6, 6, 6),
+                        ttl: 300,
+                    });
+                }
+                Some("target") => resp.answers.push(DnsRecord::A {
+                    domain: "target".into(),
+                    addr: Ipv4Addr::new(10, 0, 0, 9),
+                    ttl: 300,
+                }),
+                _ => {}
+            }
+            resp
+        })
+        .await;
+        let cache = RwLock::new(DnsCache::new(100, 60, 86400));
+        let srtt = RwLock::new(SrttCache::new(true));
+        let query = DnsPacket::query(0x79, "alias", QueryType::A);
+        let resp = resolve_recursive("alias", QueryType::A, &cache, &query, &[server], &srtt)
+            .await
+            .unwrap();
+        let reached = resp
+            .answers
+            .iter()
+            .any(|r| matches!(r, DnsRecord::A { domain, .. } if domain == "target"));
+        assert!(reached, "{:?}", resp.answers);
+    }
+
     #[tokio::test]
     async fn cname_chase_leaves_the_target_out_of_the_cache() {
         let _guard = UDP_STATE_LOCK.lock().unwrap();
@@ -1745,7 +1812,7 @@ mod tests {
             .unwrap();
 
         assert!(
-            resp.has_answer_of_type(QueryType::A),
+            answers_at_chain_end(&resp, "alias", QueryType::A),
             "the chase must still reach the target"
         );
         assert!(

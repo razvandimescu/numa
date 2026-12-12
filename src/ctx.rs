@@ -283,7 +283,7 @@ async fn resolve_with_cname_chase(
     let mut current_qname = qname.to_string();
 
     loop {
-        if resp.has_answer_of_type(qtype)
+        if crate::recursive::answers_at_chain_end(&resp, qname, qtype)
             || resp.header.rescode != ResultCode::NOERROR
             || resp.header.authed_data
         {
@@ -332,7 +332,7 @@ async fn resolve_with_cname_chase(
             );
         }
 
-        resp = crate::recursive::join_cname_target(resp, sub_resp, qtype);
+        resp = crate::recursive::join_cname_target(resp, &current_qname, sub_resp, qtype);
         ut = ut.or(sub_ut);
     }
     (
@@ -660,6 +660,7 @@ async fn resolve_recursive_validated(
         vstats.upstream_queries,
     );
     if status == DnssecStatus::Secure {
+        crate::dnssec::retain_authenticated(&mut response);
         response.header.authed_data = true;
     }
     if status == DnssecStatus::Bogus && ctx.dnssec_strict {
@@ -3875,6 +3876,41 @@ mod tests {
         assert!(
             matches!(&resp.answers[1], DnsRecord::A { addr, .. } if *addr == Ipv4Addr::new(93, 184, 216, 34))
         );
+    }
+
+    // A record of the query type off the chain must not end the chase.
+    #[tokio::test]
+    async fn cname_chase_is_not_ended_by_a_stray_record() {
+        let query = DnsPacket::query(0, "alias.example", QueryType::A);
+        let mut alias = DnsPacket::response_from(&query, ResultCode::NOERROR);
+        alias.answers.push(crate::testutil::cname_record(
+            "alias.example",
+            "target.example",
+            60,
+        ));
+        alias.answers.push(crate::testutil::a_record(
+            "stray.example",
+            Ipv4Addr::new(10, 6, 6, 6),
+            60,
+        ));
+        let target =
+            crate::testutil::a_record_response("target.example", Ipv4Addr::new(10, 0, 0, 9), 60);
+        let upstream = crate::testutil::mock_upstream_by_qname(vec![
+            ("alias.example", alias),
+            ("target.example", target),
+        ])
+        .await;
+        let mut ctx = crate::testutil::test_ctx().await;
+        ctx.upstream_pool = Mutex::new(crate::forward::UpstreamPool::new(
+            vec![crate::forward::Upstream::Udp(upstream)],
+            vec![],
+        ));
+        let (resp, _) = resolve_in_test(&Arc::new(ctx), "alias.example", QueryType::A).await;
+        let reached = resp
+            .answers
+            .iter()
+            .any(|r| matches!(r, DnsRecord::A { domain, .. } if domain == "target.example"));
+        assert!(reached, "{:?}", resp.answers);
     }
 
     #[tokio::test]
