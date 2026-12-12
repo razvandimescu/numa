@@ -1267,7 +1267,8 @@ footer .closing {
           <li>Forward mode by default &mdash; transparent proxy to your existing DNS, with caching</li>
           <li>Ad &amp; tracker blocking &mdash; Hagezi Pro, zero config</li>
           <li>Recursive resolution &mdash; opt-in, resolve from root nameservers, no upstream needed</li>
-          <li>DNSSEC validation &mdash; chain-of-trust + NSEC/NSEC3 denial proofs (RSA, ECDSA, Ed25519)</li>
+          <li>DNSSEC validation in recursive mode &mdash; chain-of-trust + NSEC/NSEC3 denial proofs (RSA, ECDSA, Ed25519)</li>
+          <li>Encrypted upstreams &mdash; DoH, DoT, or ODoH through a relay so no single server sees both your IP and your queries</li>
           <li>DNS-over-TLS listener &mdash; encrypted DNS for phones and strict clients (RFC 7858 with ALPN defense)</li>
           <li>Hostile-network resilience &mdash; TCP fallback with UDP auto-disable when ISPs block port 53</li>
           <li>TTL-aware caching (sub-ms lookups)</li>
@@ -1354,108 +1355,116 @@ footer .closing {
           <tr>
             <th></th>
             <th>Pi-hole</th>
-            <th>NextDNS</th>
-            <th>Cloudflare</th>
             <th>AdGuard Home</th>
+            <th>Unbound</th>
             <th>Numa</th>
           </tr>
         </thead>
         <tbody>
           <tr>
-            <td>Recursive resolver</td>
-            <td class="cross">No (needs Unbound)</td>
-            <td class="cross">Cloud only</td>
-            <td class="cross">Cloud only</td>
+            <td>Local service proxy + auto TLS</td>
             <td class="cross">No</td>
-            <td class="check">Root hints + full DNSSEC</td>
+            <td class="cross">No</td>
+            <td class="cross">No</td>
+            <td class="check"><code>.numa</code> domains, HTTPS, WebSocket</td>
+          </tr>
+          <tr>
+            <td>LAN service discovery</td>
+            <td class="cross">No</td>
+            <td class="cross">No</td>
+            <td class="cross">No</td>
+            <td class="check">mDNS (<code>numa lan on</code>)</td>
+          </tr>
+          <tr>
+            <td>Overrides with auto-revert</td>
+            <td class="cross">No</td>
+            <td class="cross">No</td>
+            <td class="cross">No</td>
+            <td class="check">REST API, scriptable</td>
+          </tr>
+          <tr>
+            <td>Recursive resolver</td>
+            <td class="cross">No</td>
+            <td class="cross">No</td>
+            <td class="check">Yes</td>
+            <td class="check">Yes</td>
           </tr>
           <tr>
             <td>DNSSEC validation</td>
-            <td class="muted">Passthrough</td>
-            <td class="muted">Cloud only</td>
-            <td class="muted">Cloud only</td>
-            <td class="muted">Passthrough</td>
-            <td class="check">Full chain-of-trust</td>
+            <td class="check">Yes</td>
+            <td class="muted">Relies on upstream</td>
+            <td class="check">Yes</td>
+            <td class="check">Yes (recursive mode)</td>
           </tr>
           <tr>
-            <td>Ad &amp; tracker blocking</td>
+            <td>Ad blocking</td>
             <td class="check">Yes</td>
             <td class="check">Yes</td>
-            <td class="muted">Limited</td>
-            <td class="check">Yes</td>
-            <td class="check">Hagezi Pro</td>
+            <td class="cross">No</td>
+            <td class="check">Yes (Hagezi Pro default, custom lists)</td>
           </tr>
           <tr>
-            <td>Portable (travels with laptop)</td>
-            <td class="cross">No (Raspberry Pi)</td>
-            <td class="muted">Cloud only</td>
-            <td class="muted">Cloud only</td>
-            <td class="cross">No (network appliance)</td>
-            <td class="check">Single binary</td>
+            <td>Per-client rules</td>
+            <td class="check">Groups</td>
+            <td class="check">Yes</td>
+            <td class="check">Views / tags</td>
+            <td class="check">By CIDR (<code>[[client_policy]]</code>), config file only</td>
           </tr>
           <tr>
-            <td>Developer overrides</td>
+            <td>Web admin UI</td>
+            <td class="check">Full</td>
+            <td class="check">Full</td>
             <td class="cross">No</td>
-            <td class="cross">No</td>
-            <td class="cross">No</td>
-            <td class="cross">No</td>
-            <td class="check">REST API + auto-expiry</td>
+            <td class="check">Dashboard</td>
           </tr>
           <tr>
-            <td>Local service proxy</td>
-            <td class="cross">No</td>
-            <td class="cross">No</td>
-            <td class="cross">No</td>
-            <td class="cross">No</td>
-            <td class="check">.numa domains + WebSocket</td>
+            <td>Encrypted upstream</td>
+            <td class="muted">Needs cloudflared</td>
+            <td class="check">DoH, DoT, DoQ, DNSCrypt</td>
+            <td class="check">DoT</td>
+            <td class="check">DoH, DoT, ODoH</td>
           </tr>
           <tr>
-            <td>Data stays local</td>
+            <td>Encrypted clients (DoT listener)</td>
+            <td class="muted">Needs stunnel sidecar</td>
             <td class="check">Yes</td>
-            <td class="cross">Cloud</td>
-            <td class="cross">Cloud</td>
             <td class="check">Yes</td>
-            <td class="check">100% local</td>
+            <td class="check">Yes (RFC 7858)</td>
           </tr>
           <tr>
-            <td>Live dashboard</td>
-            <td class="check">Yes</td>
-            <td class="check">Yes</td>
+            <td>DoH server endpoint</td>
             <td class="cross">No</td>
             <td class="check">Yes</td>
-            <td class="check">Real-time + controls</td>
+            <td class="check">Yes</td>
+            <td class="check">Yes (RFC 8484)</td>
           </tr>
           <tr>
-            <td>DNS-over-HTTPS upstream</td>
+            <td>Parallel upstream queries</td>
+            <td class="check">dnsmasq <code>all-servers</code></td>
+            <td class="check">Parallel mode</td>
             <td class="cross">No</td>
-            <td class="check">Yes</td>
-            <td class="check">Yes</td>
-            <td class="cross">No</td>
-            <td class="check">Built in (HTTP/2 + rustls)</td>
+            <td class="check">Request hedging (UDP, DoH, DoT)</td>
           </tr>
           <tr>
-            <td>DNS-over-TLS listener</td>
+            <td>Serve-stale + prefetch</td>
             <td class="cross">No</td>
-            <td class="muted">Cloud only</td>
-            <td class="muted">Cloud only</td>
-            <td class="check">Yes (cert required)</td>
-            <td class="check">Self-signed or BYO</td>
+            <td class="check">Optimistic cache</td>
+            <td class="check">Yes (RFC 8767, prefetch)</td>
+            <td class="check">Yes (RFC 8767, prefetch)</td>
           </tr>
           <tr>
             <td>Conditional forwarding</td>
-            <td class="cross">No</td>
-            <td class="cross">No</td>
-            <td class="cross">No</td>
-            <td class="muted">Manual</td>
-            <td class="check">Auto-detects Tailscale/VPN</td>
+            <td class="check">Yes</td>
+            <td class="check">Yes</td>
+            <td class="check">Yes</td>
+            <td class="check">Yes (per-suffix rules)</td>
           </tr>
           <tr>
-            <td>Zero config needed</td>
-            <td class="cross">Complex setup</td>
-            <td class="check">Yes</td>
-            <td class="check">Yes</td>
-            <td class="cross">Docker/setup</td>
-            <td class="check">Works out of the box</td>
+            <td>Maturity</td>
+            <td class="check">Mature</td>
+            <td class="check">Mature</td>
+            <td class="check">Mature</td>
+            <td>New</td>
           </tr>
         </tbody>
       </table>
@@ -1471,7 +1480,7 @@ footer .closing {
     <div class="reveal">
       <div class="section-label" style="color: var(--emerald)">Performance</div>
       <h2>Measured, not claimed</h2>
-      <p class="lead">Benchmarked with <code style="font-size:0.85em">dig</code> against public resolvers on the same machine. Cached queries resolve in under a microsecond.</p>
+      <p class="lead">Benchmarked with <code style="font-size:0.85em">dig</code> against public resolvers on the same machine. Cached answers come back in under 1 ms.</p>
     </div>
 
     <div class="perf-grid">
@@ -1559,30 +1568,22 @@ footer .closing {
 
       <div class="perf-sidebar reveal reveal-delay-2">
         <div class="perf-stat">
-          <div class="perf-stat-value emerald">689 ns</div>
-          <div class="perf-stat-label">Cached round-trip &mdash; parse query, cache lookup, serialize response</div>
+          <div class="perf-stat-value emerald">740&nbsp;ns</div>
+          <div class="perf-stat-label">Cached answer inside the process, with no network: parse the query, look it up in the cache, write the response</div>
         </div>
         <div class="perf-stat">
-          <div class="perf-stat-value teal">2.0M</div>
-          <div class="perf-stat-label">Queries per second (single-threaded pipeline throughput, batched)</div>
+          <div class="perf-stat-value teal">2.2M</div>
+          <div class="perf-stat-label">Queries per second through the pipeline on one thread, batched</div>
         </div>
         <div class="perf-stat">
-          <div class="perf-stat-value amber">0 allocations</div>
-          <div class="perf-stat-label">Heap allocations in the I/O path &mdash; 4KB stack buffers, inline serialization</div>
-        </div>
-        <div class="perf-stat">
-          <div class="perf-stat-value teal">174 ns</div>
-          <div class="perf-stat-label">ECDSA P-256 signature verification (DNSSEC). RSA/SHA-256: 10.9&micro;s. DS digest: 257ns.</div>
-        </div>
-        <div class="perf-stat">
-          <div class="perf-stat-value emerald">~90 ms</div>
-          <div class="perf-stat-label">Cold-cache DNSSEC validation &mdash; only 1 network fetch needed (TLD chain pre-warmed on startup)</div>
+          <div class="perf-stat-value amber">10&ndash;27&nbsp;&micro;s</div>
+          <div class="perf-stat-label">DNSSEC signature check: RSA/SHA-256 10&nbsp;&micro;s, Ed25519 19&nbsp;&micro;s, ECDSA P&#8209;256 27&nbsp;&micro;s. DS digest: 0.2&nbsp;&micro;s.</div>
         </div>
 
         <p class="perf-note">
           Cold queries match system resolver speed &mdash; the bottleneck is upstream RTT, not Numa. We don't claim to be faster when the network is the limit.
           <br><br>
-          Benchmarks are reproducible: <code style="font-size:0.85em">cargo bench</code> for micro-benchmarks, <code style="font-size:0.85em">python3 bench/dns-bench.sh</code> for end-to-end.
+          Benchmarks are reproducible: <code style="font-size:0.85em">cargo bench</code> for micro-benchmarks (the figures above are from an Apple M5 Max), <code style="font-size:0.85em">python3 bench/dns-bench.sh</code> for end-to-end.
           <a href="https://github.com/razvandimescu/numa/tree/main/bench">Methodology &rarr;</a>
         </p>
       </div>
@@ -1608,16 +1609,16 @@ footer .closing {
         <dd>Zero &mdash; wire protocol parsed from scratch</dd>
 
         <dt>Resolution Modes</dt>
-        <dd>Recursive (iterative from root hints, CNAME chasing, glue extraction) or Forward (DoH / plain UDP)</dd>
+        <dd>Forward (DoH, DoT or plain UDP upstreams), recursive (iterative from root hints, with DNSSEC), ODoH through a relay, or auto (recursive when the root servers answer, forward otherwise)</dd>
 
         <dt>Listeners</dt>
-        <dd>UDP:53 + TCP:53 (plain DNS), DoT:853 (RFC 7858 + ALPN), HTTP proxy :80 / HTTPS proxy :443, dashboard :5380</dd>
+        <dd>UDP:53 + TCP:53 (plain DNS), DoT:853 (RFC 7858 + ALPN), HTTP proxy :80 / HTTPS proxy :443 with DoH at /dns-query, dashboard :5380</dd>
 
         <dt>DNSSEC</dt>
         <dd>Chain-of-trust via ring &mdash; RSA/SHA-256, RSA/SHA-512, ECDSA P-256, ECDSA P-384, Ed25519. NSEC/NSEC3 denial proofs. EDNS0 DO bit, 1232-byte payload (DNS Flag Day 2020).</dd>
 
         <dt>Dependencies</dt>
-        <dd>A focused set &mdash; tokio, axum, hyper, ring (DNSSEC), reqwest (DoH), rcgen + rustls + tokio-rustls (TLS/DoT), socket2 (multicast), serde. No transitive DNS library.</dd>
+        <dd>A focused set &mdash; tokio, axum, hyper, ring (DNSSEC), reqwest (DoH), odoh-rs (ODoH), rcgen + rustls + tokio-rustls (TLS/DoT), socket2 (multicast), serde. No transitive DNS library.</dd>
 
         <dt>Packet Format</dt>
         <dd>RFC 1035 compliant. EDNS0 OPT pseudo-record. Parses A, AAAA, NS, CNAME, MX, SOA, SRV, HTTPS, DNSKEY, DS, RRSIG, NSEC, NSEC3.</dd>
