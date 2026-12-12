@@ -916,7 +916,6 @@ pub async fn forward_query_raw(
             return Err("upstream truncated the TCP retry".into());
         }
     }
-    crate::wire::strip_padding(&mut resp);
     resp[..2].copy_from_slice(&wire[..2]);
     Ok(resp)
 }
@@ -937,7 +936,8 @@ fn udp_reply_answers_question(query_wire: &[u8], resp: &[u8]) -> bool {
 /// `BytePacketBuffer`'s capacity — `from_bytes` silently cuts a larger wire
 /// into one that parses as garbage, becoming SERVFAIL plus a cache entry that
 /// never parses until TTL expiry.
-fn usable_reply(wire: &[u8], resp: Vec<u8>) -> Result<Vec<u8>> {
+fn usable_reply(wire: &[u8], mut resp: Vec<u8>) -> Result<Vec<u8>> {
+    crate::wire::strip_padding(&mut resp);
     let usable = resp.len() <= crate::wire::MAX_UPSTREAM_PAYLOAD as usize
         && resp.len() >= 12
         && resp.get(..2) == wire.get(..2)
@@ -1120,7 +1120,7 @@ async fn forward_doh_raw(
             .send()
             .await?
             .error_for_status()?;
-        read_capped(resp, crate::wire::MAX_UPSTREAM_PAYLOAD as usize).await
+        read_capped(resp, usize::from(u16::MAX)).await
     })
     .await??;
     log::debug!("DoH response: {} bytes", body.len());
@@ -1428,7 +1428,7 @@ mod tests {
         let app = axum::Router::new().route(
             "/dns-query",
             axum::routing::post(|| async {
-                crate::testutil::body_then_stall(crate::wire::MAX_UPSTREAM_PAYLOAD as usize + 1)
+                crate::testutil::body_then_stall(usize::from(u16::MAX) + 1)
             }),
         );
         let upstream = serve_doh(app).await;
@@ -2391,13 +2391,15 @@ mod tests {
     async fn doh_strips_upstream_padding() {
         let mut query = make_query();
         let mut reply = make_response(&query);
+        reply.edns = Some(EdnsOpt::default());
+        let mut reply = to_wire(&reply);
         let cookie = [0, 10, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8];
+        let options = [&[0, 12, 16, 0][..], &[0; 4096], &cookie].concat();
+        let rdlength = reply.len() - 2;
+        reply[rdlength..].copy_from_slice(&(options.len() as u16).to_be_bytes());
+        reply.extend_from_slice(&options);
+        let (upstream, mut rx) = doh_upstream(reply).await;
         let padded = [&[0, 12, 0, 1, 0][..], &cookie].concat();
-        reply.edns = Some(EdnsOpt {
-            options: padded.clone(),
-            ..Default::default()
-        });
-        let (upstream, mut rx) = doh_upstream(to_wire(&reply)).await;
         for options in [cookie.to_vec(), padded] {
             query.edns = Some(EdnsOpt {
                 options,
