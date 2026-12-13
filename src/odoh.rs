@@ -15,7 +15,6 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
 use getrandom::{rand_core::UnwrapErr, SysRng};
-use http_body_util::{BodyExt, Limited};
 use odoh_rs::{
     ObliviousDoHConfigContents, ObliviousDoHConfigs, ObliviousDoHMessage,
     ObliviousDoHMessagePlaintext,
@@ -280,7 +279,9 @@ pub async fn fetch_odoh_config(
 }
 
 pub(crate) async fn read_odoh_config(resp: reqwest::Response) -> Result<OdohTargetConfig> {
-    let resp = resp.error_for_status()?;
+    if !resp.status().is_success() {
+        return Err(format!("target answered {} for its ODoH config", resp.status()).into());
+    }
     let ttl = cache_control_ttl(resp.headers()).unwrap_or(DEFAULT_CONFIG_TTL);
     let body = read_capped(resp, MAX_ODOH_RESPONSE_BYTES).await?;
     parse_odoh_config(&body, ttl)
@@ -305,9 +306,8 @@ fn parse_odoh_config(body: &[u8], ttl: Duration) -> Result<OdohTargetConfig> {
     })
 }
 
-/// Fetches the target's config through a relay's [`CONFIG_TUNNEL`], so the
-/// target sees the relay's address. TLS runs end to end to the target, so
-/// the relay cannot hand over a key of its own.
+/// Fetches the target's config through a relay's [`CONFIG_TUNNEL`]. TLS runs end
+/// to end, so the target sees the relay's address and the relay cannot swap the key.
 pub struct ConfigTunnel {
     relay_url: String,
     client: reqwest::Client,
@@ -328,9 +328,7 @@ impl ConfigTunnel {
         }
     }
 
-    /// `Ok(None)` when the relay has no tunnel, as relays that predate it.
-    /// Any other refusal is an error, so a relay outage never turns into a
-    /// direct fetch.
+    /// `Ok(None)` when [`direct_fetch_allowed`] says the relay has no tunnel.
     pub(crate) async fn open(&self, target_host: &str) -> Result<Option<reqwest::Upgraded>> {
         let resp = self
             .client
@@ -356,9 +354,9 @@ impl ConfigTunnel {
     }
 }
 
-/// Relays without the tunnel refuse the GET with a 4xx or a 501, while 408
-/// and 429 only ask to come back later. A relay that has tunneled once has
-/// the tunnel, so it cannot switch this machine to direct fetches.
+/// Relays without the tunnel refuse the GET with a 4xx or a 501. A 408, a 429 or
+/// an outage is an error and never a reason to fetch directly. Neither is any
+/// refusal from a relay that has tunneled once.
 fn direct_fetch_allowed(status: StatusCode, tunneled_before: bool) -> bool {
     let refused = status == StatusCode::NOT_IMPLEMENTED
         || status.is_client_error()
@@ -393,15 +391,7 @@ pub(crate) async fn fetch_config_over(
         .header(hyper::header::HOST, host)
         .body(String::new())?;
     let response = sender.send_request(request).await?;
-    if !response.status().is_success() {
-        return Err(format!("{host} answered {} for its ODoH config", response.status()).into());
-    }
-    let ttl = cache_control_ttl(response.headers()).unwrap_or(DEFAULT_CONFIG_TTL);
-    let body = Limited::new(response.into_body(), MAX_ODOH_RESPONSE_BYTES)
-        .collect()
-        .await?
-        .to_bytes();
-    parse_odoh_config(&body, ttl)
+    read_odoh_config(response.map(reqwest::Body::wrap).into()).await
 }
 
 /// Send a DNS wire query through an ODoH relay to a target and return the

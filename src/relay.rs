@@ -68,7 +68,6 @@ struct RelayState {
     forwarded_ok: AtomicU64,
     forwarded_err: AtomicU64,
     rejected_bad_request: AtomicU64,
-    tunnels: AtomicU64,
 }
 
 impl RelayState {
@@ -80,7 +79,6 @@ impl RelayState {
             forwarded_ok: AtomicU64::new(0),
             forwarded_err: AtomicU64::new(0),
             rejected_bad_request: AtomicU64::new(0),
-            tunnels: AtomicU64::new(0),
         })
     }
 }
@@ -123,12 +121,11 @@ pub async fn run(addr: SocketAddr) -> Result<()> {
 
 async fn handle_health(State(state): State<Arc<RelayState>>) -> impl IntoResponse {
     let body = format!(
-        "ok\ntotal {}\nforwarded_ok {}\nforwarded_err {}\nrejected_bad_request {}\ntunnels {}\n",
+        "ok\ntotal {}\nforwarded_ok {}\nforwarded_err {}\nrejected_bad_request {}\n",
         state.total_requests.load(Ordering::Relaxed),
         state.forwarded_ok.load(Ordering::Relaxed),
         state.forwarded_err.load(Ordering::Relaxed),
         state.rejected_bad_request.load(Ordering::Relaxed),
-        state.tunnels.load(Ordering::Relaxed),
     );
     (
         StatusCode::OK,
@@ -247,7 +244,6 @@ async fn handle_tunnel(
             return (StatusCode::BAD_GATEWAY, "not a reachable ODoH target").into_response();
         }
     };
-    state.tunnels.fetch_add(1, Ordering::Relaxed);
     tokio::spawn(tokio::time::timeout(TUNNEL_LIFETIME, async move {
         let _slot = slot;
         let client = TokioIo::new(upgrade.await.map_err(std::io::Error::other)?);
@@ -260,9 +256,8 @@ async fn handle_tunnel(
     (StatusCode::SWITCHING_PROTOCOLS, switch).into_response()
 }
 
-/// Connects to the address that just served `host`'s ODoH config under a
-/// certificate for `host`. Tunnels reach only ODoH targets, and dialling the
-/// checked address defeats DNS rebinding.
+/// Dials the address that just served `host`'s ODoH config under its certificate,
+/// which keeps tunnels on ODoH targets and defeats DNS rebinding.
 async fn dial_odoh_target(client: &reqwest::Client, host: &str) -> Result<TcpStream> {
     tokio::time::timeout(TARGET_REQUEST_TIMEOUT, async {
         let resp = client
@@ -298,9 +293,8 @@ async fn splice(
     tokio::try_join!(up, down).map(|_| ())
 }
 
-/// Returns the client's first bytes once they hold a ClientHello for `host`.
-/// A target that routes by the encrypted Host header instead of SNI can still
-/// serve its other names.
+/// Returns the client's first bytes once they hold a ClientHello for `host`. A target
+/// that routes by the encrypted Host header can still serve its other names.
 async fn client_hello_for(
     client: &mut (impl AsyncRead + Unpin),
     host: &str,
@@ -405,13 +399,12 @@ mod tests {
     /// the config can only have come through the tunnel.
     #[tokio::test]
     async fn config_comes_through_the_tunnel() {
-        let (tunnel, state, _) = tunnel_to_target(true).await;
+        let (tunnel, _, _) = tunnel_to_target(true).await;
         OdohConfigCache::new("numa.numa".to_string(), crate::forward::default_client())
             .with_tunnel(tunnel)
             .get(std::time::Instant::now() + Duration::from_secs(5))
             .await
             .expect("config through the relay tunnel");
-        assert_eq!(state.tunnels.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
@@ -698,6 +691,5 @@ mod tests {
             "expected an answer for example.com"
         );
         assert_eq!(state.forwarded_ok.load(Ordering::Relaxed), 1);
-        assert_eq!(state.tunnels.load(Ordering::Relaxed), 1);
     }
 }
