@@ -133,7 +133,7 @@ const ROUNDS: usize = 10;
 fn main() {
     // Every path here that touches TLS, and reqwest's client builder even on
     // plain HTTP, needs a provider installed first.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let arg = |flag: &str| std::env::args().any(|a| a == flag);
 
@@ -1025,7 +1025,7 @@ fn build_insecure_tls_config() -> std::sync::Arc<rustls::ClientConfig> {
             Ok(HandshakeSignatureValid::assertion())
         }
         fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-            rustls::crypto::ring::default_provider()
+            rustls::crypto::aws_lc_rs::default_provider()
                 .signature_verification_algorithms
                 .supported_schemes()
         }

@@ -139,7 +139,7 @@ pub fn load_pem_tls_config(
 ) -> crate::Result<Arc<ServerConfig>> {
     // rustls needs a CryptoProvider installed before ServerConfig::builder().
     // Idempotent: returns Err if one is already installed (which we ignore).
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let cert_pem = std::fs::read(cert_path)?;
     let key_pem = std::fs::read(key_path)?;
@@ -210,7 +210,7 @@ pub fn build_tls_config(
     let (cert_chain, key) = generate_service_cert(&ca_der, &issuer, tld, service_names)?;
 
     // Ensure a crypto provider is installed (rustls needs one)
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let mut config = ServerConfig::builder()
         .with_no_client_auth()

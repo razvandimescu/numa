@@ -337,7 +337,7 @@ pub fn self_signed_tls() -> (rustls::ServerConfig, CertificateDer<'static>) {
     use rcgen::{CertificateParams, DnType, KeyPair};
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let key_pair = KeyPair::generate().unwrap();
     let mut params = CertificateParams::default();
