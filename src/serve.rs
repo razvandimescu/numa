@@ -22,8 +22,8 @@ use crate::cache::DnsCache;
 use crate::config::{build_zone_map, ConfigLoad};
 use crate::ctx::{handle_query, PipelineResolver, ServerCtx};
 use crate::forward::{
-    build_https_client_with_resolver, companion, parse_upstream_list, Upstream, UpstreamPool,
-    DOH_FALLBACK,
+    build_https_client_with_resolver, build_odoh_client, companion, parse_upstream_list, Upstream,
+    UpstreamPool, DOH_FALLBACK,
 };
 use crate::odoh::OdohConfigCache;
 use crate::override_store::OverrideStore;
@@ -795,7 +795,7 @@ async fn resolve_upstream_pool(
         }
         crate::config::UpstreamMode::Odoh => {
             let odoh = config.upstream.odoh_upstream()?;
-            let client = build_https_client_with_resolver(1, Some(bootstrap_resolver.clone()));
+            let client = build_odoh_client(Some(bootstrap_resolver.clone()));
             let target_config = Arc::new(OdohConfigCache::new(
                 odoh.target_host.clone(),
                 client.clone(),
