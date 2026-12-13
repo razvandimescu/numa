@@ -131,9 +131,8 @@ const DOMAINS: &[&str] = &[
 const ROUNDS: usize = 10;
 
 fn main() {
-    // Every path here that touches TLS, and reqwest's client builder even on
-    // plain HTTP, needs a provider installed first.
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    // reqwest's client builder needs a provider installed, even on plain HTTP.
+    let _ = numa::tls::crypto_provider().install_default();
 
     let arg = |flag: &str| std::env::args().any(|a| a == flag);
 
@@ -1025,16 +1024,20 @@ fn build_insecure_tls_config() -> std::sync::Arc<rustls::ClientConfig> {
             Ok(HandshakeSignatureValid::assertion())
         }
         fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-            rustls::crypto::aws_lc_rs::default_provider()
+            numa::tls::crypto_provider()
                 .signature_verification_algorithms
                 .supported_schemes()
         }
     }
     std::sync::Arc::new(
-        rustls::ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(std::sync::Arc::new(NoVerify))
-            .with_no_client_auth(),
+        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            numa::tls::crypto_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(std::sync::Arc::new(NoVerify))
+        .with_no_client_auth(),
     )
 }
 

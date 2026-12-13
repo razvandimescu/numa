@@ -55,6 +55,10 @@ pub(crate) fn proxy_alpn() -> Vec<Vec<u8>> {
     vec![b"h2".to_vec(), b"http/1.1".to_vec()]
 }
 
+pub fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::aws_lc_rs::default_provider()
+}
+
 /// Collect all service + LAN peer names and regenerate the TLS cert.
 pub fn regenerate_tls(ctx: &ServerCtx) {
     let tls = match &ctx.tls_config {
@@ -137,10 +141,6 @@ pub fn load_pem_tls_config(
     key_path: &Path,
     alpn: Vec<Vec<u8>>,
 ) -> crate::Result<Arc<ServerConfig>> {
-    // rustls needs a CryptoProvider installed before ServerConfig::builder().
-    // Idempotent: returns Err if one is already installed (which we ignore).
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
     let cert_pem = std::fs::read(cert_path)?;
     let key_pem = std::fs::read(key_path)?;
 
@@ -151,7 +151,8 @@ pub fn load_pem_tls_config(
     let key = rustls_pemfile::private_key(&mut &key_pem[..])?
         .ok_or_else(|| format!("no private key found in {}", key_path.display()))?;
 
-    let mut config = ServerConfig::builder()
+    let mut config = ServerConfig::builder_with_provider(Arc::new(crypto_provider()))
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
     config.alpn_protocols = alpn;
@@ -209,10 +210,8 @@ pub fn build_tls_config(
     let (ca_der, issuer) = ensure_ca(data_dir)?;
     let (cert_chain, key) = generate_service_cert(&ca_der, &issuer, tld, service_names)?;
 
-    // Ensure a crypto provider is installed (rustls needs one)
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
-    let mut config = ServerConfig::builder()
+    let mut config = ServerConfig::builder_with_provider(Arc::new(crypto_provider()))
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(cert_chain, key)?;
     config.alpn_protocols = alpn;

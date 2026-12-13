@@ -228,14 +228,14 @@ pub fn build_https_client_with_resolver(
     builder.build().unwrap_or_default()
 }
 
-/// The single place Numa configures reqwest TLS. Installs the aws-lc-rs
-/// `CryptoProvider` (reqwest 0.13's `rustls-no-provider` ships none, so a
-/// `Client` built without it panics; ring has no post-quantum key exchange)
-/// and pins validation to the bundled Mozilla roots, skipping
-/// reqwest's default system-cert verifier (absent in the nix sandbox, a
-/// liability for the static Pi binary; also restores Numa's 0.12 behaviour).
+/// The single place Numa configures reqwest TLS. Installs `tls::crypto_provider`
+/// as the process default (reqwest 0.13's `rustls-no-provider` ships none, so a
+/// `Client` built without it panics) and pins validation to the bundled Mozilla
+/// roots, skipping reqwest's default system-cert verifier (absent in the nix
+/// sandbox, a liability for the static Pi binary; also restores Numa's 0.12
+/// behaviour).
 pub(crate) fn numa_tls_builder() -> reqwest::ClientBuilder {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let _ = crate::tls::crypto_provider().install_default();
     let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS
         .iter()
         .filter_map(|der| reqwest::Certificate::from_der(der).ok());
@@ -270,10 +270,11 @@ fn https_client_builder(pool_max_idle_per_host: usize) -> reqwest::ClientBuilder
 }
 
 fn build_dot_connector() -> Result<tokio_rustls::TlsConnector> {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut root_store = rustls::RootCertStore::empty();
     root_store.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
-    let config = rustls::ClientConfig::builder()
+    let provider = std::sync::Arc::new(crate::tls::crypto_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .with_root_certificates(root_store)
         .with_no_client_auth();
     Ok(tokio_rustls::TlsConnector::from(std::sync::Arc::new(
