@@ -97,7 +97,6 @@ check POST "/relay/${FORWARD}" 502 "target unreachable"
 check POST "/nope"             404 "numa ODoH relay: POST /relay"
 check POST "/relay"            400 "targethost"
 check GET  "/health"           200 "forwarded_ok"
-# Caddy has to pass the upgrade through, or the relay answers 426.
 check GET  "/relay?targethost=unreachable.invalid" 502 "reachable ODoH target" \
     -H 'connection: upgrade' -H 'upgrade: odoh-config-tunnel'
 

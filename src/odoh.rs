@@ -306,8 +306,7 @@ fn parse_odoh_config(body: &[u8], ttl: Duration) -> Result<OdohTargetConfig> {
     })
 }
 
-/// Fetches the target's config through a relay's [`CONFIG_TUNNEL`]. TLS runs end
-/// to end, so the target sees the relay's address and the relay cannot swap the key.
+/// TLS runs end to end inside the tunnel, so the relay can neither read nor swap the key.
 pub struct ConfigTunnel {
     relay_url: String,
     client: reqwest::Client,
@@ -328,7 +327,6 @@ impl ConfigTunnel {
         }
     }
 
-    /// `Ok(None)` when [`direct_fetch_allowed`] says the relay has no tunnel.
     pub(crate) async fn open(&self, target_host: &str) -> Result<Option<reqwest::Upgraded>> {
         let resp = self
             .client
@@ -825,7 +823,6 @@ pub(crate) mod tests {
             .forget();
     }
 
-    /// The relay answers GET with `status`; only a direct fetch can succeed.
     async fn fetch_behind_relay_answering(status: StatusCode) -> Result<Arc<OdohTargetConfig>> {
         let app = axum::Router::new()
             .route("/relay", axum::routing::get(move || async move { status }))

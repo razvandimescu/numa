@@ -42,8 +42,6 @@ const TARGET_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// fan-out without blowing up memory on a small VPS.
 const RELAY_POOL_PER_HOST: usize = 4;
 
-/// A config tunnel carries one TLS handshake and one small GET, so these caps
-/// leave it no use as a general proxy.
 const TUNNEL_LIFETIME: Duration = Duration::from_secs(10);
 const TUNNEL_MAX_BYTES: u64 = 64 * 1024;
 const MAX_TUNNELS: usize = 64;
@@ -293,8 +291,7 @@ async fn splice(
     tokio::try_join!(up, down).map(|_| ())
 }
 
-/// Returns the client's first bytes once they hold a ClientHello for `host`. A target
-/// that routes by the encrypted Host header can still serve its other names.
+/// The SNI check cannot stop a target that routes by the encrypted Host header.
 async fn client_hello_for(
     client: &mut (impl AsyncRead + Unpin),
     host: &str,
@@ -354,8 +351,6 @@ mod tests {
         )
     }
 
-    /// A relay that reaches a TLS target for `numa.numa` and `other.numa`, and
-    /// a tunnel through it. Both trust the target's certificate.
     async fn tunnel_to_target(
         serves_config: bool,
     ) -> (ConfigTunnel, Arc<RelayState>, Arc<rustls::ClientConfig>) {
