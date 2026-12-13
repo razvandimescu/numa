@@ -203,8 +203,8 @@ pub fn build_relay_client(pool_max_idle_per_host: usize) -> reqwest::Client {
         .unwrap_or_default()
 }
 
-/// numa's ODoH client. Redirects are refused: a relay that bounced the POST
-/// to the target would show the target this machine's address.
+/// Redirects are refused: a relay that bounced the POST to the target would show
+/// the target this machine's address.
 pub fn build_odoh_client(
     resolver: Option<Arc<crate::bootstrap_resolver::BootstrapResolver>>,
 ) -> reqwest::Client {
