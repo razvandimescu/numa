@@ -56,7 +56,15 @@ pub(crate) fn proxy_alpn() -> Vec<Vec<u8>> {
 }
 
 pub fn crypto_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::aws_lc_rs::default_provider()
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+    rustls::crypto::CryptoProvider {
+        kx_groups: vec![
+            kx_group::X25519MLKEM768,
+            kx_group::X25519,
+            kx_group::SECP256R1,
+        ],
+        ..default_provider()
+    }
 }
 
 /// Collect all service + LAN peer names and regenerate the TLS cert.
@@ -339,6 +347,50 @@ fn generate_service_cert(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    fn pump(from: &mut rustls::Connection, to: &mut rustls::Connection) {
+        let mut wire = Vec::new();
+        from.write_tls(&mut wire).unwrap();
+        let mut unread = wire.as_slice();
+        while !unread.is_empty() {
+            to.read_tls(&mut unread).unwrap();
+            to.process_new_packets().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_classical_client_gets_no_hello_retry() {
+        use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+        use rustls::{ClientConnection, HandshakeKind, NamedGroup, ServerConnection};
+
+        let (server_config, cert_der) = crate::testutil::self_signed_tls();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let classical = rustls::crypto::CryptoProvider {
+            kx_groups: vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],
+            ..default_provider()
+        };
+        let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(classical))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+
+        let mut client = rustls::Connection::from(
+            ClientConnection::new(Arc::new(client_config), "numa.numa".try_into().unwrap())
+                .unwrap(),
+        );
+        let mut server =
+            rustls::Connection::from(ServerConnection::new(Arc::new(server_config)).unwrap());
+        for _ in 0..3 {
+            pump(&mut client, &mut server);
+            pump(&mut server, &mut client);
+        }
+
+        assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
+        let group = client.negotiated_key_exchange_group().unwrap().name();
+        assert_eq!(group, NamedGroup::X25519);
+    }
 
     #[test]
     fn try_data_dir_advisory_permission_denied() {
