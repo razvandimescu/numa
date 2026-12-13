@@ -25,7 +25,7 @@ use crate::forward::{
     build_https_client_with_resolver, companion, parse_upstream_list, Upstream, UpstreamPool,
     DOH_FALLBACK,
 };
-use crate::odoh::OdohConfigCache;
+use crate::odoh::{ConfigTunnel, OdohConfigCache};
 use crate::override_store::OverrideStore;
 use crate::query_log::QueryLog;
 use crate::service_store::ServiceStore;
@@ -796,10 +796,11 @@ async fn resolve_upstream_pool(
         crate::config::UpstreamMode::Odoh => {
             let odoh = config.upstream.odoh_upstream()?;
             let client = build_https_client_with_resolver(1, Some(bootstrap_resolver.clone()));
-            let target_config = Arc::new(OdohConfigCache::new(
-                odoh.target_host.clone(),
-                client.clone(),
-            ));
+            let tunnel =
+                ConfigTunnel::new(odoh.relay_url.clone(), Some(bootstrap_resolver.clone()));
+            let target_config = Arc::new(
+                OdohConfigCache::new(odoh.target_host.clone(), client.clone()).with_tunnel(tunnel),
+            );
             target_config.spawn_refresh(Duration::from_millis(config.upstream.timeout_ms));
             let primary = vec![Upstream::Odoh {
                 relay_url: odoh.relay_url,

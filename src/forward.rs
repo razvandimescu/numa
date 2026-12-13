@@ -195,10 +195,13 @@ pub fn build_https_client() -> reqwest::Client {
 /// target hosts, so the caller picks a larger `pool_max_idle_per_host` to keep
 /// warm connections through concurrent fan-out. Redirects are refused: the
 /// relay must reach the host the client named and no other, or a target could
-/// bounce it at addresses that never passed `is_valid_hostname`.
+/// bounce it at addresses that never passed `is_valid_hostname`. Proxies from
+/// the environment are ignored, so a config tunnel dials the address that
+/// served the config.
 pub fn build_relay_client(pool_max_idle_per_host: usize) -> reqwest::Client {
     https_client_builder(pool_max_idle_per_host)
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .build()
         .unwrap_or_default()
 }
@@ -257,15 +260,32 @@ fn https_client_builder(pool_max_idle_per_host: usize) -> reqwest::ClientBuilder
         .pool_max_idle_per_host(pool_max_idle_per_host)
 }
 
-fn build_dot_connector() -> Result<tokio_rustls::TlsConnector> {
+/// HTTP/1.1 only, as HTTP/2 has no Upgrade. Redirects are refused: a relay
+/// that bounced the request to the target would show it this machine's address.
+pub fn build_upgrade_client(
+    resolver: Option<Arc<crate::bootstrap_resolver::BootstrapResolver>>,
+) -> reqwest::Client {
+    let mut builder = numa_tls_builder()
+        .http1_only()
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(r) = resolver {
+        builder = builder.dns_resolver(r);
+    }
+    builder.build().unwrap_or_default()
+}
+
+pub(crate) fn webpki_client_config() -> rustls::ClientConfig {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut root_store = rustls::RootCertStore::empty();
     root_store.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
-    let config = rustls::ClientConfig::builder()
+    rustls::ClientConfig::builder()
         .with_root_certificates(root_store)
-        .with_no_client_auth();
+        .with_no_client_auth()
+}
+
+fn build_dot_connector() -> Result<tokio_rustls::TlsConnector> {
     Ok(tokio_rustls::TlsConnector::from(std::sync::Arc::new(
-        config,
+        webpki_client_config(),
     )))
 }
 
@@ -1158,6 +1178,15 @@ mod tests {
     use crate::question::QueryType;
     use crate::record::DnsRecord;
     use crate::testutil::to_wire;
+
+    #[tokio::test]
+    async fn upgrade_client_does_not_follow_a_redirect() {
+        let bounce = || async { axum::response::Redirect::temporary("/dns-query") };
+        let app = axum::Router::new().route("/relay", axum::routing::get(bounce));
+        let url = format!("http://{}/relay", crate::testutil::serve(app).await);
+        let resp = build_upgrade_client(None).get(&url).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+    }
 
     #[tokio::test]
     async fn a_dot_connection_has_nodelay() {
