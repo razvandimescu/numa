@@ -202,10 +202,7 @@ impl OdohConfigCache {
                     }
                     Err(e) => {
                         failures = failures.saturating_add(1);
-                        log::debug!(
-                            "ODoH config refresh failed: {}",
-                            crate::format_error_chain(&*e)
-                        );
+                        log::debug!("ODoH config refresh: {}", crate::format_error_chain(&*e));
                         refresh_backoff(failures)
                     }
                 };
@@ -667,10 +664,8 @@ mod tests {
     #[test]
     fn refresh_lands_before_the_config_expires() {
         let ttl = Duration::from_secs(1000);
-        for draw in [0, u16::MAX / 2, u16::MAX] {
-            let delay = refresh_delay(ttl, draw);
-            assert!((ttl / 2..=ttl * 9 / 10).contains(&delay), "{delay:?}");
-        }
+        assert_eq!(refresh_delay(ttl, 0), ttl / 2);
+        assert_eq!(refresh_delay(ttl, u16::MAX), ttl * 9 / 10);
         assert_eq!(refresh_delay(Duration::ZERO, u16::MAX), MIN_REFRESH_DELAY);
     }
 
