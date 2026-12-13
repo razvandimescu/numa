@@ -844,7 +844,7 @@ footer .footer-links a {
         <pre class="code-block"><span>cargo install numa</span>
 <span>sudo "$(command -v numa)" install</span></pre>
         <button type="button" aria-live="polite">Copy commands</button>
-        <p><code>numa install</code> runs Numa as a system service, makes it your system DNS, serves <code>.numa</code> names on local ports 80 and 443 and adds a local CA to the trust store. <code>numa uninstall</code> reverses all of it. On Windows, use an administrator PowerShell and reboot after either one. Docker and Nix: <a href="https://github.com/razvandimescu/numa#quick-start">see the README</a>.</p>
+        <p><code>numa install</code> runs Numa as a system service, makes it your system DNS, serves <code>.numa</code> names on local ports 80 and 443 and adds a local CA to the trust store. <code>numa uninstall</code> reverses all of it. On Windows, use an administrator PowerShell and reboot after either one. Docker and Nix: <a href="https://github.com/razvandimescu/numa#install">see the README</a>.</p>
         <details>
           <summary>Before you install</summary>
           <ul>
@@ -1003,18 +1003,18 @@ footer .footer-links a {
         </thead>
         <tbody>
           <tr>
+            <td>Resolver cannot link your IP to your lookups (ODoH)</td>
+            <td class="muted">With dnscrypt-proxy</td>
+            <td class="cross">No</td>
+            <td class="cross">No</td>
+            <td class="check">Built in</td>
+          </tr>
+          <tr>
             <td>Local service proxy + auto TLS</td>
             <td class="cross">No</td>
             <td class="cross">No</td>
             <td class="cross">No</td>
             <td class="check"><code>.numa</code> domains, HTTPS, WebSocket</td>
-          </tr>
-          <tr>
-            <td>LAN service discovery</td>
-            <td class="cross">No</td>
-            <td class="cross">No</td>
-            <td class="cross">No</td>
-            <td class="check">mDNS (<code>numa lan on</code>)</td>
           </tr>
           <tr>
             <td>Overrides with auto-revert</td>
@@ -1042,14 +1042,14 @@ footer .footer-links a {
             <td class="check">Yes</td>
             <td class="check">Yes</td>
             <td class="cross">No</td>
-            <td class="check">Yes (Hagezi Pro default, custom lists)</td>
+            <td class="check">Yes</td>
           </tr>
           <tr>
             <td>Per-client rules</td>
             <td class="check">Groups</td>
             <td class="check">Yes</td>
             <td class="check">Views / tags</td>
-            <td class="check">By CIDR (<code>[[client_policy]]</code>), config file only</td>
+            <td class="check">By CIDR, config file only</td>
           </tr>
           <tr>
             <td>Web admin UI</td>
@@ -1057,48 +1057,6 @@ footer .footer-links a {
             <td class="check">Full</td>
             <td class="cross">No</td>
             <td class="check">Dashboard</td>
-          </tr>
-          <tr>
-            <td>Encrypted upstream</td>
-            <td class="muted">Needs cloudflared</td>
-            <td class="check">DoH, DoT, DoQ, DNSCrypt</td>
-            <td class="check">DoT</td>
-            <td class="check">DoH, DoT, ODoH</td>
-          </tr>
-          <tr>
-            <td>Encrypted clients (DoT listener)</td>
-            <td class="muted">Needs stunnel sidecar</td>
-            <td class="check">Yes</td>
-            <td class="check">Yes</td>
-            <td class="check">Yes (RFC 7858)</td>
-          </tr>
-          <tr>
-            <td>DoH server endpoint</td>
-            <td class="cross">No</td>
-            <td class="check">Yes</td>
-            <td class="check">Yes</td>
-            <td class="check">Yes (RFC 8484)</td>
-          </tr>
-          <tr>
-            <td>Parallel upstream queries</td>
-            <td class="check">dnsmasq <code>all-servers</code></td>
-            <td class="check">Parallel mode</td>
-            <td class="cross">No</td>
-            <td class="check">Request hedging (UDP, DoH, DoT)</td>
-          </tr>
-          <tr>
-            <td>Serve-stale + prefetch</td>
-            <td class="cross">No</td>
-            <td class="check">Optimistic cache</td>
-            <td class="check">Yes (RFC 8767, prefetch)</td>
-            <td class="check">Yes (RFC 8767, prefetch)</td>
-          </tr>
-          <tr>
-            <td>Conditional forwarding</td>
-            <td class="check">Yes</td>
-            <td class="check">Yes</td>
-            <td class="check">Yes</td>
-            <td class="check">Yes (per-suffix rules)</td>
           </tr>
           <tr>
             <td>Maturity</td>
