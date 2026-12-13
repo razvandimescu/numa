@@ -21,7 +21,6 @@ use odoh_rs::{
 };
 use reqwest::header::HeaderMap;
 use reqwest::StatusCode;
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex;
 use tokio::time::timeout_at;
 
@@ -352,9 +351,8 @@ impl ConfigTunnel {
     }
 }
 
-/// Relays without the tunnel refuse the GET with a 4xx or a 501. A 408, a 429 or
-/// an outage is an error and never a reason to fetch directly. Neither is any
-/// refusal from a relay that has tunneled once.
+/// Relays without the tunnel refuse the GET with a 4xx or a 501. Once a relay has
+/// tunneled, a refusal is a downgrade and never allows a direct fetch.
 fn direct_fetch_allowed(status: StatusCode, tunneled_before: bool) -> bool {
     let refused = status == StatusCode::NOT_IMPLEMENTED
         || status.is_client_error()
@@ -374,7 +372,7 @@ fn config_fetch_tls() -> Arc<rustls::ClientConfig> {
 }
 
 pub(crate) async fn fetch_config_over(
-    io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    io: reqwest::Upgraded,
     tls: Arc<rustls::ClientConfig>,
     host: &str,
 ) -> Result<OdohTargetConfig> {
@@ -798,7 +796,7 @@ pub(crate) mod tests {
         let fetches = Arc::new(tokio::sync::Semaphore::new(0));
         let counter = fetches.clone();
         let app = axum::Router::new().route(
-            "/.well-known/odohconfigs",
+            CONFIG_PATH,
             axum::routing::get(move || {
                 counter.add_permits(1);
                 async {
@@ -810,10 +808,7 @@ pub(crate) mod tests {
             }),
         );
         let mut cache = OdohConfigCache::new("odoh.invalid".to_string(), build_https_client());
-        cache.configs_url = format!(
-            "http://{}/.well-known/odohconfigs",
-            crate::testutil::serve(app).await
-        );
+        cache.configs_url = format!("http://{}{CONFIG_PATH}", crate::testutil::serve(app).await);
         Arc::new(cache).spawn_refresh(Duration::from_secs(1));
 
         tokio::time::timeout(Duration::from_secs(5), fetches.acquire_many(2))
@@ -1078,15 +1073,12 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn config_fetch_over_the_cap_fails_before_it_ends() {
         let app = axum::Router::new().route(
-            "/.well-known/odohconfigs",
+            CONFIG_PATH,
             axum::routing::get(|| async {
                 crate::testutil::body_then_stall(MAX_ODOH_RESPONSE_BYTES + 1)
             }),
         );
-        let url = format!(
-            "http://{}/.well-known/odohconfigs",
-            crate::testutil::serve(app).await
-        );
+        let url = format!("http://{}{CONFIG_PATH}", crate::testutil::serve(app).await);
 
         let fetched = tokio::time::timeout(
             Duration::from_secs(1),

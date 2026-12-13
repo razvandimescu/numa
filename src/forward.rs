@@ -162,7 +162,7 @@ pub fn parse_upstream(
             None => (rest, None),
         };
         let addr = parse_upstream_addr(addr_part, 853)?;
-        let connector = build_dot_connector()?;
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(webpki_client_config()));
         return Ok(Upstream::Dot {
             addr,
             tls_name,
@@ -203,7 +203,7 @@ pub fn build_relay_client(pool_max_idle_per_host: usize) -> reqwest::Client {
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()
-        .unwrap_or_default()
+        .expect("ODoH relay client")
 }
 
 /// [`build_https_client`] with an optional custom DNS resolver. Numa wires
@@ -271,7 +271,7 @@ pub fn build_upgrade_client(
     if let Some(r) = resolver {
         builder = builder.dns_resolver(r);
     }
-    builder.build().unwrap_or_default()
+    builder.build().expect("config tunnel client")
 }
 
 pub(crate) fn webpki_client_config() -> rustls::ClientConfig {
@@ -281,12 +281,6 @@ pub(crate) fn webpki_client_config() -> rustls::ClientConfig {
     rustls::ClientConfig::builder()
         .with_root_certificates(root_store)
         .with_no_client_auth()
-}
-
-fn build_dot_connector() -> Result<tokio_rustls::TlsConnector> {
-    Ok(tokio_rustls::TlsConnector::from(std::sync::Arc::new(
-        webpki_client_config(),
-    )))
 }
 
 /// Upstreams in list order: primaries, then fallbacks. A timeout or an error

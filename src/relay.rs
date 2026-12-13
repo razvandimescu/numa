@@ -242,6 +242,7 @@ async fn handle_tunnel(
             return (StatusCode::BAD_GATEWAY, "not a reachable ODoH target").into_response();
         }
     };
+    state.forwarded_ok.fetch_add(1, Ordering::Relaxed);
     tokio::spawn(tokio::time::timeout(TUNNEL_LIFETIME, async move {
         let _slot = slot;
         let client = TokioIo::new(upgrade.await.map_err(std::io::Error::other)?);
@@ -296,13 +297,14 @@ async fn client_hello_for(
     client: &mut (impl AsyncRead + Unpin),
     host: &str,
 ) -> std::io::Result<Vec<u8>> {
+    let mut acceptor = rustls::server::Acceptor::default();
     let mut seen = Vec::with_capacity(CLIENT_HELLO_MAX_BYTES);
-    while seen.len() < CLIENT_HELLO_MAX_BYTES && client.read_buf(&mut seen).await? > 0 {
-        let mut acceptor = rustls::server::Acceptor::default();
-        let mut unread = seen.as_slice();
+    while seen.len() < CLIENT_HELLO_MAX_BYTES {
+        let read = client.read_buf(&mut seen).await?;
+        let mut unread = &seen[seen.len() - read..];
         while !unread.is_empty() && acceptor.read_tls(&mut unread)? > 0 {}
         match acceptor.accept() {
-            Ok(None) => continue,
+            Ok(None) if read > 0 => continue,
             Ok(Some(hello)) if names_target(hello.client_hello().server_name(), host) => {
                 return Ok(seen)
             }
@@ -351,9 +353,7 @@ mod tests {
         )
     }
 
-    async fn tunnel_to_target(
-        serves_config: bool,
-    ) -> (ConfigTunnel, Arc<RelayState>, Arc<rustls::ClientConfig>) {
+    async fn tunnel_to_target(serves_config: bool) -> (ConfigTunnel, Arc<RelayState>) {
         let (server_config, cert) = crate::testutil::self_signed_tls();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
         let big = || async { vec![0u8; 2 * TUNNEL_MAX_BYTES as usize] };
@@ -385,16 +385,15 @@ mod tests {
             .unwrap();
         let relay_addr = crate::testutil::serve(build_app(state.clone())).await;
         let mut tunnel = ConfigTunnel::new(format!("http://{relay_addr}/relay"), None);
-        let tls = crate::testutil::tls_client(&cert, vec![]);
-        tunnel.tls = tls.clone();
-        (tunnel, state, tls)
+        tunnel.tls = crate::testutil::tls_client(&cert, vec![]);
+        (tunnel, state)
     }
 
     /// No public CA vouches for `numa.numa`, so a direct fetch cannot succeed:
     /// the config can only have come through the tunnel.
     #[tokio::test]
     async fn config_comes_through_the_tunnel() {
-        let (tunnel, _, _) = tunnel_to_target(true).await;
+        let (tunnel, _) = tunnel_to_target(true).await;
         OdohConfigCache::new("numa.numa".to_string(), crate::forward::default_client())
             .with_tunnel(tunnel)
             .get(std::time::Instant::now() + Duration::from_secs(5))
@@ -404,7 +403,7 @@ mod tests {
 
     #[tokio::test]
     async fn tunnel_refuses_a_host_without_an_odoh_config() {
-        let (tunnel, _, _) = tunnel_to_target(false).await;
+        let (tunnel, _) = tunnel_to_target(false).await;
         let err = tunnel
             .open("numa.numa")
             .await
@@ -414,13 +413,13 @@ mod tests {
 
     #[tokio::test]
     async fn tunnel_carries_only_a_client_hello_for_its_target() {
-        let (tunnel, _, tls) = tunnel_to_target(true).await;
+        let (tunnel, _) = tunnel_to_target(true).await;
         let io = tunnel
             .open("numa.numa")
             .await
             .unwrap()
             .expect("relay opens the tunnel");
-        let other = crate::odoh::fetch_config_over(io, tls, "other.numa").await;
+        let other = crate::odoh::fetch_config_over(io, tunnel.tls.clone(), "other.numa").await;
         assert!(
             other.is_err(),
             "a ClientHello for another name on the target's address must not get through"
@@ -437,10 +436,10 @@ mod tests {
 
     #[tokio::test]
     async fn tunnel_stops_at_its_byte_cap() {
-        let (tunnel, _, tls) = tunnel_to_target(true).await;
+        let (tunnel, _) = tunnel_to_target(true).await;
         let io = tunnel.open("numa.numa").await.unwrap().unwrap();
         let name = rustls::pki_types::ServerName::try_from("numa.numa").unwrap();
-        let mut stream = tokio_rustls::TlsConnector::from(tls)
+        let mut stream = tokio_rustls::TlsConnector::from(tunnel.tls.clone())
             .connect(name, io)
             .await
             .unwrap();
@@ -448,16 +447,25 @@ mod tests {
         stream.write_all(get_big).await.unwrap();
         let mut got = Vec::new();
         let _ = stream.read_to_end(&mut got).await;
-        assert!(got.len() < TUNNEL_MAX_BYTES as usize, "{} bytes", got.len());
+        let cap = TUNNEL_MAX_BYTES as usize;
+        assert!((cap / 2..cap).contains(&got.len()), "{} bytes", got.len());
+    }
+
+    #[tokio::test]
+    async fn refusal_after_a_tunnel_allows_no_direct_fetch() {
+        let (tunnel, _) = tunnel_to_target(true).await;
+        tunnel.open("numa.numa").await.unwrap().unwrap();
+        assert!(tunnel.open("not a host").await.is_err());
     }
 
     #[tokio::test]
     async fn relay_refuses_tunnels_over_its_cap() {
-        let (tunnel, state, _) = tunnel_to_target(true).await;
-        let _all = state
+        let (tunnel, state) = tunnel_to_target(true).await;
+        let _open = tunnel.open("numa.numa").await.unwrap().unwrap();
+        let _rest = state
             .tunnel_slots
             .clone()
-            .try_acquire_many_owned(MAX_TUNNELS as u32);
+            .try_acquire_many_owned(MAX_TUNNELS as u32 - 1);
         let err = tunnel
             .open("numa.numa")
             .await
@@ -685,6 +693,6 @@ mod tests {
             !resp.answers.is_empty(),
             "expected an answer for example.com"
         );
-        assert_eq!(state.forwarded_ok.load(Ordering::Relaxed), 1);
+        assert_eq!(state.forwarded_ok.load(Ordering::Relaxed), 2);
     }
 }

@@ -67,7 +67,6 @@ docker run -d --rm --name "$CONTAINER" \
     caddy:2 >/dev/null
 sleep 2
 
-# method path expected_status expected_body_substring [curl args...]
 check() {
     local method="$1" path="$2" want_status="$3" want_body="$4"
     shift 4

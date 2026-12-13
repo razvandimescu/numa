@@ -331,9 +331,7 @@ where
     stream.write_all(&out).await
 }
 
-/// Self-signed TLS server config that vouches for `*.numa`, `numa.numa` and
-/// `other.numa`, the SAN shape of `tls::build_tls_config` with two services,
-/// with its certificate for the client.
+/// Self-signed server config and certificate in the SAN shape of `tls::build_tls_config`.
 pub fn self_signed_tls() -> (rustls::ServerConfig, CertificateDer<'static>) {
     use rcgen::{CertificateParams, DnType, KeyPair};
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
