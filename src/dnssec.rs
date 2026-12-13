@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::digest;
+use aws_lc_rs::signature;
 use log::{debug, trace};
-use ring::digest;
-use ring::signature;
 
 use crate::buffer::BytePacketBuffer;
 use crate::cache::{DnsCache, DnssecStatus};
@@ -780,7 +780,7 @@ pub fn compute_key_tag(flags: u16, protocol: u8, algorithm: u8, public_key: &[u8
 }
 
 pub fn verify_signature(algorithm: u8, public_key: &[u8], signed_data: &[u8], sig: &[u8]) -> bool {
-    // Most TLD ZSKs are 1024 or 1280 bits, which RFC 5702 permits. ring's
+    // Most TLD ZSKs are 1024 or 1280 bits, which RFC 5702 permits. aws-lc-rs's
     // default 2048-bit RSA floor would read their valid signatures as Bogus.
     match algorithm {
         5 | 7 => verify_rsa(
@@ -1646,7 +1646,7 @@ mod tests {
         let mut input = Vec::new();
         input.extend(&owner_wire);
         input.extend(&dnskey_rdata);
-        let expected = ring::digest::digest(&ring::digest::SHA256, &input);
+        let expected = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &input);
 
         let ds = DnsRecord::DS {
             domain: "test.example".into(),
@@ -1852,8 +1852,8 @@ mod tests {
     // Chain-of-trust authentication (issue #235). These tests mint throwaway
     // ECDSA P-256 (algo 13) keys and use a test KSK as the root trust anchor —
     // the real root's private key is, by design, unforgeable.
-    use ring::rand::SystemRandom;
-    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 
     struct TestSigner {
         key: EcdsaKeyPair,
@@ -1864,8 +1864,8 @@ mod tests {
     fn mk_signer(flags: u16) -> TestSigner {
         let rng = SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
-        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
-            .unwrap();
+        let key =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref()).unwrap();
         let pubkey = key.public_key().as_ref()[1..].to_vec();
         TestSigner { key, pubkey, flags }
     }
@@ -2643,11 +2643,11 @@ mod tests {
 
     #[test]
     fn ecdsa_p384_signature_verifies() {
-        use ring::signature::ECDSA_P384_SHA384_FIXED_SIGNING;
+        use aws_lc_rs::signature::ECDSA_P384_SHA384_FIXED_SIGNING;
         let rng = SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, &rng).unwrap();
-        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, pkcs8.as_ref(), &rng)
-            .unwrap();
+        let key =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, pkcs8.as_ref()).unwrap();
         let dnskey = &key.public_key().as_ref()[1..];
         let sig = key.sign(&rng, b"signed data").unwrap();
 

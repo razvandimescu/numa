@@ -24,12 +24,12 @@ hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 http-body-util = "0.1"
 futures = "0.3"
 socket2 = { version = "0.6", features = ["all"] }
-rcgen = { version = "0.14", features = ["pem", "x509-parser"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 time = "0.3"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 arc-swap = "1"
-ring = "0.17"
+aws-lc-rs = "1"
 odoh-rs = "1.0.5"
 psl = "2"
 base64 = "0.23"
@@ -58,7 +58,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 criterion = { version = "0.8", features = ["html_reports"] }
 tower = { version = "0.5", features = ["util"] }
 http = "1"
-hickory-resolver = { version = "0.26", features = ["https-ring", "webpki-roots"] }
+hickory-resolver = { version = "0.26", features = ["https-aws-lc-rs", "webpki-roots"] }
 hickory-proto = "0.26"
 x509-parser = "0.18"
 

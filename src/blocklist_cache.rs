@@ -18,8 +18,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use aws_lc_rs::digest::{digest, SHA256};
 use log::info;
-use ring::digest::{digest, SHA256};
 
 pub struct BlocklistCache {
     dir: PathBuf,
