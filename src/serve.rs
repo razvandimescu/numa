@@ -800,6 +800,7 @@ async fn resolve_upstream_pool(
                 odoh.target_host.clone(),
                 client.clone(),
             ));
+            target_config.spawn_refresh(Duration::from_millis(config.upstream.timeout_ms));
             let primary = vec![Upstream::Odoh {
                 relay_url: odoh.relay_url,
                 target_path: odoh.target_path,
