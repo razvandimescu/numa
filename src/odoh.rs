@@ -9,6 +9,7 @@
 //! single mandatory config, so this is fine in practice; revisit if a target
 //! that matters starts mixing suites.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,7 @@ use odoh_rs::{
     ObliviousDoHMessagePlaintext,
 };
 use reqwest::header::HeaderMap;
+use reqwest::StatusCode;
 use tokio::sync::Mutex;
 use tokio::time::timeout_at;
 
@@ -27,6 +29,10 @@ use crate::Result;
 
 /// MIME type used for both directions of the ODoH exchange (RFC 9230 §4).
 pub(crate) const ODOH_CONTENT_TYPE: &str = "application/oblivious-dns-message";
+
+pub(crate) const CONFIG_TUNNEL: &str = "odoh-config-tunnel";
+
+pub(crate) const CONFIG_PATH: &str = "/.well-known/odohconfigs";
 
 /// Cap on a target config or a sealed response read into memory. Larger
 /// than a DNS reply: sealed responses add HPKE overhead.
@@ -98,6 +104,7 @@ pub struct OdohConfigCache {
     target_host: String,
     configs_url: String,
     client: reqwest::Client,
+    tunnel: Option<ConfigTunnel>,
     current: ArcSwapOption<OdohTargetConfig>,
     last_failure: ArcSwapOption<FailedRefresh>,
     refresh_lock: Mutex<()>,
@@ -105,19 +112,42 @@ pub struct OdohConfigCache {
 
 impl OdohConfigCache {
     pub fn new(target_host: String, client: reqwest::Client) -> Self {
-        let configs_url = format!("https://{}/.well-known/odohconfigs", target_host);
+        let configs_url = format!("https://{target_host}{CONFIG_PATH}");
         Self {
             target_host,
             configs_url,
             client,
+            tunnel: None,
             current: ArcSwapOption::from(None),
             last_failure: ArcSwapOption::from(None),
             refresh_lock: Mutex::new(()),
         }
     }
 
+    pub fn with_tunnel(mut self, tunnel: ConfigTunnel) -> Self {
+        self.tunnel = Some(tunnel);
+        self
+    }
+
     pub fn target_host(&self) -> &str {
         &self.target_host
+    }
+
+    async fn fetch(&self) -> Result<OdohTargetConfig> {
+        if let Some(tunnel) = &self.tunnel {
+            if let Some(io) = tunnel.open(&self.target_host).await? {
+                return fetch_config_over(io, tunnel.tls.clone(), &self.target_host).await;
+            }
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                log::warn!(
+                    "ODoH relay {} cannot tunnel the config fetch, so numa fetches it from {} directly and the target sees this machine's IP address",
+                    tunnel.relay_url,
+                    self.target_host
+                );
+            }
+        }
+        fetch_odoh_config(&self.client, &self.configs_url).await
     }
 
     /// Return a valid config, refetching when the cache is cold or expired.
@@ -154,12 +184,9 @@ impl OdohConfigCache {
 
         // Only the target's own failures arm the backoff: our budget
         // running out says nothing about its health.
-        let fetched = timeout_at(
-            deadline.into(),
-            fetch_odoh_config(&self.client, &self.configs_url),
-        )
-        .await
-        .map_err(|_| BUDGET_EXHAUSTED)?;
+        let fetched = timeout_at(deadline.into(), self.fetch())
+            .await
+            .map_err(|_| BUDGET_EXHAUSTED)?;
 
         match fetched {
             Ok(fresh) => Ok(self.store(fresh)),
@@ -213,10 +240,9 @@ impl OdohConfigCache {
 
     async fn refresh(&self, budget: Duration) -> Result<Arc<OdohTargetConfig>> {
         let _guard = self.refresh_lock.lock().await;
-        let fresh =
-            tokio::time::timeout(budget, fetch_odoh_config(&self.client, &self.configs_url))
-                .await
-                .map_err(|_| BUDGET_EXHAUSTED)??;
+        let fresh = tokio::time::timeout(budget, self.fetch())
+            .await
+            .map_err(|_| BUDGET_EXHAUSTED)??;
         Ok(self.store(fresh))
     }
 
@@ -245,7 +271,13 @@ pub async fn fetch_odoh_config(
     client: &reqwest::Client,
     configs_url: &str,
 ) -> Result<OdohTargetConfig> {
-    let resp = client.get(configs_url).send().await?.error_for_status()?;
+    read_odoh_config(client.get(configs_url).send().await?).await
+}
+
+pub(crate) async fn read_odoh_config(resp: reqwest::Response) -> Result<OdohTargetConfig> {
+    if !resp.status().is_success() {
+        return Err(format!("target answered {} for its ODoH config", resp.status()).into());
+    }
     let ttl = cache_control_ttl(resp.headers()).unwrap_or(DEFAULT_CONFIG_TTL);
     let body = read_capped(resp, MAX_ODOH_RESPONSE_BYTES).await?;
     parse_odoh_config(&body, ttl)
@@ -268,6 +300,91 @@ fn parse_odoh_config(body: &[u8], ttl: Duration) -> Result<OdohTargetConfig> {
         key_id,
         expires_at: Instant::now() + ttl.min(MAX_CONFIG_TTL),
     })
+}
+
+/// TLS runs end to end inside the tunnel, so the relay can neither read nor swap the key.
+pub struct ConfigTunnel {
+    relay_url: String,
+    client: reqwest::Client,
+    pub(crate) tls: Arc<rustls::ClientConfig>,
+    tunneled: AtomicBool,
+}
+
+impl ConfigTunnel {
+    pub fn new(
+        relay_url: String,
+        resolver: Option<Arc<crate::bootstrap_resolver::BootstrapResolver>>,
+    ) -> Self {
+        Self {
+            relay_url,
+            client: crate::forward::build_upgrade_client(resolver),
+            tls: config_fetch_tls(),
+            tunneled: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) async fn open(&self, target_host: &str) -> Result<Option<reqwest::Upgraded>> {
+        let resp = self
+            .client
+            .get(&self.relay_url)
+            .query(&[("targethost", target_host)])
+            .header(reqwest::header::CONNECTION, "upgrade")
+            .header(reqwest::header::UPGRADE, CONFIG_TUNNEL)
+            .send()
+            .await?;
+        let status = resp.status();
+        if status == StatusCode::SWITCHING_PROTOCOLS {
+            self.tunneled.store(true, Ordering::Relaxed);
+            return Ok(Some(resp.upgrade().await?));
+        }
+        if direct_fetch_allowed(status, self.tunneled.load(Ordering::Relaxed)) {
+            return Ok(None);
+        }
+        Err(format!(
+            "ODoH relay {} answered {status} to the config tunnel",
+            self.relay_url
+        )
+        .into())
+    }
+}
+
+/// Relays without the tunnel refuse the GET with a 4xx or a 501. Once a relay has
+/// tunneled, a refusal is a downgrade and never allows a direct fetch.
+fn direct_fetch_allowed(status: StatusCode, tunneled_before: bool) -> bool {
+    let refused = status == StatusCode::NOT_IMPLEMENTED
+        || status.is_client_error()
+            && !matches!(
+                status,
+                StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+            );
+    refused && !tunneled_before
+}
+
+/// No session resumption: a ticket would let the target link one client's
+/// config fetches.
+fn config_fetch_tls() -> Arc<rustls::ClientConfig> {
+    let mut config = crate::forward::webpki_client_config();
+    config.resumption = rustls::client::Resumption::disabled();
+    Arc::new(config)
+}
+
+pub(crate) async fn fetch_config_over(
+    io: reqwest::Upgraded,
+    tls: Arc<rustls::ClientConfig>,
+    host: &str,
+) -> Result<OdohTargetConfig> {
+    let name = rustls::pki_types::ServerName::try_from(host.to_owned())?;
+    let stream = tokio_rustls::TlsConnector::from(tls)
+        .connect(name, io)
+        .await?;
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await?;
+    tokio::spawn(conn);
+    let request = hyper::Request::get(CONFIG_PATH)
+        .header(hyper::header::HOST, host)
+        .body(String::new())?;
+    let response = sender.send_request(request).await?;
+    read_odoh_config(response.map(reqwest::Body::wrap).into()).await
 }
 
 /// Send a DNS wire query through an ODoH relay to a target and return the
@@ -469,7 +586,7 @@ fn cache_control_ttl(headers: &HeaderMap) -> Option<Duration> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use odoh_rs::{ObliviousDoHConfig, ObliviousDoHKeyPair};
     use tokio::net::TcpListener;
@@ -483,7 +600,7 @@ mod tests {
     const KDF_SHA256: u16 = 0x0001;
     const AEAD_AES128GCM: u16 = 0x0001;
 
-    fn synth_configs_bytes() -> Vec<u8> {
+    pub(crate) fn synth_configs_bytes() -> Vec<u8> {
         let kp = ObliviousDoHKeyPair::from_parameters(
             KEM_X25519,
             KDF_SHA256,
@@ -674,7 +791,7 @@ mod tests {
         let fetches = Arc::new(tokio::sync::Semaphore::new(0));
         let counter = fetches.clone();
         let app = axum::Router::new().route(
-            "/.well-known/odohconfigs",
+            CONFIG_PATH,
             axum::routing::get(move || {
                 counter.add_permits(1);
                 async {
@@ -686,10 +803,7 @@ mod tests {
             }),
         );
         let mut cache = OdohConfigCache::new("odoh.invalid".to_string(), build_https_client());
-        cache.configs_url = format!(
-            "http://{}/.well-known/odohconfigs",
-            crate::testutil::serve(app).await
-        );
+        cache.configs_url = format!("http://{}{CONFIG_PATH}", crate::testutil::serve(app).await);
         Arc::new(cache).spawn_refresh(Duration::from_secs(1));
 
         tokio::time::timeout(Duration::from_secs(5), fetches.acquire_many(2))
@@ -697,6 +811,52 @@ mod tests {
             .expect("no fetch and refetch within 5 s")
             .unwrap()
             .forget();
+    }
+
+    async fn fetch_behind_relay_answering(status: StatusCode) -> Result<Arc<OdohTargetConfig>> {
+        let app = axum::Router::new()
+            .route("/relay", axum::routing::get(move || async move { status }))
+            .route(
+                CONFIG_PATH,
+                axum::routing::get(|| async { synth_configs_bytes() }),
+            );
+        let addr = crate::testutil::serve(app).await;
+        let mut cache = OdohConfigCache::new("odoh.invalid".to_string(), build_https_client())
+            .with_tunnel(ConfigTunnel::new(format!("http://{addr}/relay"), None));
+        cache.configs_url = format!("http://{addr}{CONFIG_PATH}");
+        cache.get(Instant::now() + Duration::from_secs(5)).await
+    }
+
+    #[tokio::test]
+    async fn relay_without_a_tunnel_falls_back_to_a_direct_fetch() {
+        assert!(fetch_behind_relay_answering(StatusCode::METHOD_NOT_ALLOWED)
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn failing_relay_does_not_fall_back_to_a_direct_fetch() {
+        let fetched = fetch_behind_relay_answering(StatusCode::BAD_GATEWAY).await;
+        assert!(
+            fetched.is_err(),
+            "a relay outage must not reach the target directly"
+        );
+    }
+
+    #[test]
+    fn only_a_relay_without_the_tunnel_allows_a_direct_fetch() {
+        for code in [400, 403, 404, 405, 426, 501] {
+            let status = StatusCode::from_u16(code).unwrap();
+            assert!(direct_fetch_allowed(status, false), "{status}");
+            assert!(
+                !direct_fetch_allowed(status, true),
+                "{status} after a tunnel"
+            );
+        }
+        for code in [302, 408, 429, 500, 502, 503] {
+            let status = StatusCode::from_u16(code).unwrap();
+            assert!(!direct_fetch_allowed(status, false), "{status}");
+        }
     }
 
     #[test]
@@ -908,15 +1068,12 @@ mod tests {
     #[tokio::test]
     async fn config_fetch_over_the_cap_fails_before_it_ends() {
         let app = axum::Router::new().route(
-            "/.well-known/odohconfigs",
+            CONFIG_PATH,
             axum::routing::get(|| async {
                 crate::testutil::body_then_stall(MAX_ODOH_RESPONSE_BYTES + 1)
             }),
         );
-        let url = format!(
-            "http://{}/.well-known/odohconfigs",
-            crate::testutil::serve(app).await
-        );
+        let url = format!("http://{}{CONFIG_PATH}", crate::testutil::serve(app).await);
 
         let fetched = tokio::time::timeout(
             Duration::from_secs(1),

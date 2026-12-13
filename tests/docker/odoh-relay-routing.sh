@@ -67,13 +67,13 @@ docker run -d --rm --name "$CONTAINER" \
     caddy:2 >/dev/null
 sleep 2
 
-# method path expected_status expected_body_substring
 check() {
     local method="$1" path="$2" want_status="$3" want_body="$4"
+    shift 4
     local body status
     body=$(curl -s --max-time 8 -o /dev/stdout -w '\n%{http_code}' -X "$method" \
         -H 'content-type: application/oblivious-dns-message' \
-        --data-binary 'probe' "http://127.0.0.1:${CADDY_PORT}${path}" || true)
+        --data-binary 'probe' "$@" "http://127.0.0.1:${CADDY_PORT}${path}" || true)
     status="${body##*$'\n'}"
     body="${body%$'\n'*}"
 
@@ -96,6 +96,8 @@ check POST "/relay/${FORWARD}" 502 "target unreachable"
 check POST "/nope"             404 "numa ODoH relay: POST /relay"
 check POST "/relay"            400 "targethost"
 check GET  "/health"           200 "forwarded_ok"
+check GET  "/relay?targethost=unreachable.invalid" 502 "reachable ODoH target" \
+    -H 'connection: upgrade' -H 'upgrade: odoh-config-tunnel'
 
 if [ "$FAILED" -eq 0 ]; then
     echo "${GREEN}✓${RESET} every path is answered by the relay, with a body that names the cause"
