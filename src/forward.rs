@@ -203,6 +203,18 @@ pub fn build_relay_client(pool_max_idle_per_host: usize) -> reqwest::Client {
         .unwrap_or_default()
 }
 
+/// numa's ODoH client. Redirects are refused: a relay that bounced the POST
+/// to the target would show the target this machine's address.
+pub fn build_odoh_client(
+    resolver: Option<Arc<crate::bootstrap_resolver::BootstrapResolver>>,
+) -> reqwest::Client {
+    let mut builder = https_client_builder(1).redirect(reqwest::redirect::Policy::none());
+    if let Some(r) = resolver {
+        builder = builder.dns_resolver(r);
+    }
+    builder.build().unwrap_or_default()
+}
+
 /// [`build_https_client`] with an optional custom DNS resolver. Numa wires
 /// [`crate::bootstrap_resolver::BootstrapResolver`] here.
 pub fn build_https_client_with_resolver(
@@ -1158,6 +1170,17 @@ mod tests {
     use crate::question::QueryType;
     use crate::record::DnsRecord;
     use crate::testutil::to_wire;
+
+    #[tokio::test]
+    async fn odoh_clients_do_not_follow_a_redirect() {
+        let bounce = || async { axum::response::Redirect::temporary("/dns-query") };
+        let app = axum::Router::new().route("/relay", axum::routing::post(bounce));
+        let url = format!("http://{}/relay", crate::testutil::serve(app).await);
+        for client in [build_relay_client(1), build_odoh_client(None)] {
+            let resp = client.post(&url).body("sealed query").send().await.unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+        }
+    }
 
     #[tokio::test]
     async fn a_dot_connection_has_nodelay() {
