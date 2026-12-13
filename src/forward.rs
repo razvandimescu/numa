@@ -200,7 +200,7 @@ pub fn build_relay_client(pool_max_idle_per_host: usize) -> reqwest::Client {
     https_client_builder(pool_max_idle_per_host)
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .unwrap_or_default()
+        .expect("ODoH relay client")
 }
 
 /// Redirects are refused: a relay that bounced the POST to the target would show
@@ -212,7 +212,7 @@ pub fn build_odoh_client(
     if let Some(r) = resolver {
         builder = builder.dns_resolver(r);
     }
-    builder.build().unwrap_or_default()
+    builder.build().expect("ODoH client")
 }
 
 /// [`build_https_client`] with an optional custom DNS resolver. Numa wires
