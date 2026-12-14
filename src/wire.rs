@@ -147,7 +147,7 @@ pub(crate) fn is_plain_query(header: &[u8]) -> bool {
     !is_response(header)
         && count(header, 4) <= 1
         && count(header, 6) + count(header, 8) == 0
-        && count(header, 10) <= 1
+        && count(header, 10) <= 2
 }
 
 /// Make a query wire carry DO=1 within a budget that can hold the answer:
@@ -919,7 +919,8 @@ mod tests {
             (0, [2, 0, 0, 0], false),
             (0, [1, 1, 0, 0], false),
             (0, [1, 0, 1, 0], false),
-            (0, [1, 0, 0, 2], false),
+            (0, [1, 0, 0, 2], true),
+            (0, [1, 0, 0, 3], false),
         ] {
             let mut header = vec![0, 0, flags, 0];
             header.extend(counts.iter().flat_map(|c: &u16| c.to_be_bytes()));

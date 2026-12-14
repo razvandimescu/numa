@@ -122,7 +122,7 @@ impl DnsPacket {
         if crate::wire::is_plain_query(buffer.get_range(buffer.pos(), 12)?) {
             Self::from_buffer(buffer)
         } else {
-            Err("expected a query with at most one question and one additional record".into())
+            Err("expected a query with at most one question and two additional records".into())
         }
     }
 
