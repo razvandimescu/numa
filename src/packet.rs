@@ -118,6 +118,19 @@ impl DnsPacket {
         resp
     }
 
+    pub fn from_query_buffer(buffer: &mut BytePacketBuffer) -> Result<DnsPacket> {
+        let start = buffer.pos();
+        let mut header = DnsHeader::new();
+        header.read(buffer)?;
+        if !is_plain_query(&header) {
+            return Err(
+                "expected a query with at most one question and one additional record".into(),
+            );
+        }
+        buffer.seek(start)?;
+        Self::from_buffer(buffer)
+    }
+
     pub fn from_buffer(buffer: &mut BytePacketBuffer) -> Result<DnsPacket> {
         let mut result = DnsPacket::new();
         result.header.read(buffer)?;
@@ -235,10 +248,42 @@ impl DnsPacket {
     }
 }
 
+fn is_plain_query(header: &DnsHeader) -> bool {
+    !header.response
+        && header.questions <= 1
+        && header.answers == 0
+        && header.authoritative_entries == 0
+        && header.resource_entries <= 1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::header::ResultCode;
+
+    #[test]
+    fn only_plain_queries_pass_the_count_check() {
+        for (response, questions, answers, authoritative_entries, resource_entries, ok) in [
+            (false, 1, 0, 0, 0, true),
+            (false, 1, 0, 0, 1, true),
+            (false, 0, 0, 0, 1, true),
+            (true, 1, 0, 0, 0, false),
+            (false, 2, 0, 0, 0, false),
+            (false, 1, 1, 0, 0, false),
+            (false, 1, 0, 1, 0, false),
+            (false, 1, 0, 0, 2, false),
+        ] {
+            let header = DnsHeader {
+                response,
+                questions,
+                answers,
+                authoritative_entries,
+                resource_entries,
+                ..DnsHeader::new()
+            };
+            assert_eq!(is_plain_query(&header), ok, "{header:?}");
+        }
+    }
 
     #[test]
     fn edns_round_trip() {

@@ -114,7 +114,7 @@ async fn resolve_doh(
     ctx: &std::sync::Arc<ServerCtx>,
 ) -> Response {
     let mut buffer = BytePacketBuffer::from_bytes(dns_bytes);
-    let query = match DnsPacket::from_buffer(&mut buffer) {
+    let query = match DnsPacket::from_query_buffer(&mut buffer) {
         Ok(q) => q,
         Err(e) => {
             warn!("DoH: parse error from {}: {}", src, e);

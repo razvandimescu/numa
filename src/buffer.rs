@@ -2,6 +2,7 @@ use crate::Result;
 
 pub(crate) const BUF_SIZE: usize = 4096;
 const MAX_COMPRESSION_TARGETS: usize = 64;
+const MAX_NAME_OCTETS: usize = 255;
 const _: () = assert!(
     BUF_SIZE <= 0x3FFF,
     "compression pointers carry a 14-bit offset"
@@ -131,6 +132,7 @@ impl BytePacketBuffer {
         let mut jumped = false;
         let max_jumps = 5;
         let mut jumps_performed = 0;
+        let mut octets = 1;
         let mut delim = "";
 
         loop {
@@ -162,6 +164,11 @@ impl BytePacketBuffer {
 
                 if len == 0 {
                     break;
+                }
+
+                octets += 1 + len as usize;
+                if octets > MAX_NAME_OCTETS {
+                    return Err(format!("Name longer than {MAX_NAME_OCTETS} octets").into());
                 }
 
                 outstr.push_str(delim);
@@ -414,6 +421,34 @@ mod tests {
         // Space (0x20) is outside 0x21..=0x7E, so it must be decimal-escaped.
         let wire = b"\x05a b c\x00";
         assert_eq!(roundtrip(wire), "a\\032b\\032c");
+    }
+
+    fn labels(lens: &[usize]) -> Vec<u8> {
+        lens.iter()
+            .flat_map(|&len| std::iter::once(len as u8).chain(std::iter::repeat_n(b'a', len)))
+            .collect()
+    }
+
+    #[test]
+    fn read_qname_caps_names_at_255_octets() {
+        for (lens, octets, ok) in [
+            ([63, 63, 63, 61], 255, true),
+            ([63, 63, 63, 62], 256, false),
+        ] {
+            let wire = [labels(&lens), vec![0]].concat();
+            assert_eq!(wire.len(), octets);
+            let read = BytePacketBuffer::from_bytes(&wire).read_qname(&mut String::new());
+            assert_eq!(read.is_ok(), ok, "{octets} octets");
+        }
+    }
+
+    #[test]
+    fn read_qname_counts_octets_across_pointers() {
+        let target = [labels(&[63, 63]), vec![0]].concat();
+        let wire = [target.clone(), labels(&[63, 63]), vec![0xC0, 0]].concat();
+        let mut buf = BytePacketBuffer::from_bytes(&wire);
+        buf.seek(target.len()).unwrap();
+        assert!(buf.read_qname(&mut String::new()).is_err());
     }
 
     #[test]
