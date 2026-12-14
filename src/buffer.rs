@@ -2,7 +2,6 @@ use crate::Result;
 
 pub(crate) const BUF_SIZE: usize = 4096;
 const MAX_COMPRESSION_TARGETS: usize = 64;
-const MAX_NAME_OCTETS: usize = 255;
 const _: () = assert!(
     BUF_SIZE <= 0x3FFF,
     "compression pointers carry a 14-bit offset"
@@ -167,8 +166,8 @@ impl BytePacketBuffer {
                 }
 
                 octets += 1 + len as usize;
-                if octets > MAX_NAME_OCTETS {
-                    return Err(format!("Name longer than {MAX_NAME_OCTETS} octets").into());
+                if octets > 255 {
+                    return Err("Name longer than 255 octets".into());
                 }
 
                 outstr.push_str(delim);
@@ -352,7 +351,7 @@ impl BytePacketBuffer {
 }
 
 /// A typed name as `read_qname` returns it off the wire, so it matches parsed
-/// names byte for byte. Fails where `write_qname` would.
+/// names byte for byte.
 pub fn canonical_name(name: &str) -> Result<String> {
     let mut buf = BytePacketBuffer::new();
     buf.write_qname(name)?;
@@ -423,31 +422,15 @@ mod tests {
         assert_eq!(roundtrip(wire), "a\\032b\\032c");
     }
 
-    fn labels(lens: &[usize]) -> Vec<u8> {
-        lens.iter()
-            .flat_map(|&len| std::iter::once(len as u8).chain(std::iter::repeat_n(b'a', len)))
-            .collect()
-    }
-
     #[test]
     fn read_qname_caps_names_at_255_octets() {
-        for (lens, octets, ok) in [
-            ([63, 63, 63, 61], 255, true),
-            ([63, 63, 63, 62], 256, false),
-        ] {
-            let wire = [labels(&lens), vec![0]].concat();
-            assert_eq!(wire.len(), octets);
-            let read = BytePacketBuffer::from_bytes(&wire).read_qname(&mut String::new());
-            assert_eq!(read.is_ok(), ok, "{octets} octets");
-        }
-    }
-
-    #[test]
-    fn read_qname_counts_octets_across_pointers() {
-        let target = [labels(&[63, 63]), vec![0]].concat();
-        let wire = [target.clone(), labels(&[63, 63]), vec![0xC0, 0]].concat();
-        let mut buf = BytePacketBuffer::from_bytes(&wire);
-        buf.seek(target.len()).unwrap();
+        let name = |last| format!("{0}.{0}.{0}.{1}", "a".repeat(63), "a".repeat(last));
+        assert!(canonical_name(&name(61)).is_ok());
+        assert!(canonical_name(&name(62)).is_err());
+        let mut buf = BytePacketBuffer::new();
+        buf.write_qname(&name(61)).unwrap();
+        buf.write_bytes(b"\x01b\xc0\x00").unwrap();
+        buf.seek(255).unwrap();
         assert!(buf.read_qname(&mut String::new()).is_err());
     }
 
