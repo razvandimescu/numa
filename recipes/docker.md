@@ -16,6 +16,14 @@ docker run -d --name numa --network host -v numa-data:/var/lib/numa \
   ghcr.io/razvandimescu/numa
 ```
 
+Docker Desktop's port mapping hides the client address, so the default `allow_from` refuses UDP queries and they time out. On Docker Desktop, mount this config instead:
+
+```toml
+[server]
+api_bind_addr = "0.0.0.0"
+allow_from = ["0.0.0.0/0", "::/0"]
+```
+
 Images: `linux/amd64` and `linux/arm64`.
 
 Compose recipes:
