@@ -78,6 +78,17 @@ fn refresh_backoff(streak: u32) -> Duration {
     Duration::from_secs(2u64.saturating_pow(streak.saturating_sub(1))).min(MAX_REFRESH_BACKOFF)
 }
 
+const MIN_REFRESH_DELAY: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    MAX_REFRESH_BACKOFF
+};
+
+fn refresh_delay(ttl: Duration, draw: u16) -> Duration {
+    ttl.mul_f64(0.5 + 0.4 * f64::from(draw) / f64::from(u16::MAX))
+        .max(MIN_REFRESH_DELAY)
+}
+
 /// TTL-gated cache of a single target's HPKE config.
 ///
 /// Reads go through `ArcSwapOption` (lock-free hot path). Refreshes serialize
@@ -151,12 +162,7 @@ impl OdohConfigCache {
         .map_err(|_| BUDGET_EXHAUSTED)?;
 
         match fetched {
-            Ok(fresh) => {
-                let fresh = Arc::new(fresh);
-                self.current.store(Some(fresh.clone()));
-                self.last_failure.store(None);
-                Ok(fresh)
-            }
+            Ok(fresh) => Ok(self.store(fresh)),
             Err(e) => {
                 let msg = format!(
                     "ODoH config fetch failed: {}",
@@ -181,6 +187,44 @@ impl OdohConfigCache {
     /// (key rotation race) so the next `get()` refetches.
     pub fn invalidate(&self) {
         self.current.store(None);
+    }
+
+    pub fn spawn_refresh(self: &Arc<Self>, budget: Duration) {
+        let cache = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut failures: u32 = 0;
+            loop {
+                let delay = match cache.refresh(budget).await {
+                    Ok(cfg) => {
+                        failures = 0;
+                        let ttl = cfg.expires_at.saturating_duration_since(Instant::now());
+                        refresh_delay(ttl, crate::packet::random_id())
+                    }
+                    Err(e) => {
+                        failures = failures.saturating_add(1);
+                        log::debug!("ODoH config refresh: {}", crate::format_error_chain(&*e));
+                        refresh_backoff(failures)
+                    }
+                };
+                tokio::time::sleep(delay).await;
+            }
+        });
+    }
+
+    async fn refresh(&self, budget: Duration) -> Result<Arc<OdohTargetConfig>> {
+        let _guard = self.refresh_lock.lock().await;
+        let fresh =
+            tokio::time::timeout(budget, fetch_odoh_config(&self.client, &self.configs_url))
+                .await
+                .map_err(|_| BUDGET_EXHAUSTED)??;
+        Ok(self.store(fresh))
+    }
+
+    fn store(&self, fresh: OdohTargetConfig) -> Arc<OdohTargetConfig> {
+        let fresh = Arc::new(fresh);
+        self.current.store(Some(fresh.clone()));
+        self.last_failure.store(None);
+        fresh
     }
 
     fn backoff_error(&self) -> Option<crate::Error> {
@@ -615,6 +659,44 @@ mod tests {
             err: fail.err.clone(),
             streak: fail.streak,
         })));
+    }
+
+    #[test]
+    fn refresh_lands_before_the_config_expires() {
+        let ttl = Duration::from_secs(1000);
+        assert_eq!(refresh_delay(ttl, 0), ttl / 2);
+        assert_eq!(refresh_delay(ttl, u16::MAX), ttl * 9 / 10);
+        assert_eq!(refresh_delay(Duration::ZERO, u16::MAX), MIN_REFRESH_DELAY);
+    }
+
+    #[tokio::test]
+    async fn background_refresh_fetches_and_refetches_without_queries() {
+        let fetches = Arc::new(tokio::sync::Semaphore::new(0));
+        let counter = fetches.clone();
+        let app = axum::Router::new().route(
+            "/.well-known/odohconfigs",
+            axum::routing::get(move || {
+                counter.add_permits(1);
+                async {
+                    (
+                        [(axum::http::header::CACHE_CONTROL, "max-age=1")],
+                        synth_configs_bytes(),
+                    )
+                }
+            }),
+        );
+        let mut cache = OdohConfigCache::new("odoh.invalid".to_string(), build_https_client());
+        cache.configs_url = format!(
+            "http://{}/.well-known/odohconfigs",
+            crate::testutil::serve(app).await
+        );
+        Arc::new(cache).spawn_refresh(Duration::from_secs(1));
+
+        tokio::time::timeout(Duration::from_secs(5), fetches.acquire_many(2))
+            .await
+            .expect("no fetch and refetch within 5 s")
+            .unwrap()
+            .forget();
     }
 
     #[test]
