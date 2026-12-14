@@ -814,7 +814,7 @@ pub async fn handle_query(
     reply_socket: &Arc<UdpListener>,
     transport: Transport,
 ) -> crate::Result<()> {
-    let query = match DnsPacket::from_buffer(&mut buffer) {
+    let query = match DnsPacket::from_query_buffer(&mut buffer) {
         Ok(packet) => packet,
         Err(e) => {
             warn!("{} | PARSE ERROR | {}", src_addr, e);
