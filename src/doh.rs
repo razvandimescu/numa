@@ -130,17 +130,15 @@ async fn resolve_doh(
         }
     };
 
-    let query_for_error = query.clone();
-
-    match resolve_query(query, dns_bytes, src, ctx, Transport::Doh).await {
+    match resolve_query(&query, src, ctx, Transport::Doh).await {
         Ok((resp_buffer, _)) => {
             let min_ttl = extract_min_ttl(resp_buffer.filled());
             dns_response(resp_buffer.filled(), min_ttl)
         }
         Err(e) => {
             warn!("DoH: resolve error for {}: {}", src, e);
-            let mut resp = DnsPacket::response_from(&query_for_error, ResultCode::SERVFAIL);
-            crate::ctx::shape_response_for_client(&mut resp, &query_for_error, ctx.filter_aaaa);
+            let mut resp = DnsPacket::response_from(&query, ResultCode::SERVFAIL);
+            crate::ctx::shape_response_for_client(&mut resp, &query, ctx.filter_aaaa);
             serialize_response(&resp)
         }
     }

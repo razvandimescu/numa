@@ -222,9 +222,7 @@ pub async fn resolve_recursive(
     // answer, and the caller caches it only once it is validated.
     let mut resp = walk(qname, qtype, cache, root_hints, srtt, 0, 0, &budget).await?;
 
-    resp.header.id = original_query.header.id;
     resp.header.recursion_available = true;
-    resp.header.recursion_desired = original_query.header.recursion_desired;
     resp.questions = original_query.questions.clone();
     Ok(resp)
 }

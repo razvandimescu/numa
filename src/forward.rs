@@ -868,9 +868,9 @@ fn upstream_query(wire: &[u8], transport: UpstreamTransport) -> Vec<u8> {
 /// means an answer past what we could parse — that, like a failed or unusable
 /// retry, counts as a failed upstream and the caller's failover moves on.
 ///
-/// The client picked `wire`'s ID, so it is no secret: an off-path spoofer that
-/// learns our source port (SAD DNS, a local app probing `bind()`) would need
-/// no TXID guess. Upstream sees a fresh random ID; the client's is restored.
+/// Upstream sees a fresh random ID, not `wire`'s: an off-path spoofer that
+/// learns our source port (SAD DNS, a local app probing `bind()`) must still
+/// guess it. The reply gets `wire`'s ID back.
 pub async fn forward_query_raw(
     wire: &[u8],
     upstream: &Upstream,

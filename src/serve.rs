@@ -503,7 +503,7 @@ async fn udp_serve_loop(
             Err(e) => return Err(e.into()),
         };
         let pp = crate::pp2_udp::parse_if_trusted(&buffer.buf[..len], peer, udp_pp, ctx);
-        let Some((src_addr, dns_len, local_command)) = pp.apply(&mut buffer.buf, len, peer) else {
+        let Some((src_addr, _, local_command)) = pp.apply(&mut buffer.buf, len, peer) else {
             continue;
         };
         if !ctx.allow_from.admits(src_addr.ip(), local_command) {
@@ -520,7 +520,6 @@ async fn udp_serve_loop(
         tokio::spawn(async move {
             if let Err(e) = handle_query(
                 buffer,
-                dns_len,
                 src_addr,
                 peer,
                 local_dst,
