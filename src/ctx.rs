@@ -1969,7 +1969,7 @@ mod tests {
         let packet = DnsPacket::from_buffer(&mut BytePacketBuffer::from_bytes(&wire)).unwrap();
         let ctx = Arc::new(crate::testutil::test_ctx().await);
         let src = "127.0.0.1:1234".parse().unwrap();
-        let (reply, _) = resolve_query(packet, &wire, src, &ctx, Transport::Udp)
+        let (reply, _) = resolve_query(&packet, src, &ctx, Transport::Udp)
             .await
             .unwrap();
         Message::from_vec(reply.filled()).unwrap()
