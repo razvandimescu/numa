@@ -249,15 +249,7 @@ pub(crate) async fn handle_framed_dns_connection<S>(
             }
         };
 
-        match resolve_query(
-            query.clone(),
-            &buffer.buf[..msg_len],
-            remote_addr,
-            ctx,
-            transport,
-        )
-        .await
-        {
+        match resolve_query(&query, remote_addr, ctx, transport).await {
             Ok((resp_buffer, _)) => {
                 if write_framed(&mut stream, resp_buffer.filled())
                     .await

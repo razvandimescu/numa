@@ -101,8 +101,7 @@ pub struct ServerCtx {
 /// Callers are responsible for parsing the incoming buffer into a `DnsPacket`
 /// (and logging parse errors) before calling this function.
 pub async fn resolve_query(
-    query: DnsPacket,
-    raw_wire: &[u8],
+    query: &DnsPacket,
     src_addr: SocketAddr,
     ctx: &Arc<ServerCtx>,
     transport: Transport,
@@ -123,7 +122,7 @@ pub async fn resolve_query(
     //        -> blocklist -> cache -> forwarding -> recursive/upstream
     // Each lock is scoped to avoid holding MutexGuard across await points.
     let (mut response, path, dnssec, upstream_transport) =
-        resolve_with_cname_chase(&query, raw_wire, src_addr, &qname, qtype, ctx, &mut charge).await;
+        resolve_with_cname_chase(query, src_addr, &qname, qtype, ctx, &mut charge).await;
 
     // Runs after resolution cached the unfiltered answer (so the cache keeps
     // the true record), before shaping. UpstreamError carries no answers, so
@@ -152,7 +151,7 @@ pub async fn resolve_query(
     let filter_aaaa = ctx
         .client_policy
         .effective_filter_aaaa(src_addr.ip(), ctx.filter_aaaa);
-    shape_response_for_client(&mut response, &query, filter_aaaa);
+    shape_response_for_client(&mut response, query, filter_aaaa);
 
     let elapsed = start.elapsed();
 
@@ -174,7 +173,7 @@ pub async fn resolve_query(
     );
 
     let resp_buffer =
-        serialize_with_fallback(&mut response, &query, &qname, filter_aaaa, transport)?;
+        serialize_with_fallback(&mut response, query, &qname, filter_aaaa, transport)?;
 
     // Record stats and query log
     {
@@ -262,7 +261,6 @@ pub fn serialize_with_fallback(
 /// chains (loop, over `MAX_CNAME_DEPTH`) return SERVFAIL, never bare CNAME.
 async fn resolve_with_cname_chase(
     query: &DnsPacket,
-    raw_wire: &[u8],
     src_addr: SocketAddr,
     qname: &str,
     qtype: QueryType,
@@ -278,7 +276,7 @@ async fn resolve_with_cname_chase(
 
     let (mut resp, path, dnssec, mut ut) = match resolve_local(query, src_addr, qname, qtype, ctx) {
         Some((r, p, d)) => (r, p, d, None),
-        None => resolve_remote(query, raw_wire, src_addr, qname, qtype, ctx, charge).await,
+        None => resolve_remote(query, src_addr, qname, qtype, ctx, charge).await,
     };
     let mut current_qname = qname.to_string();
 
@@ -300,20 +298,7 @@ async fn resolve_with_cname_chase(
             match resolve_local(&sub_query, src_addr, &current_qname, qtype, ctx) {
                 Some((r, p, d)) => (r, p, d, None),
                 None => {
-                    let mut sub_buf = BytePacketBuffer::new();
-                    if sub_query.write(&mut sub_buf).is_err() {
-                        break;
-                    }
-                    resolve_remote(
-                        &sub_query,
-                        sub_buf.filled(),
-                        src_addr,
-                        &current_qname,
-                        qtype,
-                        ctx,
-                        charge,
-                    )
-                    .await
+                    resolve_remote(&sub_query, src_addr, &current_qname, qtype, ctx, charge).await
                 }
             };
 
@@ -500,7 +485,6 @@ fn resolve_proxy_tld(
 /// Remote resolution: cache → conditional forwarding → recursive/upstream.
 async fn resolve_remote(
     query: &DnsPacket,
-    raw_wire: &[u8],
     src_addr: SocketAddr,
     qname: &str,
     qtype: QueryType,
@@ -526,8 +510,6 @@ async fn resolve_remote(
             }
         }
         let mut resp = cached;
-        resp.header.id = query.header.id;
-        resp.header.recursion_desired = query.header.recursion_desired;
         resp.header.recursion_available = true;
         resp.questions = query.questions.clone();
         if cached_dnssec == DnssecStatus::Secure {
@@ -550,16 +532,9 @@ async fn resolve_remote(
             query,
             QueryPath::Forwarded,
             move || async move {
-                let (wire, transport) = forward_with_failover_raw(
-                    raw_wire,
-                    pool,
-                    &ctx.srtt,
-                    ctx.timeout,
-                    ctx.hedge_delay,
-                )
-                .await?;
+                let (resp, transport) = forward(ctx, pool, qname, qtype).await?;
                 *leader_answered_by = Some(transport);
-                cache_and_parse(ctx, qname, qtype, &wire)
+                Ok(resp)
             },
         )
         .await;
@@ -607,11 +582,9 @@ async fn resolve_remote(
         query,
         QueryPath::Upstream,
         move || async move {
-            let (wire, transport) =
-                forward_with_failover_raw(raw_wire, &pool, &ctx.srtt, ctx.timeout, ctx.hedge_delay)
-                    .await?;
+            let (resp, transport) = forward(ctx, &pool, qname, qtype).await?;
             *leader_answered_by = Some(transport);
-            cache_and_parse(ctx, qname, qtype, &wire)
+            Ok(resp)
         },
     )
     .await;
@@ -677,18 +650,30 @@ async fn resolve_recursive_validated(
     Ok((response, status))
 }
 
-fn cache_and_parse(
+/// The reply is cached for every client, so the query is numa's own: nothing
+/// one client put in its query may shape it.
+async fn forward(
     ctx: &ServerCtx,
+    pool: &UpstreamPool,
     qname: &str,
     qtype: QueryType,
-    resp_wire: &[u8],
-) -> crate::Result<DnsPacket> {
+) -> crate::Result<(DnsPacket, crate::stats::UpstreamTransport)> {
+    let mut query = BytePacketBuffer::new();
+    DnsPacket::query(0, qname, qtype).write(&mut query)?;
+    let (wire, transport) = forward_with_failover_raw(
+        query.filled(),
+        pool,
+        &ctx.srtt,
+        ctx.timeout,
+        ctx.hedge_delay,
+    )
+    .await?;
     ctx.cache
         .write()
         .unwrap()
-        .insert_wire(qname, qtype, resp_wire, DnssecStatus::Indeterminate);
-    let mut buf = BytePacketBuffer::from_bytes(resp_wire);
-    DnsPacket::from_buffer(&mut buf)
+        .insert_wire(qname, qtype, &wire, DnssecStatus::Indeterminate);
+    let resp = DnsPacket::from_buffer(&mut BytePacketBuffer::from_bytes(&wire))?;
+    Ok((resp, transport))
 }
 
 /// Resolves for numa's own connections. Skips the client stages (blocklist,
@@ -699,11 +684,8 @@ async fn resolve_internal(
     qtype: QueryType,
 ) -> crate::Result<DnsPacket> {
     let query = DnsPacket::query(0, qname, qtype);
-    let mut wire = BytePacketBuffer::new();
-    query.write(&mut wire)?;
     let (resp, ..) = resolve_remote(
         &query,
-        wire.filled(),
         SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
         qname,
         qtype,
@@ -752,65 +734,25 @@ pub async fn refresh_entry(ctx: &ServerCtx, qname: &str, qtype: QueryType) {
         );
         return;
     }
-    let query = DnsPacket::query(0, qname, qtype);
 
     // Forwarding rules must win here, mirroring `resolve_query` — otherwise
     // refresh re-resolves private zones through the default upstream and
     // poisons the cache with NXDOMAIN.
-    if let Some(pool) = crate::system_dns::match_forwarding_rule(qname, &ctx.forwarding_rules) {
-        let mut buf = BytePacketBuffer::new();
-        if query.write(&mut buf).is_ok() {
-            if let Ok((wire, _)) = forward_with_failover_raw(
-                buf.filled(),
-                pool,
-                &ctx.srtt,
-                ctx.timeout,
-                ctx.hedge_delay,
-            )
-            .await
-            {
-                ctx.cache.write().unwrap().insert_wire(
-                    qname,
-                    qtype,
-                    &wire,
-                    DnssecStatus::Indeterminate,
-                );
-            }
-        }
-        return;
-    }
-
-    if ctx.upstream_mode == UpstreamMode::Recursive {
-        // On failure the cached entry stays and keeps being served stale.
+    let rule = crate::system_dns::match_forwarding_rule(qname, &ctx.forwarding_rules);
+    // On failure the cached entry stays and keeps being served stale.
+    if rule.is_none() && ctx.upstream_mode == UpstreamMode::Recursive {
+        let query = DnsPacket::query(0, qname, qtype);
         let _ = resolve_recursive_validated(ctx, &query, qname, qtype).await;
     } else {
-        let mut buf = BytePacketBuffer::new();
-        if query.write(&mut buf).is_ok() {
-            let pool = ctx.upstream_pool.lock().unwrap().clone();
-            if let Ok((wire, _)) = forward_with_failover_raw(
-                buf.filled(),
-                &pool,
-                &ctx.srtt,
-                ctx.timeout,
-                ctx.hedge_delay,
-            )
-            .await
-            {
-                ctx.cache.write().unwrap().insert_wire(
-                    qname,
-                    qtype,
-                    &wire,
-                    DnssecStatus::Indeterminate,
-                );
-            }
-        }
+        let pool = rule
+            .cloned()
+            .unwrap_or_else(|| ctx.upstream_pool.lock().unwrap().clone());
+        let _ = forward(ctx, &pool, qname, qtype).await;
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn handle_query(
     mut buffer: BytePacketBuffer,
-    raw_len: usize,
     src_addr: SocketAddr,
     respond_to: SocketAddr,
     local_dst: Option<IpAddr>,
@@ -825,7 +767,7 @@ pub async fn handle_query(
             return Ok(());
         }
     };
-    match resolve_query(query, &buffer.buf[..raw_len], src_addr, ctx, transport).await {
+    match resolve_query(&query, src_addr, ctx, transport).await {
         // Refused over UDP stays silent: a reply is free reflection capacity
         // for a spoofed flood, and a legitimate client retries anyway.
         Ok((_, QueryPath::Refused)) => {}
@@ -880,6 +822,9 @@ pub(crate) fn shape_response_for_client(
     query: &DnsPacket,
     filter_aaaa: bool,
 ) {
+    response.header.id = query.header.id;
+    response.header.recursion_desired = query.header.recursion_desired;
+    response.header.checking_disabled = query.header.checking_disabled;
     let client_do = query.edns.as_ref().is_some_and(|e| e.do_bit);
 
     // RFC 6840 §5.8: AD answers a question only DO or AD asks. Forward modes
@@ -1035,10 +980,7 @@ where
 
     match disposition {
         Disposition::Follower(mut rx) => match rx.recv().await {
-            Ok(Some(mut resp)) => {
-                resp.header.id = query.header.id;
-                (resp, QueryPath::Coalesced, None)
-            }
+            Ok(Some(resp)) => (resp, QueryPath::Coalesced, None),
             _ => (
                 DnsPacket::response_from(query, ResultCode::SERVFAIL),
                 QueryPath::UpstreamError,
@@ -1610,12 +1552,9 @@ mod tests {
         ctx: &Arc<ServerCtx>,
         query: DnsPacket,
     ) -> (DnsPacket, QueryPath) {
-        let mut buf = BytePacketBuffer::new();
-        query.write(&mut buf).unwrap();
-        let raw = &buf.buf[..buf.pos];
         let src: SocketAddr = "127.0.0.1:1234".parse().unwrap();
 
-        let (resp_buf, path) = resolve_query(query, raw, src, ctx, Transport::Udp)
+        let (resp_buf, path) = resolve_query(&query, src, ctx, Transport::Udp)
             .await
             .unwrap();
 
@@ -2001,10 +1940,8 @@ mod tests {
         let ctx = Arc::new(ctx);
 
         let query = DnsPacket::query(0xBEEF, "home.lan", QueryType::TXT);
-        let mut buf = BytePacketBuffer::new();
-        query.write(&mut buf).unwrap();
         let src = "127.0.0.1:1234".parse().unwrap();
-        let (wire, _) = resolve_query(query, buf.filled(), src, &ctx, Transport::Tcp)
+        let (wire, _) = resolve_query(&query, src, &ctx, Transport::Tcp)
             .await
             .unwrap();
 
@@ -2066,10 +2003,8 @@ mod tests {
         let ctx = Arc::new(ctx);
 
         let query = DnsPacket::query(0xBEEF, "_sip._tcp.home.lan", QueryType::SRV);
-        let mut buf = BytePacketBuffer::new();
-        query.write(&mut buf).unwrap();
         let src = "127.0.0.1:1234".parse().unwrap();
-        let (wire, _) = resolve_query(query, buf.filled(), src, &ctx, Transport::Udp)
+        let (wire, _) = resolve_query(&query, src, &ctx, Transport::Udp)
             .await
             .unwrap();
 
@@ -2490,23 +2425,12 @@ mod tests {
             .insert("hints.test", QueryType::HTTPS, &pkt);
         let ctx = Arc::new(ctx);
 
-        // Build a query with EDNS DO bit set — can't use resolve_in_test
-        // because it constructs a plain query without EDNS.
         let mut query = DnsPacket::query(0xBEEF, "hints.test", QueryType::HTTPS);
         query.edns = Some(crate::packet::EdnsOpt {
             do_bit: true,
             ..Default::default()
         });
-        let mut buf = BytePacketBuffer::new();
-        query.write(&mut buf).unwrap();
-        let raw = &buf.buf[..buf.pos];
-        let src: SocketAddr = "127.0.0.1:1234".parse().unwrap();
-
-        let (resp_buf, _) = resolve_query(query, raw, src, &ctx, Transport::Udp)
-            .await
-            .unwrap();
-        let mut resp_parse_buf = BytePacketBuffer::from_bytes(resp_buf.filled());
-        let resp = DnsPacket::from_buffer(&mut resp_parse_buf).unwrap();
+        let (resp, _) = resolve_in_test_with_query(&ctx, query).await;
 
         match &resp.answers[0] {
             DnsRecord::UNKNOWN { data, .. } => {
@@ -2526,10 +2450,7 @@ mod tests {
         qtype: QueryType,
     ) -> (DnsPacket, QueryPath) {
         let query = DnsPacket::query(0xBEEF, domain, qtype);
-        let mut buf = BytePacketBuffer::new();
-        query.write(&mut buf).unwrap();
-        let raw = &buf.buf[..buf.pos];
-        let (resp_buf, path) = resolve_query(query, raw, src, ctx, Transport::Udp)
+        let (resp_buf, path) = resolve_query(&query, src, ctx, Transport::Udp)
             .await
             .unwrap();
         let mut resp_parse_buf = BytePacketBuffer::from_bytes(resp_buf.filled());
@@ -3662,6 +3583,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_upstream_query_does_not_depend_on_the_client() {
+        async fn ask(query: DnsPacket) -> (Vec<u8>, DnsPacket) {
+            let answer =
+                crate::testutil::a_record_response("same.test", Ipv4Addr::new(1, 2, 3, 4), 60);
+            let (addr, mut sent) = crate::testutil::recording_upstream(answer).await;
+            let ctx = crate::testutil::test_ctx().await;
+            *ctx.upstream_pool.lock().unwrap() =
+                UpstreamPool::new(vec![Upstream::Udp(addr)], vec![]);
+            let (reply, _) = resolve_in_test_with_query(&Arc::new(ctx), query).await;
+            (sent.recv().await.unwrap().split_off(2), reply)
+        }
+        let plain = DnsPacket::query(1, "same.test", QueryType::A);
+        let mut shaped = plain.clone();
+        shaped.header.id = 2;
+        shaped.header.recursion_desired = false;
+        shaped.header.checking_disabled = true;
+        shaped.edns = Some(crate::packet::EdnsOpt {
+            version: 1,
+            options: vec![0, 10, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8],
+            ..Default::default()
+        });
+
+        let (plain_sent, _) = ask(plain).await;
+        let (shaped_sent, reply) = ask(shaped).await;
+
+        assert_eq!(shaped_sent, plain_sent);
+        assert_eq!(reply.header.id, 2);
+        assert!(!reply.header.recursion_desired);
+        assert!(reply.header.checking_disabled);
+    }
+
+    #[tokio::test]
     async fn pipeline_truncated_response_mirrors_client_opt() {
         // RFC 6891 §6.1.1: the OPT-mirror invariant must hold even on the
         // TC-bit rebuild path, which throws the original (shaped) response
@@ -3772,7 +3725,6 @@ mod tests {
         for (sock, addr) in [(&sock_a, addr_a), (&sock_b, addr_b)] {
             handle_query(
                 BytePacketBuffer::from_bytes(&wire),
-                wire.len(),
                 client_addr,
                 client_addr,
                 None,
@@ -4388,7 +4340,6 @@ mod tests {
 
         handle_query(
             BytePacketBuffer::from_bytes(&wire),
-            wire.len(),
             client_addr,
             client_addr,
             None,
