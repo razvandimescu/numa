@@ -127,6 +127,10 @@ CONF
         "NXDOMAIN" \
         "$($DIG nope12345678.com A 2>&1 | grep status:)"
 
+    check "CHAOS class gets NOTIMP" \
+        "NOTIMP" \
+        "$($DIG CH TXT id.server 2>&1 | grep status:)"
+
     echo ""
     echo "=== Ad Blocking ==="
 

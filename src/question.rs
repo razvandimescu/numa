@@ -64,21 +64,28 @@ define_qtypes! {
     ANY    = 255, "ANY",
 }
 
+pub const CLASS_IN: u16 = 1;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DnsQuestion {
     pub name: String,
     pub qtype: QueryType,
+    pub qclass: u16,
 }
 
 impl DnsQuestion {
     pub fn new(name: String, qtype: QueryType) -> DnsQuestion {
-        DnsQuestion { name, qtype }
+        DnsQuestion {
+            name,
+            qtype,
+            qclass: CLASS_IN,
+        }
     }
 
     pub fn read(&mut self, buffer: &mut BytePacketBuffer) -> Result<()> {
         buffer.read_qname(&mut self.name)?;
         self.qtype = QueryType::from_num(buffer.read_u16()?);
-        let _ = buffer.read_u16()?; // class
+        self.qclass = buffer.read_u16()?;
 
         Ok(())
     }
@@ -86,7 +93,7 @@ impl DnsQuestion {
     pub fn write(&self, buffer: &mut BytePacketBuffer) -> Result<()> {
         buffer.write_qname_compressed(&self.name)?;
         buffer.write_u16(self.qtype.to_num())?;
-        buffer.write_u16(1)?;
+        buffer.write_u16(self.qclass)?;
 
         Ok(())
     }
