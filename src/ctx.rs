@@ -558,7 +558,12 @@ async fn resolve_remote(
             query,
             QueryPath::Recursive,
             move || async move {
-                let (resp, status) = resolve_recursive_validated(ctx, query, qname, qtype).await?;
+                let (resp, status) = resolve_recursive_validated(ctx, query, qname, qtype)
+                    .await
+                    .inspect_err(|_| {
+                        let servfail = DnsPacket::response_from(query, ResultCode::SERVFAIL);
+                        ctx.cache.write().unwrap().insert(qname, qtype, &servfail);
+                    })?;
                 *leader_dnssec = status;
                 Ok(resp)
             },
@@ -3007,6 +3012,35 @@ mod tests {
         let (resp, _) = resolve_in_test(&Arc::new(ctx), "chain", QueryType::A).await;
         let owners: Vec<&str> = resp.answers.iter().map(|r| r.domain()).collect();
         assert_eq!(owners, ["chain"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_recursive_resolution_is_cached_briefly() {
+        let _guard = crate::recursive::UDP_STATE_LOCK.lock().unwrap();
+        crate::recursive::reset_udp_state();
+        let refused = DnsPacket::response_from(
+            &DnsPacket::query(0, "lame", QueryType::A),
+            ResultCode::REFUSED,
+        );
+        let (lame, mut seen) = crate::testutil::recording_upstream(refused).await;
+        let mut ctx = crate::testutil::test_ctx().await;
+        ctx.upstream_mode = UpstreamMode::Recursive;
+        ctx.root_hints = vec![lame];
+        let ctx = Arc::new(ctx);
+
+        for _ in 0..2 {
+            let (resp, _) = resolve_in_test(&ctx, "lame", QueryType::A).await;
+            assert_eq!(resp.header.rescode, ResultCode::SERVFAIL);
+        }
+
+        let mut upstream_queries = 0;
+        while seen.try_recv().is_ok() {
+            upstream_queries += 1;
+        }
+        assert_eq!(
+            upstream_queries, 1,
+            "the second query must get the cached failure"
+        );
     }
 
     #[tokio::test]
