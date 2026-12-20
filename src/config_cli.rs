@@ -1,5 +1,5 @@
 use crate::config::{ConfigLoad, ServerConfig};
-use serde::Deserialize;
+use serde::{de::DeserializeOwned, Deserialize};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -208,7 +208,7 @@ fn probe_addr(server: &ServerConfig) -> SocketAddr {
 /// `Json` bodies make read-to-EOF safe, with the read timeout shrinking
 /// toward a fixed deadline so a dribbling port squatter cannot hold us past
 /// `DAEMON_TIMEOUT`.
-fn query_daemon_config_path(server: &ServerConfig) -> Result<StatsConfigPath, String> {
+fn daemon_get<T: DeserializeOwned>(server: &ServerConfig, path: &str) -> Result<T, String> {
     let addr = probe_addr(server);
     let deadline = Instant::now() + DAEMON_TIMEOUT;
     let mut stream = TcpStream::connect_timeout(&addr, DAEMON_TIMEOUT)
@@ -217,7 +217,7 @@ fn query_daemon_config_path(server: &ServerConfig) -> Result<StatsConfigPath, St
         .set_write_timeout(Some(DAEMON_TIMEOUT))
         .and_then(|()| {
             let request =
-                format!("GET /stats HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+                format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
             stream.write_all(request.as_bytes())
         })
         .map_err(|error| format!("daemon probe failed: {error}"))?;
@@ -236,10 +236,27 @@ fn query_daemon_config_path(server: &ServerConfig) -> Result<StatsConfigPath, St
             Err(error) => return Err(format!("daemon probe failed: {error}")),
         }
     }
-    parse_stats_response(&response)
+    parse_response(&response)
 }
 
-fn parse_stats_response(response: &[u8]) -> Result<StatsConfigPath, String> {
+fn query_daemon_config_path(server: &ServerConfig) -> Result<StatsConfigPath, String> {
+    let stats: StatsConfigPath = daemon_get(server, "/stats")?;
+    if stats.config_path.is_empty() {
+        return Err("daemon returned an empty config path".to_string());
+    }
+    Ok(stats)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn daemon_version(server: &ServerConfig) -> Result<String, String> {
+    #[derive(Deserialize)]
+    struct Health {
+        version: String,
+    }
+    daemon_get::<Health>(server, "/health").map(|health| health.version)
+}
+
+fn parse_response<T: DeserializeOwned>(response: &[u8]) -> Result<T, String> {
     let unexpected = || "unexpected daemon response".to_string();
     let text = std::str::from_utf8(response).map_err(|_| unexpected())?;
     let (head, body) = text.split_once("\r\n\r\n").ok_or_else(unexpected)?;
@@ -247,11 +264,7 @@ fn parse_stats_response(response: &[u8]) -> Result<StatsConfigPath, String> {
     if status != "200" {
         return Err(format!("daemon returned HTTP {status}"));
     }
-    let stats: StatsConfigPath = serde_json::from_str(body).map_err(|_| unexpected())?;
-    if stats.config_path.is_empty() {
-        return Err("daemon returned an empty config path".to_string());
-    }
-    Ok(stats)
+    serde_json::from_str(body).map_err(|_| unexpected())
 }
 
 fn ensure_writable(path: &Path) -> Result<(), String> {

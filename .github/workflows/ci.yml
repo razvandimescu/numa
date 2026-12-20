@@ -133,13 +133,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: build
         run: cargo build --release
+        env:
+          NUMA_BUILD_VERSION: 0.0.1
       - name: bind 127.0.0.1 if the runner's resolver holds 127.0.0.100:53
         run: |
           if ss -Hlnu 'src 127.0.0.100 and sport = :53' | grep .; then
             sudo mkdir -p /var/lib/numa
             printf '[server]\nbind_addr = "127.0.0.1:53"\n' | sudo tee /var/lib/numa/numa.toml
           fi
-      - name: install / verify / re-install / uninstall
+      - name: install / verify / re-install / update / uninstall
         run: |
           sudo ./target/release/numa install
           sleep 2
@@ -151,6 +153,23 @@ jobs:
           sudo ./target/release/numa install
           sleep 2
           curl -sf http://127.0.0.1:5380/health
+
+          sudo install ./target/release/numa /usr/local/bin/numa
+          sudo /usr/local/bin/numa install
+          sleep 2
+          sudo install ./target/release/numa /usr/local/bin/numa-0.0.1
+          sudo mkdir -p /run/systemd/system/numa.service.d
+          printf '[Service]\nExecStart=\nExecStart=/usr/local/bin/numa-0.0.1\n' \
+            | sudo tee /run/systemd/system/numa.service.d/only-0.0.1.conf
+          sudo systemctl daemon-reload
+          sudo /usr/local/bin/numa update 2>&1 | tee /dev/stderr | grep -q 'numa 0.0.1 was restored'
+          curl -sf http://127.0.0.1:5380/health | grep '"version":"0.0.1"'
+          sudo rm -r /run/systemd/system/numa.service.d
+          sudo systemctl daemon-reload
+          sudo /usr/local/bin/numa update
+          curl -sf http://127.0.0.1:5380/health | grep -v '"version":"0.0.1"'
+          dig @127.0.0.1 example.com +short +timeout=5 | grep -q '.'
+
           sudo ./target/release/numa uninstall
           sleep 1
           ! curl -sf http://127.0.0.1:5380/health 2>/dev/null

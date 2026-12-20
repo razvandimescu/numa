@@ -218,10 +218,12 @@ impl HealthResponse {
 /// for our use case (the iOS app uses the fingerprint only for display
 /// and to detect rotation).
 fn compute_ca_fingerprint(ca_path: &Path) -> Option<String> {
-    let pem = std::fs::read(ca_path).ok()?;
-    let hash = digest(&SHA256, &pem);
-    let hex: String = hash.as_ref().iter().map(|b| format!("{:02x}", b)).collect();
-    Some(hex)
+    Some(sha256_hex(&std::fs::read(ca_path).ok()?))
+}
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    let hash = digest(&SHA256, bytes);
+    hash.as_ref().iter().map(|b| format!("{:02x}", b)).collect()
 }
 
 #[cfg(test)]
