@@ -433,28 +433,16 @@ async fn walk(
             resolve_ns_addrs_from_glue(&response, &ns_names, &server_zone, cache);
 
         if new_ns_addrs.is_empty() && referral_depth < MAX_REFERRAL_DEPTH {
-            'names: for ns_name in ns_names.iter().take(MAX_NS_FETCH) {
-                debug!("recursive: resolving glue-less NS {}", ns_name);
-                for qt in [QueryType::A, QueryType::AAAA] {
-                    if let Ok(ns_resp) = resolve_iterative(
-                        ns_name,
-                        qt,
-                        cache,
-                        root_hints,
-                        srtt,
-                        referral_depth + 1,
-                        cname_depth,
-                        budget,
-                    )
-                    .await
-                    {
-                        new_ns_addrs.extend(ns_resp.answers.iter().filter_map(record_to_addr));
-                    }
-                    if !new_ns_addrs.is_empty() {
-                        break 'names;
-                    }
-                }
-            }
+            new_ns_addrs = resolve_glueless_ns(
+                &ns_names,
+                cache,
+                root_hints,
+                srtt,
+                referral_depth + 1,
+                cname_depth,
+                budget,
+            )
+            .await;
         }
 
         if new_ns_addrs.is_empty() {
@@ -467,6 +455,40 @@ async fn walk(
     }
 
     Err(format!("recursive resolution exhausted for {}", qname).into())
+}
+
+async fn resolve_glueless_ns(
+    ns_names: &[String],
+    cache: &RwLock<DnsCache>,
+    root_hints: &[SocketAddr],
+    srtt: &RwLock<SrttCache>,
+    referral_depth: u8,
+    cname_depth: u8,
+    budget: &AtomicUsize,
+) -> Vec<SocketAddr> {
+    for ns_name in ns_names.iter().take(MAX_NS_FETCH) {
+        debug!("recursive: resolving glue-less NS {}", ns_name);
+        for qt in [QueryType::A, QueryType::AAAA] {
+            if let Ok(ns_resp) = resolve_iterative(
+                ns_name,
+                qt,
+                cache,
+                root_hints,
+                srtt,
+                referral_depth,
+                cname_depth,
+                budget,
+            )
+            .await
+            {
+                let addrs: Vec<_> = ns_resp.answers.iter().filter_map(record_to_addr).collect();
+                if !addrs.is_empty() {
+                    return addrs;
+                }
+            }
+        }
+    }
+    Vec::new()
 }
 
 /// Find the closest cached NS zone and its resolved addresses.
