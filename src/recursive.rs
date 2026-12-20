@@ -269,14 +269,19 @@ pub(crate) fn resolve_iterative<'a>(
 /// which must replace a record that has since been removed.
 pub(crate) fn is_cacheable(response: &DnsPacket) -> bool {
     !response.answers.is_empty()
-        || matches!(
-            response.header.rescode,
-            ResultCode::NXDOMAIN | ResultCode::REFUSED
-        )
+        || response.header.rescode == ResultCode::NXDOMAIN
         || response
             .authorities
             .iter()
             .any(|r| matches!(r, DnsRecord::SOA { .. }))
+}
+
+/// RFC 1034 §5.3.3: drop a server that fails the query and ask the next one.
+fn is_server_failure(rcode: ResultCode) -> bool {
+    matches!(
+        rcode,
+        ResultCode::SERVFAIL | ResultCode::NOTIMP | ResultCode::REFUSED
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -308,6 +313,14 @@ async fn walk(
 
         let response =
             match send_query_hedged(q_name, q_type, &ns_addrs[ns_idx..], srtt, budget).await {
+                Ok(r) if is_server_failure(r.header.rescode) => {
+                    debug!(
+                        "recursive: {:?} for zone {}",
+                        r.header.rescode, current_zone
+                    );
+                    ns_idx += 1;
+                    continue;
+                }
                 Ok(r) => r,
                 Err(e) => {
                     debug!("recursive: NS query failed: {}", e);
@@ -402,9 +415,7 @@ async fn walk(
             return Ok(response);
         }
 
-        if response.header.rescode == ResultCode::NXDOMAIN
-            || response.header.rescode == ResultCode::REFUSED
-        {
+        if response.header.rescode == ResultCode::NXDOMAIN {
             return Ok(response);
         }
 
@@ -1702,6 +1713,52 @@ mod tests {
             !resp.header.authed_data,
             "only our own validation may set AD"
         );
+    }
+
+    #[tokio::test]
+    async fn a_failing_nameserver_hands_the_query_to_the_next_one() {
+        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        reset_udp_state();
+        let good = spawn_udp_dns_server(|query| {
+            let mut resp = DnsPacket::response_from(query, ResultCode::NOERROR);
+            resp.answers.push(DnsRecord::A {
+                domain: "host".into(),
+                addr: Ipv4Addr::new(10, 0, 0, 7),
+                ttl: 300,
+            });
+            resp
+        })
+        .await;
+        for rcode in [
+            ResultCode::REFUSED,
+            ResultCode::SERVFAIL,
+            ResultCode::NOTIMP,
+        ] {
+            let lame =
+                spawn_udp_dns_server(move |query| DnsPacket::response_from(query, rcode)).await;
+            let srtt = RwLock::new(SrttCache::new(true));
+            srtt.write()
+                .unwrap()
+                .record_rtt(lame.ip(), UpstreamTransport::Udp, 1);
+            let cache = RwLock::new(DnsCache::new(100, 60, 86400));
+            let query = DnsPacket::query(0x79, "host", QueryType::A);
+
+            let resp =
+                resolve_recursive("host", QueryType::A, &cache, &query, &[lame, good], &srtt)
+                    .await
+                    .unwrap();
+            assert!(
+                !resp.answers.is_empty(),
+                "{rcode:?} from one nameserver must not end the walk"
+            );
+
+            let alone =
+                resolve_recursive("host", QueryType::A, &cache, &query, &[lame], &srtt).await;
+            assert!(
+                alone.is_err(),
+                "{rcode:?} from every nameserver is a resolution failure, got {alone:?}"
+            );
+        }
     }
 
     #[tokio::test]
