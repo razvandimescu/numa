@@ -164,6 +164,7 @@ jobs:
           sudo systemctl daemon-reload
           sudo /usr/local/bin/numa update 2>&1 | tee /dev/stderr | grep -q 'numa 0.0.1 was restored'
           curl -sf http://127.0.0.1:5380/health | grep '"version":"0.0.1"'
+          /usr/local/bin/numa --version 2>&1 | grep -qx 'numa 0.0.1'
           sudo rm -r /run/systemd/system/numa.service.d
           sudo systemctl daemon-reload
           sudo /usr/local/bin/numa update

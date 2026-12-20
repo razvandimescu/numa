@@ -5,7 +5,7 @@ use std::{path::Path, process::Command, time::Duration};
 
 const NOT_OURS: &str = "numa update only replaces /usr/local/bin/numa, when `numa install` set it up as the systemd service.
 
-  Update numa the way you installed it (brew upgrade, cargo install numa, your package manager or a new Docker image). If it runs as a service, then run: sudo \"$(command -v numa)\" install";
+  Update numa the way you installed it (rerun install.sh, brew upgrade, cargo install numa, your package manager or a new Docker image). If it runs as a service, then run: sudo \"$(command -v numa)\" install";
 const RELEASES: &str = "https://github.com/razvandimescu/numa/releases";
 const MAX_DOWNLOAD: usize = 64 << 20;
 
@@ -45,7 +45,7 @@ pub async fn run() -> crate::Result<()> {
     let old = exe.with_extension("old");
     let swapped = unpack(&archive, &stage).and_then(|()| {
         eprintln!(
-            "  Restarting the service, up to a minute (the old binary is kept as {})",
+            "  Restarting the service, this can take a few minutes (the old binary is kept as {})",
             old.display()
         );
         ignore_interrupts();
