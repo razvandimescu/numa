@@ -796,7 +796,7 @@ async fn tcp_with_srtt(
     srtt: &RwLock<SrttCache>,
     start: Instant,
 ) -> crate::Result<DnsPacket> {
-    match crate::forward::forward_tcp(query, server, TCP_TIMEOUT).await {
+    match crate::forward::forward_tcp(query, dial_addr(server), TCP_TIMEOUT).await {
         Ok(resp) => {
             srtt.write().unwrap().record_rtt(
                 server.ip(),
@@ -972,7 +972,7 @@ async fn query_server(
         return tcp_with_srtt(&query, server, srtt, start).await;
     }
 
-    match forward_udp(&query, server, NS_QUERY_TIMEOUT).await {
+    match forward_udp(&query, dial_addr(server), NS_QUERY_TIMEOUT).await {
         Ok(resp) if resp.header.truncated_message => {
             debug!("send_query: truncated from {}, retrying TCP", server);
             charge_query(budget)?;
@@ -1095,6 +1095,25 @@ pub fn parse_root_hints(hints: &[String]) -> Vec<SocketAddr> {
 /// to reach a mock nameserver, must hold this lock under `cargo test` parallelism.
 #[cfg(test)]
 pub(crate) static UDP_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+static MOCK_ROUTES: std::sync::Mutex<std::collections::BTreeMap<SocketAddr, SocketAddr>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+fn dial_addr(server: SocketAddr) -> SocketAddr {
+    MOCK_ROUTES
+        .lock()
+        .unwrap()
+        .get(&server)
+        .copied()
+        .unwrap_or(server)
+}
+
+#[cfg(not(test))]
+fn dial_addr(server: SocketAddr) -> SocketAddr {
+    server
+}
 
 #[cfg(test)]
 mod tests {
@@ -1759,6 +1778,137 @@ mod tests {
                 "{rcode:?} from every nameserver is a resolution failure, got {alone:?}"
             );
         }
+    }
+
+    fn mock_ip(last_octet: u8) -> Ipv4Addr {
+        Ipv4Addr::new(198, 51, 100, last_octet)
+    }
+
+    /// A mock nameserver the walk reaches at `198.51.100.<last_octet>:53`,
+    /// the way it reaches a real one from a referral or a cached NS address.
+    async fn spawn_mock_ns(
+        last_octet: u8,
+        handler: impl Fn(&DnsPacket) -> DnsPacket + Send + Sync + 'static,
+    ) -> SocketAddr {
+        let public = dns_addr(mock_ip(last_octet));
+        let local = spawn_udp_dns_server(handler).await;
+        MOCK_ROUTES.lock().unwrap().insert(public, local);
+        public
+    }
+
+    fn referral(query: &DnsPacket, zone: &str, ns: &[(&str, Option<Ipv4Addr>)]) -> DnsPacket {
+        let mut resp = DnsPacket::response_from(query, ResultCode::NOERROR);
+        for &(host, glue) in ns {
+            resp.authorities.push(DnsRecord::NS {
+                domain: zone.into(),
+                host: host.into(),
+                ttl: 300,
+            });
+            if let Some(addr) = glue {
+                resp.resources
+                    .push(crate::testutil::a_record(host, addr, 300));
+            }
+        }
+        resp
+    }
+
+    /// `zone.test` is delegated without glue to `ns.lame.example`, which
+    /// refuses and then to `ns.good.example`. Returns the root's address.
+    async fn lame_first_glueless_delegation() -> SocketAddr {
+        spawn_mock_ns(10, |q| DnsPacket::response_from(q, ResultCode::REFUSED)).await;
+        spawn_mock_ns(11, |q| {
+            let mut resp = DnsPacket::response_from(q, ResultCode::NOERROR);
+            resp.answers.push(crate::testutil::a_record(
+                "www.zone.test",
+                Ipv4Addr::new(10, 0, 0, 7),
+                300,
+            ));
+            resp
+        })
+        .await;
+        spawn_mock_ns(2, |q| {
+            let mut resp = DnsPacket::response_from(q, ResultCode::NOERROR);
+            let question = &q.questions[0];
+            let last_octet = match question.name.as_str() {
+                "ns.lame.example" => 10,
+                "ns.good.example" => 11,
+                _ => return resp,
+            };
+            if question.qtype == QueryType::A {
+                resp.answers.push(crate::testutil::a_record(
+                    &question.name,
+                    mock_ip(last_octet),
+                    300,
+                ));
+            }
+            resp
+        })
+        .await;
+        spawn_mock_ns(3, |q| {
+            referral(
+                q,
+                "zone.test",
+                &[("ns.lame.example", None), ("ns.good.example", None)],
+            )
+        })
+        .await;
+        spawn_mock_ns(1, |q| match q.questions[0].name.ends_with("example") {
+            true => referral(q, "example", &[("ns.example", Some(mock_ip(2)))]),
+            false => referral(q, "test", &[("ns.test", Some(mock_ip(3)))]),
+        })
+        .await
+    }
+
+    async fn assert_resolves_www_zone_test(cache: &RwLock<DnsCache>, root: SocketAddr) {
+        let srtt = RwLock::new(SrttCache::new(true));
+        let query = DnsPacket::query(0x7b, "www.zone.test", QueryType::A);
+        let resp =
+            resolve_recursive("www.zone.test", QueryType::A, cache, &query, &[root], &srtt).await;
+        assert!(
+            matches!(&resp, Ok(r) if !r.answers.is_empty()),
+            "the walk must reach ns.good.example, got {resp:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lame_glueless_nameserver_from_a_referral_hands_over_to_the_next_ns_name() {
+        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        reset_udp_state();
+        let root = lame_first_glueless_delegation().await;
+        let cache = RwLock::new(DnsCache::new(100, 60, 86400));
+
+        assert_resolves_www_zone_test(&cache, root).await;
+    }
+
+    #[tokio::test]
+    async fn a_lame_glueless_nameserver_from_the_cache_hands_over_to_the_next_ns_name() {
+        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        reset_udp_state();
+        let root = lame_first_glueless_delegation().await;
+        let cache = RwLock::new(DnsCache::new(100, 60, 86400));
+        {
+            let mut c = cache.write().unwrap();
+            let ns = |host: &str| DnsRecord::NS {
+                domain: "zone.test".into(),
+                host: host.into(),
+                ttl: 300,
+            };
+            c.insert(
+                "zone.test",
+                QueryType::NS,
+                &crate::testutil::noerror_response(vec![
+                    ns("ns.lame.example"),
+                    ns("ns.good.example"),
+                ]),
+            );
+            c.insert(
+                "ns.lame.example",
+                QueryType::A,
+                &crate::testutil::a_record_response("ns.lame.example", mock_ip(10), 300),
+            );
+        }
+
+        assert_resolves_www_zone_test(&cache, root).await;
     }
 
     #[tokio::test]
