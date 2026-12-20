@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, RwLock};
@@ -295,13 +295,27 @@ async fn walk(
     cname_depth: u8,
     budget: &AtomicUsize,
 ) -> crate::Result<DnsPacket> {
-    let (mut current_zone, mut ns_addrs) = find_closest_ns(qname, qtype, cache, root_hints);
+    let (mut current_zone, mut ns_addrs, mut unresolved) =
+        find_closest_ns(qname, qtype, cache, root_hints);
     srtt.read().unwrap().sort_by_udp_rtt(&mut ns_addrs);
     let mut ns_idx = 0;
 
     for _ in 0..MAX_REFERRAL_DEPTH {
         if ns_idx >= ns_addrs.len() {
-            return Err("no nameserver available".into());
+            let next = resolve_next_glueless_ns(
+                &mut unresolved,
+                cache,
+                root_hints,
+                srtt,
+                referral_depth + 1,
+                cname_depth,
+                budget,
+            )
+            .await;
+            if next.is_empty() {
+                return Err("no nameserver available".into());
+            }
+            ns_addrs.extend(next);
         }
 
         let (q_name, q_type) = minimize_query(qname, qtype, &current_zone);
@@ -440,36 +454,21 @@ async fn walk(
             cache_ns_delegation(&mut cache_w, &current_zone, &response);
             cache_ds_from_authority(&mut cache_w, &response, &server_zone);
         }
-        let mut new_ns_addrs =
-            resolve_ns_addrs_from_glue(&response, &ns_names, &server_zone, cache);
-
-        if new_ns_addrs.is_empty() && referral_depth < MAX_REFERRAL_DEPTH {
-            new_ns_addrs = resolve_glueless_ns(
-                &ns_names,
-                cache,
-                root_hints,
-                srtt,
-                referral_depth + 1,
-                cname_depth,
-                budget,
-            )
-            .await;
-        }
-
-        if new_ns_addrs.is_empty() {
-            return Err(format!("could not resolve any NS for {}", qname).into());
-        }
-
-        srtt.read().unwrap().sort_by_udp_rtt(&mut new_ns_addrs);
-        ns_addrs = new_ns_addrs;
+        ns_addrs = resolve_ns_addrs_from_glue(&response, &ns_names, &server_zone, cache);
+        srtt.read().unwrap().sort_by_udp_rtt(&mut ns_addrs);
+        unresolved = if ns_addrs.is_empty() {
+            ns_names.into_iter().take(MAX_NS_FETCH).collect()
+        } else {
+            VecDeque::new()
+        };
         ns_idx = 0;
     }
 
     Err(format!("recursive resolution exhausted for {}", qname).into())
 }
 
-async fn resolve_glueless_ns(
-    ns_names: &[String],
+async fn resolve_next_glueless_ns(
+    unresolved: &mut VecDeque<String>,
     cache: &RwLock<DnsCache>,
     root_hints: &[SocketAddr],
     srtt: &RwLock<SrttCache>,
@@ -477,11 +476,11 @@ async fn resolve_glueless_ns(
     cname_depth: u8,
     budget: &AtomicUsize,
 ) -> Vec<SocketAddr> {
-    for ns_name in ns_names.iter().take(MAX_NS_FETCH) {
+    while let Some(ns_name) = unresolved.pop_front() {
         debug!("recursive: resolving glue-less NS {}", ns_name);
         for qt in [QueryType::A, QueryType::AAAA] {
             if let Ok(ns_resp) = resolve_iterative(
-                ns_name,
+                &ns_name,
                 qt,
                 cache,
                 root_hints,
@@ -503,13 +502,14 @@ async fn resolve_glueless_ns(
 }
 
 /// Find the closest cached NS zone and its resolved addresses.
-/// Returns (zone_name, ns_addresses). Falls back to (".", root_hints).
+/// Returns (zone_name, ns_addresses, ns_names_without_a_cached_address).
+/// Falls back to (".", root_hints, none).
 fn find_closest_ns(
     qname: &str,
     qtype: QueryType,
     cache: &RwLock<DnsCache>,
     root_hints: &[SocketAddr],
-) -> (String, Vec<SocketAddr>) {
+) -> (String, Vec<SocketAddr>, VecDeque<String>) {
     let guard = cache.read().unwrap();
 
     // A DS RRset lives on the parent side of the zone cut (RFC 4035 §3.1.4.1);
@@ -521,6 +521,7 @@ fn find_closest_ns(
     for zone in zones.into_iter().rev() {
         if let Some(cached) = guard.lookup(zone, QueryType::NS) {
             let mut addrs = Vec::new();
+            let mut unresolved = VecDeque::new();
             let ns_records = if cached
                 .answers
                 .iter()
@@ -532,16 +533,21 @@ fn find_closest_ns(
             };
             for ns_rec in ns_records {
                 if let DnsRecord::NS { host, .. } = ns_rec {
+                    let found = addrs.len();
                     for qt in [QueryType::A, QueryType::AAAA] {
                         if let Some(resp) = guard.lookup(host, qt) {
                             addrs.extend(resp.answers.iter().filter_map(record_to_addr));
                         }
                     }
+                    if addrs.len() == found {
+                        unresolved.push_back(host.clone());
+                    }
                 }
             }
             if !addrs.is_empty() {
                 debug!("recursive: starting from cached NS for zone '{}'", zone);
-                return (zone.to_string(), addrs);
+                unresolved.truncate(MAX_NS_FETCH);
+                return (zone.to_string(), addrs, unresolved);
             }
         }
     }
@@ -551,7 +557,7 @@ fn find_closest_ns(
         "recursive: starting from root hints ({} servers)",
         root_hints.len()
     );
-    (".".to_string(), root_hints.to_vec())
+    (".".to_string(), root_hints.to_vec(), VecDeque::new())
 }
 
 /// Extract NS hostnames from any record section (answers or authorities).
@@ -1470,7 +1476,7 @@ mod tests {
             dns_addr(Ipv4Addr::new(198, 41, 0, 4)),
             dns_addr(Ipv4Addr::new(199, 9, 14, 201)),
         ];
-        let (zone, addrs) = find_closest_ns("example.com", QueryType::A, &cache, &hints);
+        let (zone, addrs, _) = find_closest_ns("example.com", QueryType::A, &cache, &hints);
         assert_eq!(zone, ".");
         assert_eq!(addrs, hints);
     }
@@ -1512,7 +1518,7 @@ mod tests {
         }
 
         // find_closest_ns should find "com" zone from authority NS records
-        let (zone, addrs) = find_closest_ns("www.example.com", QueryType::A, &cache, &hints);
+        let (zone, addrs, _) = find_closest_ns("www.example.com", QueryType::A, &cache, &hints);
         assert_eq!(zone, "com");
         assert_eq!(addrs, vec![dns_addr(Ipv4Addr::new(192, 5, 6, 30))]);
     }
