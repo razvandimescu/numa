@@ -1862,10 +1862,7 @@ mod tests {
     }
 
     fn mk_signer(flags: u16) -> TestSigner {
-        let rng = SystemRandom::new();
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
-        let key =
-            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref()).unwrap();
+        let key = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
         let pubkey = key.public_key().as_ref()[1..].to_vec();
         TestSigner { key, pubkey, flags }
     }
@@ -2645,9 +2642,7 @@ mod tests {
     fn ecdsa_p384_signature_verifies() {
         use aws_lc_rs::signature::ECDSA_P384_SHA384_FIXED_SIGNING;
         let rng = SystemRandom::new();
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, &rng).unwrap();
-        let key =
-            EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, pkcs8.as_ref()).unwrap();
+        let key = EcdsaKeyPair::generate(&ECDSA_P384_SHA384_FIXED_SIGNING).unwrap();
         let dnskey = &key.public_key().as_ref()[1..];
         let sig = key.sign(&rng, b"signed data").unwrap();
 

@@ -131,7 +131,6 @@ const DOMAINS: &[&str] = &[
 const ROUNDS: usize = 10;
 
 fn main() {
-    // reqwest's client builder needs a provider installed, even on plain HTTP.
     let _ = numa::tls::crypto_provider().install_default();
 
     let arg = |flag: &str| std::env::args().any(|a| a == flag);
@@ -1030,14 +1029,10 @@ fn build_insecure_tls_config() -> std::sync::Arc<rustls::ClientConfig> {
         }
     }
     std::sync::Arc::new(
-        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-            numa::tls::crypto_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .dangerous()
-        .with_custom_certificate_verifier(std::sync::Arc::new(NoVerify))
-        .with_no_client_auth(),
+        numa::tls::client_builder()
+            .dangerous()
+            .with_custom_certificate_verifier(std::sync::Arc::new(NoVerify))
+            .with_no_client_auth(),
     )
 }
 

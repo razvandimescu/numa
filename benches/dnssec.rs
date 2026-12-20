@@ -130,8 +130,7 @@ fn bench_verify_signature(c: &mut Criterion) {
     let rsa_key = real_rsa_key();
     let rsa_sig = unhex(RSA_SIG_HEX);
 
-    let ec_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
-    let ec = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, ec_pkcs8.as_ref()).unwrap();
+    let ec = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
     let ecdsa_key = ec.public_key().as_ref()[1..].to_vec();
     let ecdsa_sig = ec.sign(&rng, &data).unwrap().as_ref().to_vec();
 

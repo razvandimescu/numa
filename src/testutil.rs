@@ -351,13 +351,10 @@ pub fn self_signed_tls() -> (rustls::ServerConfig, CertificateDer<'static>) {
     let cert_der = CertificateDer::from(cert.der().to_vec());
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
 
-    let server_config =
-        rustls::ServerConfig::builder_with_provider(Arc::new(crate::tls::crypto_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert_der.clone()], key_der)
-            .unwrap();
+    let server_config = crate::tls::server_builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der.clone()], key_der)
+        .unwrap();
     (server_config, cert_der)
 }
 
@@ -368,12 +365,9 @@ pub fn tls_client(
 ) -> Arc<rustls::ClientConfig> {
     let mut root_store = rustls::RootCertStore::empty();
     root_store.add(cert_der.clone()).unwrap();
-    let mut config =
-        rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls::crypto_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
+    let mut config = crate::tls::client_builder()
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
     config.alpn_protocols = alpn;
     Arc::new(config)
 }
