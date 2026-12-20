@@ -302,6 +302,8 @@ async fn walk(
 
     for _ in 0..MAX_REFERRAL_DEPTH {
         if ns_idx >= ns_addrs.len() {
+            unresolved.retain(|ns| !zone_in_bailiwick(ns, &current_zone));
+            unresolved.truncate(MAX_NS_FETCH);
             let next = resolve_next_glueless_ns(
                 &mut unresolved,
                 cache,
@@ -327,14 +329,6 @@ async fn walk(
 
         let response =
             match send_query_hedged(q_name, q_type, &ns_addrs[ns_idx..], srtt, budget).await {
-                Ok(r) if is_server_failure(r.header.rescode) => {
-                    debug!(
-                        "recursive: {:?} for zone {}",
-                        r.header.rescode, current_zone
-                    );
-                    ns_idx += 1;
-                    continue;
-                }
                 Ok(r) => r,
                 Err(e) => {
                     debug!("recursive: NS query failed: {}", e);
@@ -373,10 +367,12 @@ async fn walk(
             if all_ns.is_empty() {
                 all_ns = extract_ns_names(&response);
             }
-            let mut new_addrs = resolve_ns_addrs_from_glue(&response, &all_ns, &server_zone, cache);
+            let (mut new_addrs, new_unresolved) =
+                resolve_ns_addrs_from_glue(&response, &all_ns, &server_zone, cache);
             if !new_addrs.is_empty() {
                 srtt.read().unwrap().sort_by_udp_rtt(&mut new_addrs);
                 ns_addrs = new_addrs;
+                unresolved = new_unresolved;
                 ns_idx = 0;
                 continue;
             }
@@ -454,13 +450,9 @@ async fn walk(
             cache_ns_delegation(&mut cache_w, &current_zone, &response);
             cache_ds_from_authority(&mut cache_w, &response, &server_zone);
         }
-        ns_addrs = resolve_ns_addrs_from_glue(&response, &ns_names, &server_zone, cache);
+        (ns_addrs, unresolved) =
+            resolve_ns_addrs_from_glue(&response, &ns_names, &server_zone, cache);
         srtt.read().unwrap().sort_by_udp_rtt(&mut ns_addrs);
-        unresolved = if ns_addrs.is_empty() {
-            ns_names.into_iter().take(MAX_NS_FETCH).collect()
-        } else {
-            VecDeque::new()
-        };
         ns_idx = 0;
     }
 
@@ -476,7 +468,10 @@ async fn resolve_next_glueless_ns(
     cname_depth: u8,
     budget: &AtomicUsize,
 ) -> Vec<SocketAddr> {
-    while let Some(ns_name) = unresolved.pop_front() {
+    while budget.load(Ordering::Relaxed) < MAX_TOTAL_QUERIES {
+        let Some(ns_name) = unresolved.pop_front() else {
+            break;
+        };
         debug!("recursive: resolving glue-less NS {}", ns_name);
         for qt in [QueryType::A, QueryType::AAAA] {
             if let Ok(ns_resp) = resolve_iterative(
@@ -491,8 +486,9 @@ async fn resolve_next_glueless_ns(
             )
             .await
             {
-                let addrs: Vec<_> = ns_resp.answers.iter().filter_map(record_to_addr).collect();
+                let mut addrs: Vec<_> = ns_resp.answers.iter().filter_map(record_to_addr).collect();
                 if !addrs.is_empty() {
+                    srtt.read().unwrap().sort_by_udp_rtt(&mut addrs);
                     return addrs;
                 }
             }
@@ -546,7 +542,6 @@ fn find_closest_ns(
             }
             if !addrs.is_empty() {
                 debug!("recursive: starting from cached NS for zone '{}'", zone);
-                unresolved.truncate(MAX_NS_FETCH);
                 return (zone.to_string(), addrs, unresolved);
             }
         }
@@ -571,13 +566,14 @@ fn extract_ns_from_records(records: &[DnsRecord]) -> Vec<String> {
         .collect()
 }
 
-/// Resolve NS addresses from glue records, then cache fallback.
+/// Addresses for each NS name from trusted glue, else from the cache and the
+/// names that have neither.
 fn resolve_ns_addrs_from_glue(
     response: &DnsPacket,
     ns_names: &[String],
     server_zone: &str,
     cache: &RwLock<DnsCache>,
-) -> Vec<SocketAddr> {
+) -> (Vec<SocketAddr>, VecDeque<String>) {
     // RFC 1034/1035 bailiwick: drop glue whose owner is outside the sending
     // server's zone (and never cache it); those names fall through to the
     // caller's glue-less re-resolution, which fetches their real address.
@@ -586,20 +582,27 @@ fn resolve_ns_addrs_from_glue(
         .filter(|n| zone_in_bailiwick(n, server_zone))
         .cloned()
         .collect();
-    let mut addrs = Vec::new();
     {
         let mut cache_w = cache.write().unwrap();
         cache_glue(&mut cache_w, response, &trusted);
     }
-    for ns_name in &trusted {
-        addrs.extend_from_slice(&glue_addrs_for(response, ns_name));
-    }
-    if addrs.is_empty() {
-        for ns_name in ns_names {
-            addrs.extend(addrs_from_cache(cache, ns_name));
+    let mut addrs = Vec::new();
+    let mut unresolved = VecDeque::new();
+    for ns_name in ns_names {
+        let mut found = if trusted.contains(ns_name) {
+            glue_addrs_for(response, ns_name)
+        } else {
+            Vec::new()
+        };
+        if found.is_empty() {
+            found = addrs_from_cache(cache, ns_name);
         }
+        if found.is_empty() {
+            unresolved.push_back(ns_name.clone());
+        }
+        addrs.extend(found);
     }
-    addrs
+    (addrs, unresolved)
 }
 
 fn referral_zone(response: &DnsPacket) -> Option<String> {
@@ -898,7 +901,12 @@ async fn send_query_hedged(
         tokio::pin!(delay);
 
         tokio::select! {
-            r = &mut fut_a => return r,
+            r = &mut fut_a => {
+                return match r {
+                    Ok(resp) => Ok(resp),
+                    Err(_) => send_query(qname, qtype, secondary, srtt, budget).await,
+                };
+            }
             _ = &mut delay => {}
         }
 
@@ -947,6 +955,9 @@ async fn send_query(
     budget: &AtomicUsize,
 ) -> crate::Result<DnsPacket> {
     let mut resp = query_server(qname, qtype, server, srtt, budget).await?;
+    if is_server_failure(resp.header.rescode) {
+        return Err(format!("{:?} from {}", resp.header.rescode, server).into());
+    }
     resp.header.authed_data = false;
     Ok(resp)
 }
@@ -1106,18 +1117,11 @@ pub(crate) static UDP_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new((
 static MOCK_ROUTES: std::sync::Mutex<std::collections::BTreeMap<SocketAddr, SocketAddr>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-#[cfg(test)]
 fn dial_addr(server: SocketAddr) -> SocketAddr {
-    MOCK_ROUTES
-        .lock()
-        .unwrap()
-        .get(&server)
-        .copied()
-        .unwrap_or(server)
-}
-
-#[cfg(not(test))]
-fn dial_addr(server: SocketAddr) -> SocketAddr {
+    #[cfg(test)]
+    if let Some(&local) = MOCK_ROUTES.lock().unwrap().get(&server) {
+        return local;
+    }
     server
 }
 
@@ -1348,7 +1352,7 @@ mod tests {
             ttl: 3600,
         });
 
-        let addrs = resolve_ns_addrs_from_glue(
+        let (addrs, _) = resolve_ns_addrs_from_glue(
             &resp,
             &["www.google.com".to_string()],
             "attacker.com",
@@ -1381,7 +1385,7 @@ mod tests {
             ttl: 3600,
         });
 
-        let addrs =
+        let (addrs, _) =
             resolve_ns_addrs_from_glue(&resp, &["ns1.example.com".to_string()], "com", &cache);
         assert_eq!(addrs, vec![dns_addr(Ipv4Addr::new(192, 0, 2, 1))]);
     }
@@ -1464,7 +1468,7 @@ mod tests {
             ttl: 172800,
         });
 
-        let addrs =
+        let (addrs, _) =
             resolve_ns_addrs_from_glue(&resp, &["a.gtld-servers.net".to_string()], ".", &cache);
         assert_eq!(addrs, vec![dns_addr(Ipv4Addr::new(192, 5, 6, 30))]);
     }
@@ -1697,6 +1701,13 @@ mod tests {
     async fn spawn_udp_dns_server(
         handler: impl Fn(&DnsPacket) -> DnsPacket + Send + Sync + 'static,
     ) -> SocketAddr {
+        spawn_udp_dns_server_after(Duration::ZERO, handler).await
+    }
+
+    async fn spawn_udp_dns_server_after(
+        delay: Duration,
+        handler: impl Fn(&DnsPacket) -> DnsPacket + Send + Sync + 'static,
+    ) -> SocketAddr {
         let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = sock.local_addr().unwrap();
         tokio::spawn(async move {
@@ -1712,6 +1723,7 @@ mod tests {
                 };
                 let mut out = BytePacketBuffer::new();
                 if handler(&query).write(&mut out).is_ok() {
+                    tokio::time::sleep(delay).await;
                     let _ = sock.send_to(out.filled(), src).await;
                 }
             }
@@ -1891,30 +1903,162 @@ mod tests {
         let _guard = UDP_STATE_LOCK.lock().unwrap();
         reset_udp_state();
         let root = lame_first_glueless_delegation().await;
+        let cache = cache_with_the_lame_address();
+        let ns = |host: &str| DnsRecord::NS {
+            domain: "zone.test".into(),
+            host: host.into(),
+            ttl: 300,
+        };
+        cache.write().unwrap().insert(
+            "zone.test",
+            QueryType::NS,
+            &crate::testutil::noerror_response(vec![ns("ns.lame.example"), ns("ns.good.example")]),
+        );
+
+        assert_resolves_www_zone_test(&cache, root).await;
+    }
+
+    fn cache_with_the_lame_address() -> RwLock<DnsCache> {
+        let cache = RwLock::new(DnsCache::new(100, 60, 86400));
+        cache.write().unwrap().insert(
+            "ns.lame.example",
+            QueryType::A,
+            &crate::testutil::a_record_response("ns.lame.example", mock_ip(10), 300),
+        );
+        cache
+    }
+
+    #[tokio::test]
+    async fn a_cached_address_for_one_glueless_ns_name_leaves_the_others_to_try() {
+        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        reset_udp_state();
+        let root = lame_first_glueless_delegation().await;
+
+        assert_resolves_www_zone_test(&cache_with_the_lame_address(), root).await;
+    }
+
+    #[tokio::test]
+    async fn a_refusal_that_wins_the_hedge_race_waits_for_the_other_server() {
+        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        reset_udp_state();
+        let slow_good = spawn_udp_dns_server_after(Duration::from_millis(100), |q| {
+            let mut resp = DnsPacket::response_from(q, ResultCode::NOERROR);
+            resp.answers.push(crate::testutil::a_record(
+                "host",
+                Ipv4Addr::new(10, 0, 0, 7),
+                300,
+            ));
+            resp
+        })
+        .await;
+        let fast_lame =
+            spawn_udp_dns_server(|q| DnsPacket::response_from(q, ResultCode::REFUSED)).await;
+        let cache = RwLock::new(DnsCache::new(100, 60, 86400));
+        let srtt = RwLock::new(SrttCache::new(true));
+        let query = DnsPacket::query(0x7c, "host", QueryType::A);
+
+        let resp = resolve_recursive(
+            "host",
+            QueryType::A,
+            &cache,
+            &query,
+            &[slow_good, fast_lame],
+            &srtt,
+        )
+        .await;
+
+        assert!(
+            matches!(&resp, Ok(r) if !r.answers.is_empty()),
+            "the slower healthy server must still answer, got {resp:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_glueless_ns_name_inside_its_own_zone_is_not_chased() {
+        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        reset_udp_state();
+        let lame_queries = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = lame_queries.clone();
+        spawn_mock_ns(10, move |q| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            DnsPacket::response_from(q, ResultCode::REFUSED)
+        })
+        .await;
         let cache = RwLock::new(DnsCache::new(100, 60, 86400));
         {
             let mut c = cache.write().unwrap();
-            let ns = |host: &str| DnsRecord::NS {
-                domain: "zone.test".into(),
-                host: host.into(),
-                ttl: 300,
-            };
-            c.insert(
+            let delegation = referral(
+                &DnsPacket::query(0, "zone.test", QueryType::NS),
                 "zone.test",
-                QueryType::NS,
-                &crate::testutil::noerror_response(vec![
-                    ns("ns.lame.example"),
-                    ns("ns.good.example"),
-                ]),
+                &[("ns1.zone.test", None), ("ns2.zone.test", None)],
             );
+            c.insert("zone.test", QueryType::NS, &delegation);
             c.insert(
-                "ns.lame.example",
+                "ns1.zone.test",
                 QueryType::A,
-                &crate::testutil::a_record_response("ns.lame.example", mock_ip(10), 300),
+                &crate::testutil::a_record_response("ns1.zone.test", mock_ip(10), 300),
             );
         }
+        let srtt = RwLock::new(SrttCache::new(true));
+        let query = DnsPacket::query(0x7d, "www.zone.test", QueryType::A);
 
-        assert_resolves_www_zone_test(&cache, root).await;
+        let resp =
+            resolve_recursive("www.zone.test", QueryType::A, &cache, &query, &[], &srtt).await;
+
+        assert!(resp.is_err(), "got {resp:?}");
+        assert_eq!(
+            lame_queries.load(Ordering::Relaxed),
+            1,
+            "ns2.zone.test resolves only through the zone's own refusing server"
+        );
+    }
+
+    /// `a.test` and `b.test` each list a refusing server plus ten glue-less
+    /// names in the other zone. Chasing them needs no packet once the budget
+    /// is spent, so only the budget check keeps the walk from branching 20
+    /// ways per level for ten levels without ever yielding.
+    #[test]
+    fn chasing_glueless_names_stops_once_the_budget_is_spent() {
+        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                reset_udp_state();
+                spawn_mock_ns(10, |q| DnsPacket::response_from(q, ResultCode::REFUSED)).await;
+                let cache = RwLock::new(DnsCache::new(1000, 60, 86400));
+                for (zone, other) in [("a.test", "b.test"), ("b.test", "a.test")] {
+                    let lame = format!("lame.{other}");
+                    let names: Vec<String> = std::iter::once(lame.clone())
+                        .chain((0..10).map(|i| format!("n{i}.{other}")))
+                        .collect();
+                    let hosts: Vec<(&str, Option<Ipv4Addr>)> =
+                        names.iter().map(|n| (n.as_str(), None)).collect();
+                    let delegation =
+                        referral(&DnsPacket::query(0, zone, QueryType::NS), zone, &hosts);
+                    let mut c = cache.write().unwrap();
+                    c.insert(zone, QueryType::NS, &delegation);
+                    c.insert(
+                        &lame,
+                        QueryType::A,
+                        &crate::testutil::a_record_response(&lame, mock_ip(10), 300),
+                    );
+                }
+                let srtt = RwLock::new(SrttCache::new(true));
+                let query = DnsPacket::query(0x7e, "www.a.test", QueryType::A);
+                let _ =
+                    resolve_recursive("www.a.test", QueryType::A, &cache, &query, &[], &srtt).await;
+            });
+            let _ = done.send(());
+        });
+
+        assert!(
+            finished.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the chase must stop once the query budget is spent"
+        );
     }
 
     #[tokio::test]
