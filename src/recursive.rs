@@ -364,6 +364,9 @@ async fn walk(
                 // not reach clients.
                 let cached = cache.read().unwrap().lookup(&cname_target, qtype);
                 let final_resp = match cached {
+                    Some(resp) if resp.header.rescode == ResultCode::SERVFAIL => {
+                        return Err(format!("{cname_target} has just failed").into());
+                    }
                     Some(resp) => resp,
                     None => {
                         Box::pin(walk(
@@ -1849,6 +1852,21 @@ mod tests {
                 .is_none(),
             "the target is only validated as part of this answer"
         );
+    }
+
+    #[tokio::test]
+    async fn an_alias_fails_while_the_failure_of_its_target_is_cached() {
+        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        reset_udp_state();
+        let alias = cname_record("alias", "target", 300);
+        let server = mock_upstream(noerror_response(vec![alias])).await;
+        let cache = RwLock::new(DnsCache::new(100, 60, 86400));
+        let failure = DnsPacket::response_from(&DnsPacket::new(), SERVFAIL);
+        cache
+            .write()
+            .unwrap()
+            .insert("target", QueryType::A, &failure);
+        assert_eq!(resolve("alias", &cache, &[server], None).await, (None, 1));
     }
 
     #[tokio::test]

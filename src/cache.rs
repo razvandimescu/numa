@@ -222,6 +222,16 @@ impl DnsCache {
         self.insert_with_status(domain, qtype, packet, DnssecStatus::Indeterminate);
     }
 
+    /// RFC 9520 §3.2. An entry that can still be served stays: it may be the
+    /// address of a nameserver that other zones need.
+    pub fn remember_failure(&mut self, domain: &str, qtype: QueryType) {
+        if self.lookup(domain, qtype).is_none() {
+            let query = DnsPacket::query(0, domain, qtype);
+            let servfail = DnsPacket::response_from(&query, crate::header::ResultCode::SERVFAIL);
+            self.insert(domain, qtype, &servfail);
+        }
+    }
+
     pub fn insert_with_status(
         &mut self,
         domain: &str,

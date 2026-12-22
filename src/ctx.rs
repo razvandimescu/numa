@@ -558,12 +558,7 @@ async fn resolve_remote(
             query,
             QueryPath::Recursive,
             move || async move {
-                let (resp, status) = resolve_recursive_validated(ctx, query, qname, qtype)
-                    .await
-                    .inspect_err(|_| {
-                        let servfail = DnsPacket::response_from(query, ResultCode::SERVFAIL);
-                        ctx.cache.write().unwrap().insert(qname, qtype, &servfail);
-                    })?;
+                let (resp, status) = resolve_recursive_validated(ctx, query, qname, qtype).await?;
                 *leader_dnssec = status;
                 Ok(resp)
             },
@@ -617,7 +612,8 @@ async fn resolve_recursive_validated(
         &ctx.root_hints,
         &ctx.srtt,
     )
-    .await?;
+    .await
+    .inspect_err(|_| ctx.cache.write().unwrap().remember_failure(qname, qtype))?;
 
     if !ctx.dnssec_enabled {
         if crate::recursive::is_cacheable(&response) {
@@ -3015,32 +3011,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_recursive_resolution_is_cached_briefly() {
-        let _guard = crate::recursive::UDP_STATE_LOCK.lock().unwrap();
-        crate::recursive::reset_udp_state();
-        let refused = DnsPacket::response_from(
-            &DnsPacket::query(0, "lame", QueryType::A),
-            ResultCode::REFUSED,
-        );
-        let (lame, mut seen) = crate::testutil::recording_upstream(refused).await;
+    async fn a_failed_recursion_is_cached_for_the_client_but_not_by_a_refresh() {
         let mut ctx = crate::testutil::test_ctx().await;
         ctx.upstream_mode = UpstreamMode::Recursive;
-        ctx.root_hints = vec![lame];
         let ctx = Arc::new(ctx);
+        let earlier = crate::testutil::a_record_response("old", Ipv4Addr::LOCALHOST, 300);
+        ctx.cache
+            .write()
+            .unwrap()
+            .insert("old", QueryType::A, &earlier);
 
-        for _ in 0..2 {
-            let (resp, _) = resolve_in_test(&ctx, "lame", QueryType::A).await;
-            assert_eq!(resp.header.rescode, ResultCode::SERVFAIL);
-        }
+        refresh_entry(&ctx, "old", QueryType::A).await;
+        let (resp, _) = resolve_in_test(&ctx, "new", QueryType::A).await;
 
-        let mut upstream_queries = 0;
-        while seen.try_recv().is_ok() {
-            upstream_queries += 1;
+        assert_eq!(resp.header.rescode, ResultCode::SERVFAIL);
+        for (name, want) in [("old", ResultCode::NOERROR), ("new", ResultCode::SERVFAIL)] {
+            let cached = ctx.cache.read().unwrap().lookup(name, QueryType::A);
+            assert_eq!(cached.unwrap().header.rescode, want, "{name}");
         }
-        assert_eq!(
-            upstream_queries, 1,
-            "the second query must get the cached failure"
-        );
     }
 
     #[tokio::test]

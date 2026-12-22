@@ -729,7 +729,11 @@ async fn resolve_for_validation(
     let resolved =
         crate::recursive::resolve_iterative(name, qtype, cache, root_hints, srtt, 0, 0, &spent)
             .await;
-    stats.lock().unwrap().upstream_queries = spent.into_inner();
+    let spent = spent.into_inner();
+    stats.lock().unwrap().upstream_queries = spent;
+    if resolved.is_err() && spent < crate::recursive::MAX_TOTAL_QUERIES {
+        cache.write().unwrap().remember_failure(name, qtype);
+    }
     let pkt = resolved.ok()?;
     cache.write().unwrap().insert(name, qtype, &pkt);
     Some(pkt)
@@ -1953,6 +1957,19 @@ mod tests {
             RwLock::new(SrttCache::new(false)),
             Mutex::new(ValidationStats::default()),
         )
+    }
+
+    /// Without budget the fetch says nothing about the zone, which other names
+    /// need as well.
+    #[tokio::test]
+    async fn a_failed_key_fetch_is_remembered_unless_the_budget_ran_out() {
+        let (cache, srtt, stats) = empty_ctx();
+        for (spent, want) in [(crate::recursive::MAX_TOTAL_QUERIES, false), (0, true)] {
+            stats.lock().unwrap().upstream_queries = spent;
+            fetch_dnskeys("zone", &cache, &[], &srtt, &stats).await;
+            let cached = cache.read().unwrap().lookup("zone", QueryType::DNSKEY);
+            assert_eq!(cached.is_some(), want, "{spent} queries spent");
+        }
     }
 
     // Duplicate keys share a key tag, so every RRSIG x DNSKEY pair reaches the
