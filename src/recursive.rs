@@ -180,7 +180,7 @@ pub async fn prime_tld_cache(
                 }
             };
 
-        let ns_names = extract_ns_names(&response);
+        let ns_names = extract_ns_names(&response, tld);
         if ns_names.is_empty() {
             continue;
         }
@@ -405,7 +405,7 @@ async fn walk(
         };
         cache_ns_delegation(&mut cache.write().unwrap(), &child, &response);
         cache_ds_from_authority(&mut cache.write().unwrap(), &response, &zone);
-        (ns_addrs, glueless) = resolve_ns_addrs_from_glue(response, &zone, cache);
+        (ns_addrs, glueless) = resolve_ns_addrs_from_glue(response, &zone, &child, cache);
         zone = child;
     }
 
@@ -431,7 +431,7 @@ fn find_closest_ns(
         let cached = cache.read().unwrap().lookup_for_walk(zone, QueryType::NS);
         if let Some(mut cached) = cached {
             cached.resources.clear();
-            let (addrs, glueless) = resolve_ns_addrs_from_glue(cached, zone, cache);
+            let (addrs, glueless) = resolve_ns_addrs_from_glue(cached, zone, zone, cache);
             if !addrs.is_empty() {
                 debug!("recursive: starting from cached NS for zone '{}'", zone);
                 return (zone.to_string(), addrs, glueless);
@@ -457,6 +457,7 @@ fn ns_records(response: &DnsPacket) -> impl Iterator<Item = &DnsRecord> {
 fn resolve_ns_addrs_from_glue(
     mut response: DnsPacket,
     server_zone: &str,
+    zone: &str,
     cache: &RwLock<DnsCache>,
 ) -> (Vec<SocketAddr>, Vec<String>) {
     // RFC 1034/1035 bailiwick: drop glue whose owner is outside the sending
@@ -464,11 +465,11 @@ fn resolve_ns_addrs_from_glue(
     // caller's glue-less re-resolution, which fetches their real address.
     let trusted = |glue: &DnsRecord| zone_in_bailiwick(glue.domain(), server_zone);
     response.resources.retain(trusted);
-    let mut ns_names = extract_ns_names(&response);
-    cache_glue(&mut cache.write().unwrap(), &response, &ns_names);
+    let ns_names = extract_ns_names(&response, zone);
 
     let mut addrs = Vec::new();
-    ns_names.retain(|ns_name| {
+    let mut glueless = ns_names.clone();
+    glueless.retain(|ns_name| {
         let mut found = glue_addrs_for(&response, ns_name);
         if found.is_empty() {
             found = addrs_from_cache(cache, ns_name);
@@ -476,7 +477,8 @@ fn resolve_ns_addrs_from_glue(
         addrs.extend(&found);
         found.is_empty()
     });
-    (addrs, ns_names)
+    cache_glue(&mut cache.write().unwrap(), &response, &ns_names);
+    (addrs, glueless)
 }
 
 /// RFC 5452 §6: a referral may only introduce a zone at or below the zone of
@@ -497,8 +499,8 @@ fn referral_zone(response: &DnsPacket, zone: &str, qname: &str) -> Option<String
             && zone_in_bailiwick(child, zone)
             && zone_in_bailiwick(qname, child)
     };
-    let mut children = ns_records(response).map(DnsRecord::domain);
-    children.find(closer).map(String::from)
+    let children = ns_records(response).map(DnsRecord::domain).filter(closer);
+    children.max_by_key(|child| child.len()).map(String::from)
 }
 
 /// `name` and its ancestors below the root, root side first; `\.` stays in its label.
@@ -656,7 +658,8 @@ fn cache_ds_from_authority(cache: &mut DnsCache, response: &DnsPacket, server_zo
 /// `find_closest_ns` can skip re-querying TLD servers on subsequent lookups.
 fn cache_ns_delegation(cache: &mut DnsCache, zone: &str, response: &DnsPacket) {
     let mut pkt = make_glue_packet();
-    pkt.answers = ns_records(response).cloned().collect();
+    let own = ns_records(response).filter(|r| r.domain().eq_ignore_ascii_case(zone));
+    pkt.answers = own.cloned().collect();
     cache.insert(zone, QueryType::NS, &pkt);
 }
 
@@ -874,10 +877,10 @@ fn extract_cname_target(response: &DnsPacket, qname: &str) -> Option<String> {
     })
 }
 
-fn extract_ns_names(response: &DnsPacket) -> Vec<String> {
+fn extract_ns_names(response: &DnsPacket, zone: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     let hosts = ns_records(response).filter_map(|r| match r {
-        DnsRecord::NS { host, .. } => Some(host),
+        DnsRecord::NS { domain, host, .. } if domain.eq_ignore_ascii_case(zone) => Some(host),
         _ => None,
     });
     hosts.filter(|host| seen.insert(*host)).cloned().collect()
@@ -919,7 +922,7 @@ mod tests {
             ttl: 3600,
         });
         pkt.authorities.extend(pkt.authorities.clone());
-        let names = extract_ns_names(&pkt);
+        let names = extract_ns_names(&pkt, "example.com");
         assert_eq!(names, vec!["ns1.example.com", "ns2.example.com"]);
     }
 
@@ -1128,7 +1131,8 @@ mod tests {
             ttl: 3600,
         });
 
-        let (addrs, _) = resolve_ns_addrs_from_glue(resp, "attacker.com", &cache);
+        let (addrs, _) =
+            resolve_ns_addrs_from_glue(resp, "attacker.com", "sub.attacker.com", &cache);
         assert!(addrs.is_empty(), "out-of-bailiwick glue must not be used");
         assert!(
             cache
@@ -1156,7 +1160,7 @@ mod tests {
             ttl: 3600,
         });
 
-        let (addrs, _) = resolve_ns_addrs_from_glue(resp, "com", &cache);
+        let (addrs, _) = resolve_ns_addrs_from_glue(resp, "com", "example.com", &cache);
         assert_eq!(addrs, vec![dns_addr(Ipv4Addr::new(192, 0, 2, 1))]);
     }
 
@@ -1238,7 +1242,7 @@ mod tests {
             ttl: 172800,
         });
 
-        let (addrs, _) = resolve_ns_addrs_from_glue(resp, ".", &cache);
+        let (addrs, _) = resolve_ns_addrs_from_glue(resp, ".", "com", &cache);
         assert_eq!(addrs, vec![dns_addr(Ipv4Addr::new(192, 5, 6, 30))]);
     }
 
@@ -1294,6 +1298,33 @@ mod tests {
         let (zone, addrs, _) = find_closest_ns("www.example.com", QueryType::A, &cache, &hints);
         assert_eq!(zone, "com");
         assert_eq!(addrs, vec![dns_addr(Ipv4Addr::new(192, 5, 6, 30))]);
+    }
+
+    /// The reply to an NS query can name the servers of the parent as well, or
+    /// follow an alias to another zone.
+    #[test]
+    fn a_delegation_holds_only_the_ns_records_of_its_own_zone() {
+        let own = Ipv4Addr::new(198, 51, 100, 1);
+        let mut reply = referral("child.zone", &[("a.host", Some(own))]);
+        reply.answers = std::mem::take(&mut reply.authorities);
+        let parent = referral("zone", &[("b.host", Some(Ipv4Addr::new(198, 51, 100, 2)))]);
+        reply.authorities = parent.authorities;
+        reply.resources.extend(parent.resources);
+        let cache = RwLock::new(DnsCache::new(100, 60, 86400));
+        for name in ["child.zone", "alias"] {
+            let mut cache = cache.write().unwrap();
+            cache.insert(name, QueryType::NS, &reply);
+            cache_glue(&mut cache, &reply, &["a.host".into(), "b.host".into()]);
+        }
+
+        let closest = |qname| find_closest_ns(qname, QueryType::A, &cache, &[]);
+        let (zone, addrs, _) = closest("www.child.zone");
+        assert_eq!((zone.as_str(), addrs), ("child.zone", vec![dns_addr(own)]));
+        assert_eq!(closest("www.alias").0, ".");
+
+        cache_ns_delegation(&mut cache.write().unwrap(), "child.zone", &reply);
+        let cached = cache.read().unwrap().lookup("child.zone", QueryType::NS);
+        assert_eq!(cached.unwrap().answers.len(), 1);
     }
 
     #[test]
@@ -1518,7 +1549,8 @@ mod tests {
     fn cache_ns_set(zone: &str, ns: &[(&str, Option<Ipv4Addr>)], cache: &RwLock<DnsCache>) {
         let set = referral(zone, ns);
         cache_ns_delegation(&mut cache.write().unwrap(), zone, &set);
-        cache_glue(&mut cache.write().unwrap(), &set, &extract_ns_names(&set));
+        let names = extract_ns_names(&set, zone);
+        cache_glue(&mut cache.write().unwrap(), &set, &names);
     }
 
     async fn resolve(
@@ -1686,6 +1718,17 @@ mod tests {
             let child = closer.then(|| child.to_string());
             assert_eq!(referral_zone(&reply, "zone", "a.www.zone"), child);
         }
+    }
+
+    /// A server of `test` that also serves `zone.test` puts the NS set of that
+    /// zone in front of the referral.
+    #[test]
+    fn a_referral_leads_to_the_deepest_zone_it_names() {
+        let mut reply = referral("zone.test", &[("ns.zone.test", None)]);
+        let deeper = referral("sub.zone.test", &[("ns.sub.zone.test", None)]);
+        reply.authorities.extend(deeper.authorities);
+        let child = referral_zone(&reply, "test", "www.sub.zone.test");
+        assert_eq!(child.as_deref(), Some("sub.zone.test"));
     }
 
     #[tokio::test]
