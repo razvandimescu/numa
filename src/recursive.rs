@@ -321,6 +321,15 @@ fn lacks_glue(response: &DnsPacket, zone: &str, qname: &str, cache: &RwLock<DnsC
     })
 }
 
+/// Only the child can resolve a name inside it, so without glue a referral leads
+/// on only through a server named outside the child (Unbound's `iter_dp_is_useless`).
+fn leads_out_of_the_child(response: &DnsPacket, zone: &str, qname: &str) -> bool {
+    referral_zone(response, zone, qname).is_some_and(|child| {
+        let outside = |ns_name: &String| !zone_in_bailiwick(ns_name, &child);
+        extract_ns_names(response, &child).iter().any(outside)
+    })
+}
+
 /// A glue-less NS name costs its own walk, so it waits until every server before
 /// it has failed. A name inside the zone is skipped, as a rule only those servers
 /// can answer for it. Its AAAA is asked only when its A lookup answered without
@@ -767,7 +776,9 @@ async fn send_query_hedged(
                         r.header.rescode
                     ),
                     Ok(r) if lacks_glue(&r, zone, qname, cache) => {
-                        second_best.get_or_insert(r);
+                        if leads_out_of_the_child(&r, zone, qname) {
+                            second_best.get_or_insert(r);
+                        }
                     }
                     Ok(r) => return Ok(r),
                     Err(e) => debug!("recursive: {server} failed: {e}"),
@@ -1727,6 +1738,7 @@ mod tests {
         for (parent, first, second, want) in [
             (".", ("ns.zone", None), ("ns.zone", good), (ok, 3)),
             (".", ("ns.other", None), ("ns.zone", good), (ok, 3)),
+            (".", ("ns.zone", None), ("host", None), (ok, 4)),
             (".", ("ns.zone", internal), ("ns.zone", good), (ok, 3)),
             (".", ("host", None), ("host", None), (ok, 4)),
             (".", ("ns.zone", None), ("ns.zone", None), (None, 2)),
