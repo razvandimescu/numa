@@ -428,7 +428,7 @@ fn find_closest_ns(
         zones.pop();
     }
     for zone in zones.into_iter().rev() {
-        let cached = cache.read().unwrap().lookup(zone, QueryType::NS);
+        let cached = cache.read().unwrap().lookup_for_walk(zone, QueryType::NS);
         if let Some(mut cached) = cached {
             cached.resources.clear();
             let (addrs, glueless) = resolve_ns_addrs_from_glue(cached, zone, cache);
@@ -541,7 +541,7 @@ fn addrs_from_cache(cache: &RwLock<DnsCache>, name: &str) -> Vec<SocketAddr> {
     let guard = cache.read().unwrap();
     let mut addrs = Vec::new();
     for qt in [QueryType::A, QueryType::AAAA] {
-        if let Some(pkt) = guard.lookup(name, qt) {
+        if let Some(pkt) = guard.lookup_for_walk(name, qt) {
             addrs.extend(pkt.answers.iter().filter_map(record_to_addr));
         }
     }
@@ -1515,29 +1515,6 @@ mod tests {
         );
     }
 
-    /// The address `record_to_addr` routes back to this mock.
-    fn mock_ip(server: SocketAddr) -> Ipv4Addr {
-        let [hi, lo] = server.port().to_be_bytes();
-        Ipv4Addr::new(198, 18, hi, lo)
-    }
-
-    async fn rcode_server(rcode: ResultCode) -> SocketAddr {
-        mock_upstream(DnsPacket::response_from(&DnsPacket::new(), rcode)).await
-    }
-
-    fn referral(zone: &str, ns: &[(&str, Option<Ipv4Addr>)]) -> DnsPacket {
-        let mut resp = noerror_response(vec![]);
-        for &(host, glue) in ns {
-            resp.authorities.push(DnsRecord::NS {
-                domain: zone.into(),
-                host: host.into(),
-                ttl: 300,
-            });
-            resp.resources.extend(glue.map(|a| a_record(host, a, 300)));
-        }
-        resp
-    }
-
     fn cache_ns_set(zone: &str, ns: &[(&str, Option<Ipv4Addr>)], cache: &RwLock<DnsCache>) {
         let set = referral(zone, ns);
         cache_ns_delegation(&mut cache.write().unwrap(), zone, &set);
@@ -1861,12 +1838,37 @@ mod tests {
         let alias = cname_record("alias", "target", 300);
         let server = mock_upstream(noerror_response(vec![alias])).await;
         let cache = RwLock::new(DnsCache::new(100, 60, 86400));
-        let failure = DnsPacket::response_from(&DnsPacket::new(), SERVFAIL);
-        cache
-            .write()
-            .unwrap()
-            .insert("target", QueryType::A, &failure);
+        cache_ns_set("zone", &[("target", Some(Ipv4Addr::LOCALHOST))], &cache);
+        let failed = |cache: &mut DnsCache| cache.remember_failure("target", QueryType::A);
+        failed(&mut cache.write().unwrap());
         assert_eq!(resolve("alias", &cache, &[server], None).await, (None, 1));
+    }
+
+    #[tokio::test]
+    async fn the_next_walk_starts_where_the_last_referral_led() {
+        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        reset_udp_state();
+        let good = mock_ip(rcode_server(NOERROR).await);
+        let mut reply = referral("zone", &[("ns.zone", Some(good))]);
+        reply.authorities.push(DnsRecord::DS {
+            domain: "zone".into(),
+            key_tag: 1,
+            algorithm: 8,
+            digest_type: 2,
+            digest: vec![0; 32],
+            ttl: 300,
+        });
+        let root = mock_upstream(reply).await;
+        let cache = RwLock::new(DnsCache::new(100, 60, 86400));
+        for (name, queries) in [("a.zone", 2), ("b.zone", 1)] {
+            let got = resolve(name, &cache, &[root], None).await;
+            assert_eq!(got, (Some(NOERROR), queries), "{name}");
+            let mut cache = cache.write().unwrap();
+            cache.remember_failure("zone", QueryType::NS);
+            cache.remember_failure("ns.zone", QueryType::A);
+        }
+        let ds = cache.read().unwrap().lookup("zone", QueryType::DS);
+        assert!(ds.is_some());
     }
 
     #[tokio::test]

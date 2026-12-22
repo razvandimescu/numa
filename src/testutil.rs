@@ -165,6 +165,29 @@ pub async fn mock_upstream(response: DnsPacket) -> SocketAddr {
     spawn_stub(to_wire(&response), true, None).await
 }
 
+pub async fn rcode_server(rcode: ResultCode) -> SocketAddr {
+    mock_upstream(DnsPacket::response_from(&DnsPacket::new(), rcode)).await
+}
+
+/// The address that the recursive resolver routes back to this mock.
+pub fn mock_ip(server: SocketAddr) -> Ipv4Addr {
+    let [hi, lo] = server.port().to_be_bytes();
+    Ipv4Addr::new(198, 18, hi, lo)
+}
+
+pub fn referral(zone: &str, ns: &[(&str, Option<Ipv4Addr>)]) -> DnsPacket {
+    let mut resp = noerror_response(vec![]);
+    for &(host, glue) in ns {
+        resp.authorities.push(DnsRecord::NS {
+            domain: zone.into(),
+            host: host.into(),
+            ttl: 300,
+        });
+        resp.resources.extend(glue.map(|a| a_record(host, a, 300)));
+    }
+    resp
+}
+
 /// Like `mock_upstream` but sends raw wire bytes verbatim — for intentionally
 /// malformed responses that can't survive our own serializer, which must reach
 /// the resolver's parser untouched (no budget substitution).

@@ -558,7 +558,9 @@ async fn resolve_remote(
             query,
             QueryPath::Recursive,
             move || async move {
-                let (resp, status) = resolve_recursive_validated(ctx, query, qname, qtype).await?;
+                let (resp, status) = resolve_recursive_validated(ctx, query, qname, qtype)
+                    .await
+                    .inspect_err(|_| ctx.cache.write().unwrap().remember_failure(qname, qtype))?;
                 *leader_dnssec = status;
                 Ok(resp)
             },
@@ -612,8 +614,7 @@ async fn resolve_recursive_validated(
         &ctx.root_hints,
         &ctx.srtt,
     )
-    .await
-    .inspect_err(|_| ctx.cache.write().unwrap().remember_failure(qname, qtype))?;
+    .await?;
 
     if !ctx.dnssec_enabled {
         if crate::recursive::is_cacheable(&response) {
@@ -3028,6 +3029,23 @@ mod tests {
         for (name, want) in [("old", ResultCode::NOERROR), ("new", ResultCode::SERVFAIL)] {
             let cached = ctx.cache.read().unwrap().lookup(name, QueryType::A);
             assert_eq!(cached.unwrap().header.rescode, want, "{name}");
+        }
+    }
+
+    /// On its way the walk caches the NS set of the zone and the glue.
+    #[tokio::test]
+    async fn a_failed_recursion_is_not_answered_from_the_referral_it_followed() {
+        use crate::testutil::{mock_ip, mock_upstream, rcode_server, referral};
+        let _guard = crate::recursive::UDP_STATE_LOCK.lock().unwrap();
+        crate::recursive::reset_udp_state();
+        let lame = mock_ip(rcode_server(ResultCode::REFUSED).await);
+        let root = mock_upstream(referral("zone", &[("ns.zone", Some(lame))])).await;
+        for (name, qtype) in [("zone", QueryType::NS), ("ns.zone", QueryType::A)] {
+            let ctx = Arc::new(strict_recursive_ctx(root).await);
+            resolve_in_test(&ctx, name, qtype).await;
+            let (resp, path) = resolve_in_test(&ctx, name, qtype).await;
+            let got = (resp.header.rescode, path);
+            assert_eq!(got, (ResultCode::SERVFAIL, QueryPath::Cached), "{name}");
         }
     }
 

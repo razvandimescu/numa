@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::buffer::BytePacketBuffer;
+use crate::header::ResultCode;
 use crate::packet::DnsPacket;
 use crate::question::QueryType;
 use crate::record::DnsRecord;
@@ -49,6 +50,14 @@ struct CacheEntry {
     inserted_at: Instant,
     ttl: Duration,
     dnssec_status: DnssecStatus,
+    failed_at: Option<Instant>,
+}
+
+impl CacheEntry {
+    fn recent_failure(&self) -> Option<Instant> {
+        self.failed_at
+            .filter(|at| at.elapsed().as_secs() < FAILURE_TTL.into())
+    }
 }
 
 const STALE_WINDOW: Duration = Duration::from_secs(3600);
@@ -106,9 +115,10 @@ impl DnsCache {
         qtype: QueryType,
         new_id: u16,
     ) -> Option<(Vec<u8>, DnssecStatus, Freshness)> {
-        let type_map = self.entries.get(domain)?;
-        let entry = type_map.get(&qtype)?;
+        Self::serve(self.entries.get(domain)?.get(&qtype)?, new_id)
+    }
 
+    fn serve(entry: &CacheEntry, new_id: u16) -> Option<(Vec<u8>, DnssecStatus, Freshness)> {
         let elapsed = entry.inserted_at.elapsed();
         let (remaining, freshness) = if elapsed < entry.ttl {
             let secs = (entry.ttl - elapsed).as_secs() as u32;
@@ -179,6 +189,7 @@ impl DnsCache {
             self.entry_count += 1;
         }
 
+        let failed_at = type_map.get(&qtype).and_then(CacheEntry::recent_failure);
         type_map.insert(
             qtype,
             CacheEntry {
@@ -187,6 +198,7 @@ impl DnsCache {
                 inserted_at: Instant::now(),
                 ttl: Duration::from_secs(ttl as u64),
                 dnssec_status,
+                failed_at,
             },
         );
     }
@@ -207,12 +219,24 @@ impl DnsCache {
             .map(|(pkt, _, _)| pkt)
     }
 
+    /// A remembered failure hides glue and NS sets from clients, not from the walk.
+    pub fn lookup_for_walk(&self, domain: &str, qtype: QueryType) -> Option<DnsPacket> {
+        let (wire, ..) = self.lookup_wire(domain, qtype, 0)?;
+        DnsPacket::from_buffer(&mut BytePacketBuffer::from_bytes(&wire)).ok()
+    }
+
     pub fn lookup_with_status(
         &self,
         domain: &str,
         qtype: QueryType,
     ) -> Option<(DnsPacket, DnssecStatus, Freshness)> {
-        let (wire, status, freshness) = self.lookup_wire(domain, qtype, 0)?;
+        let entry = self.entries.get(domain)?.get(&qtype)?;
+        if entry.failed_at.is_some() {
+            let recent = entry.recent_failure().is_some();
+            let failure = DnsPacket::response_from(&DnsPacket::new(), ResultCode::SERVFAIL);
+            return recent.then_some((failure, DnssecStatus::Indeterminate, Freshness::Fresh));
+        }
+        let (wire, status, freshness) = Self::serve(entry, 0)?;
         let mut buf = BytePacketBuffer::from_bytes(&wire);
         let pkt = DnsPacket::from_buffer(&mut buf).ok()?;
         Some((pkt, status, freshness))
@@ -222,10 +246,15 @@ impl DnsCache {
         self.insert_with_status(domain, qtype, packet, DnssecStatus::Indeterminate);
     }
 
-    /// RFC 9520 §3.2. An entry that can still be served stays: it may be the
-    /// address of a nameserver that other zones need.
+    /// RFC 9520 §3.2, for a resolution that began with a cache miss. What the walk
+    /// has cached under this name since then comes from a referral: the walk needs
+    /// it to reach a nameserver, but it is no answer (RFC 2181 §5.4.1). Nor is
+    /// what other walks cache under it before the failure expires.
     pub fn remember_failure(&mut self, domain: &str, qtype: QueryType) {
-        if self.lookup(domain, qtype).is_none() {
+        let types = self.entries.get_mut(domain);
+        if let Some(entry) = types.and_then(|types| types.get_mut(&qtype)) {
+            entry.failed_at = Some(Instant::now());
+        } else {
             let query = DnsPacket::query(0, domain, qtype);
             let servfail = DnsPacket::response_from(&query, crate::header::ResultCode::SERVFAIL);
             self.insert(domain, qtype, &servfail);
@@ -383,6 +412,7 @@ impl DnsCache {
             .inserted_at
             .checked_sub(by)
             .expect("monotonic clock older than the requested age");
+        entry.failed_at = entry.failed_at.and_then(|at| at.checked_sub(by));
     }
 }
 
@@ -550,6 +580,41 @@ mod tests {
             cache.lookup_wire("claude.ai", QueryType::A, 0).is_none(),
             "an expired failure must not enter the serve-stale window"
         );
+    }
+
+    /// Glue of a nameserver that fails for its own name still leads to the zones
+    /// that it serves. A walk to one of them caches the same glue again.
+    #[test]
+    fn a_remembered_failure_hides_glue_from_clients_but_not_from_the_walk() {
+        let glue =
+            crate::testutil::a_record_response("ns.zone", std::net::Ipv4Addr::LOCALHOST, 300);
+        let mut cache = DnsCache::new(100, 60, 3600);
+        let seen = |cache: &DnsCache| {
+            let answer = cache.lookup("ns.zone", QueryType::A);
+            let entry = cache.lookup_for_walk("ns.zone", QueryType::A).unwrap();
+            assert_eq!(entry.answers.len(), 1);
+            answer.map(|pkt| (pkt.header.rescode, pkt.answers.len()))
+        };
+        cache.insert("ns.zone", QueryType::A, &glue);
+
+        cache.remember_failure("ns.zone", QueryType::A);
+        cache.insert("ns.zone", QueryType::A, &glue);
+        assert_eq!(seen(&cache), Some((crate::header::ResultCode::SERVFAIL, 0)));
+        cache.age_entry("ns.zone", QueryType::A, Duration::from_secs(6));
+        assert_eq!(seen(&cache), None, "the next client starts a new walk");
+        cache.insert("ns.zone", QueryType::A, &glue);
+        assert_eq!(seen(&cache), Some((crate::header::ResultCode::NOERROR, 1)));
+    }
+
+    #[test]
+    fn a_failure_is_remembered_again_after_the_first_one_expired() {
+        let mut cache = DnsCache::new(100, 60, 3600);
+        for _ in 0..2 {
+            cache.remember_failure("zone", QueryType::DNSKEY);
+            assert!(cache.lookup("zone", QueryType::DNSKEY).is_some());
+            cache.age_entry("zone", QueryType::DNSKEY, Duration::from_secs(6));
+            assert!(cache.lookup("zone", QueryType::DNSKEY).is_none());
+        }
     }
 
     #[test]
