@@ -384,8 +384,7 @@ fn resolve_local(
             return Some(answer);
         }
     }
-    let locally_served = is_special_use_domain(qname)
-        || ctx.upstream_mode == UpstreamMode::Recursive && is_local_network_name(qname);
+    let locally_served = is_locally_served(ctx, qname);
     if (locally_served || is_reverse_dns_sd(qname))
         && crate::system_dns::match_forwarding_rule(qname, &ctx.forwarding_rules).is_none()
     {
@@ -740,6 +739,9 @@ pub async fn refresh_entry(ctx: &ServerCtx, qname: &str, qtype: QueryType) {
     // refresh re-resolves private zones through the default upstream and
     // poisons the cache with NXDOMAIN.
     let rule = crate::system_dns::match_forwarding_rule(qname, &ctx.forwarding_rules);
+    if rule.is_none() && (is_locally_served(ctx, qname) || is_reverse_dns_sd(qname)) {
+        return;
+    }
     // On failure the cached entry stays and keeps being served stale.
     if rule.is_none() && ctx.upstream_mode == UpstreamMode::Recursive {
         let query = DnsPacket::query(0, qname, qtype);
@@ -869,6 +871,11 @@ fn is_special_use_domain(qname: &str) -> bool {
     }
     // RFC 6762: .local is reserved for mDNS — never forward to upstream
     qname == "local" || qname.ends_with(".local")
+}
+
+fn is_locally_served(ctx: &ServerCtx, qname: &str) -> bool {
+    is_special_use_domain(qname)
+        || ctx.upstream_mode == UpstreamMode::Recursive && is_local_network_name(qname)
 }
 
 /// Names of the local network that `is_special_use_domain` leaves to a forwarder,
@@ -1591,12 +1598,14 @@ mod tests {
     }
 
     /// The shared range that Tailscale uses, ULA and link-local addresses and
-    /// `home.arpa`. A forwarder may know them, so only the walk keeps them home.
+    /// `home.arpa`. A forwarder may know them, so only the walk keeps them home,
+    /// also when it warms or refreshes the cache.
     #[tokio::test]
     async fn recursion_answers_names_of_the_local_network_itself() {
         let mut ctx = crate::testutil::test_ctx().await;
         ctx.upstream_mode = UpstreamMode::Recursive;
-        ctx.root_hints = vec![crate::testutil::blackhole_upstream()];
+        let (root, asked) = crate::testutil::counting_blackhole_upstream().await;
+        ctx.root_hints = vec![root];
         let ctx = Arc::new(ctx);
         for (name, qtype) in [
             ("4.3.100.100.in-addr.arpa", QueryType::PTR),
@@ -1608,7 +1617,9 @@ mod tests {
             let (resp, path) = resolve_in_test(&ctx, name, qtype).await;
             let got = (resp.header.rescode, path);
             assert_eq!(got, (ResultCode::NXDOMAIN, QueryPath::Local), "{name}");
+            refresh_entry(&ctx, name, qtype).await;
         }
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
 
         let reply = crate::testutil::noerror_response(vec![]);
         let upstream = crate::testutil::mock_upstream(reply).await;
