@@ -789,8 +789,8 @@ async fn send_query_hedged(
             };
             while let Ok(Some((server, reply))) = timeout(head_start, open.next()).await {
                 match reply.map(|r| classify(r, zone, qname, cache)) {
-                    Ok(Some(Reply::Fallback(next))) => {
-                        second_best.get_or_insert(next);
+                    Ok(Some(fallback @ Reply::Fallback(_))) => {
+                        second_best.get_or_insert(fallback);
                     }
                     Ok(Some(usable)) => return Ok(usable),
                     Ok(None) => debug!("recursive: {server} lame for {zone}"),
@@ -799,8 +799,7 @@ async fn send_query_hedged(
             }
         }
     }
-    let failed = || format!("no server of {zone} answered {q_name}").into();
-    second_best.map(Reply::Fallback).ok_or_else(failed)
+    second_best.ok_or_else(|| format!("no server of {zone} answered {q_name}").into())
 }
 
 /// Every nameserver reply comes through here. Its AD bit vouches for nothing:
