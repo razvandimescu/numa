@@ -297,37 +297,40 @@ fn has_soa(response: &DnsPacket) -> bool {
     response.authorities.iter().any(soa)
 }
 
-/// RFC 1034 §5.3.3: drop a server that fails the query or whose NS records do
-/// not lead closer to QNAME and ask the next one.
-fn is_lame(response: &DnsPacket, zone: &str, qname: &str) -> bool {
+/// What a reply from a server of `zone` gives the walk.
+enum Reply {
+    Answer(DnsPacket),
+    Referral(Delegation),
+    /// Another server of `zone` may still send an address: the root has those of
+    /// all TLD servers and a parent those of the servers inside its child (RFC 9471).
+    Fallback(Delegation),
+}
+
+/// RFC 1034 §5.3.3: `None` drops a server that fails the query or whose NS records
+/// do not lead closer to QNAME. Only the child can resolve a name inside it, so a
+/// referral without an address leads on only through a server named outside the
+/// child (Unbound's `iter_dp_is_useless`).
+fn classify(reply: DnsPacket, zone: &str, qname: &str, cache: &RwLock<DnsCache>) -> Option<Reply> {
     use ResultCode::{NOTIMP, NXDOMAIN, REFUSED, SERVFAIL};
-    let leads_nowhere = referral_zone(response, zone, qname).is_none();
-    matches!(response.header.rescode, SERVFAIL | NOTIMP | REFUSED)
-        || leads_nowhere && !is_cacheable(response) && ns_records(response).next().is_some()
-        || leads_nowhere && is_minimized(qname, zone) && response.header.rescode != NXDOMAIN
-}
-
-/// Another server of `zone` may still send an address: the root has those of all
-/// TLD servers and a parent those of the servers inside its child (RFC 9471).
-fn lacks_glue(response: &DnsPacket, zone: &str, qname: &str, cache: &RwLock<DnsCache>) -> bool {
-    referral_zone(response, zone, qname).is_some_and(|child| {
-        let ns_names = extract_ns_names(response, &child);
-        let known = |ns_name: &String| {
-            zone_in_bailiwick(ns_name, zone) && !glue_addrs_for(response, ns_name).is_empty()
-                || !addrs_from_cache(cache, ns_name).is_empty()
-        };
-        let inside = |ns_name: &String| zone_in_bailiwick(ns_name, &child);
-        !ns_names.iter().any(known) && (zone == "." || ns_names.iter().any(inside))
-    })
-}
-
-/// Only the child can resolve a name inside it, so without glue a referral leads
-/// on only through a server named outside the child (Unbound's `iter_dp_is_useless`).
-fn leads_out_of_the_child(response: &DnsPacket, zone: &str, qname: &str) -> bool {
-    referral_zone(response, zone, qname).is_some_and(|child| {
-        let outside = |ns_name: &String| !zone_in_bailiwick(ns_name, &child);
-        extract_ns_names(response, &child).iter().any(outside)
-    })
+    if matches!(reply.header.rescode, SERVFAIL | NOTIMP | REFUSED) {
+        return None;
+    }
+    let Some(child) = referral_zone(&reply, zone, qname) else {
+        let stray_ns = !is_cacheable(&reply) && ns_records(&reply).next().is_some();
+        let answered_a_shorter_name = is_minimized(qname, zone) && reply.header.rescode != NXDOMAIN;
+        return (!stray_ns && !answered_a_shorter_name).then_some(Reply::Answer(reply));
+    };
+    let next = Delegation::new(reply, zone, child, cache);
+    let inside = |ns_name: &String| zone_in_bailiwick(ns_name, &next.child);
+    if !next.addrs.is_empty() {
+        Some(Reply::Referral(next))
+    } else if next.glueless.iter().all(inside) {
+        None
+    } else if zone == "." || next.glueless.iter().any(inside) {
+        Some(Reply::Fallback(next))
+    } else {
+        Some(Reply::Referral(next))
+    }
 }
 
 /// A glue-less NS name costs its own walk, so it waits until every server before
@@ -386,59 +389,60 @@ async fn walk(
             reply = send_query_hedged(&zone, qname, qtype, addrs, &mut asked, cache, srtt, budget)
                 .await;
         }
-        let response = reply?;
-
-        let Some(child) = referral_zone(&response, &zone, qname) else {
-            if answers_at_chain_end(&response, qname, qtype) || qtype == QueryType::CNAME {
-                return Ok(response);
+        let response = match reply? {
+            Reply::Answer(response) => response,
+            Reply::Referral(next) | Reply::Fallback(next) => {
+                next.remember(&mut cache.write().unwrap(), &zone);
+                (zone, ns_addrs, glueless) = (next.child, next.addrs, next.glueless);
+                continue;
             }
-
-            let mut visited = HashSet::from([qname.to_ascii_lowercase()]);
-            if let Some(cname_target) = follow_cname_links(&response, qname, &mut visited)
-                .map_err(|()| "CNAME loop in response")?
-            {
-                if cname_depth >= MAX_CNAME_DEPTH {
-                    return Err("max CNAME depth exceeded".into());
-                }
-                debug!("recursive: chasing CNAME {} -> {}", qname, cname_target);
-                // Read the cache but never write the target: it is validated
-                // only as part of the combined answer, so on its own it must
-                // not reach clients.
-                let cached = cache.read().unwrap().lookup(&cname_target, qtype);
-                let final_resp = match cached {
-                    Some(resp) if resp.header.rescode == ResultCode::SERVFAIL => {
-                        return Err(format!("{cname_target} has just failed").into());
-                    }
-                    Some(resp) => resp,
-                    None => {
-                        Box::pin(walk(
-                            &cname_target,
-                            qtype,
-                            cache,
-                            root_hints,
-                            srtt,
-                            0,
-                            cname_depth + 1,
-                            budget,
-                        ))
-                        .await?
-                    }
-                };
-
-                return Ok(join_cname_target(
-                    response,
-                    &cname_target,
-                    final_resp,
-                    qtype,
-                ));
-            }
-
-            return Ok(response);
         };
-        cache_ns_delegation(&mut cache.write().unwrap(), &child, &response);
-        cache_ds_from_authority(&mut cache.write().unwrap(), &response, &zone);
-        (ns_addrs, glueless) = resolve_ns_addrs_from_glue(response, &zone, &child, cache);
-        zone = child;
+
+        if answers_at_chain_end(&response, qname, qtype) || qtype == QueryType::CNAME {
+            return Ok(response);
+        }
+
+        let mut visited = HashSet::from([qname.to_ascii_lowercase()]);
+        if let Some(cname_target) = follow_cname_links(&response, qname, &mut visited)
+            .map_err(|()| "CNAME loop in response")?
+        {
+            if cname_depth >= MAX_CNAME_DEPTH {
+                return Err("max CNAME depth exceeded".into());
+            }
+            debug!("recursive: chasing CNAME {} -> {}", qname, cname_target);
+            // Read the cache but never write the target: it is validated
+            // only as part of the combined answer, so on its own it must
+            // not reach clients.
+            let cached = cache.read().unwrap().lookup(&cname_target, qtype);
+            let final_resp = match cached {
+                Some(resp) if resp.header.rescode == ResultCode::SERVFAIL => {
+                    return Err(format!("{cname_target} has just failed").into());
+                }
+                Some(resp) => resp,
+                None => {
+                    Box::pin(walk(
+                        &cname_target,
+                        qtype,
+                        cache,
+                        root_hints,
+                        srtt,
+                        0,
+                        cname_depth + 1,
+                        budget,
+                    ))
+                    .await?
+                }
+            };
+
+            return Ok(join_cname_target(
+                response,
+                &cname_target,
+                final_resp,
+                qtype,
+            ));
+        }
+
+        return Ok(response);
     }
 
     Err(format!("recursive resolution exhausted for {}", qname).into())
@@ -463,10 +467,10 @@ fn find_closest_ns(
         let cached = cache.read().unwrap().lookup_for_walk(zone, QueryType::NS);
         if let Some(mut cached) = cached {
             cached.resources.clear();
-            let (addrs, glueless) = resolve_ns_addrs_from_glue(cached, zone, zone, cache);
-            if !addrs.is_empty() {
+            let next = Delegation::new(cached, zone, zone.to_string(), cache);
+            if !next.addrs.is_empty() {
                 debug!("recursive: starting from cached NS for zone '{}'", zone);
-                return (zone.to_string(), addrs, glueless);
+                return (next.child, next.addrs, next.glueless);
             }
         }
     }
@@ -485,32 +489,46 @@ fn ns_records(response: &DnsPacket) -> impl Iterator<Item = &DnsRecord> {
     records.filter(|r| matches!(r, DnsRecord::NS { .. }))
 }
 
-/// Resolve NS addresses from glue records, then cache fallback.
-fn resolve_ns_addrs_from_glue(
-    mut response: DnsPacket,
-    server_zone: &str,
-    zone: &str,
-    cache: &RwLock<DnsCache>,
-) -> (Vec<SocketAddr>, Vec<String>) {
-    // RFC 1034/1035 bailiwick: drop glue whose owner is outside the sending
-    // server's zone (and never cache it); those names fall through to the
-    // caller's glue-less re-resolution, which fetches their real address.
-    let trusted = |glue: &DnsRecord| zone_in_bailiwick(glue.domain(), server_zone);
-    response.resources.retain(trusted);
-    let ns_names = extract_ns_names(&response, zone);
+/// A referral to `child`, with the addresses known for its servers and the names
+/// that still need one.
+struct Delegation {
+    child: String,
+    response: DnsPacket,
+    addrs: Vec<SocketAddr>,
+    glueless: Vec<String>,
+}
 
-    let mut addrs = Vec::new();
-    let mut glueless = ns_names.clone();
-    glueless.retain(|ns_name| {
-        let mut found = glue_addrs_for(&response, ns_name);
-        if found.is_empty() {
-            found = addrs_from_cache(cache, ns_name);
+impl Delegation {
+    /// RFC 1034/1035 bailiwick: glue whose owner is outside the zone of the server
+    /// that sent it is dropped and never cached. Those names are resolved on their own.
+    fn new(mut response: DnsPacket, from: &str, child: String, cache: &RwLock<DnsCache>) -> Self {
+        response
+            .resources
+            .retain(|glue| zone_in_bailiwick(glue.domain(), from));
+        let mut addrs = Vec::new();
+        let mut glueless = extract_ns_names(&response, &child);
+        glueless.retain(|ns_name| {
+            let mut found = glue_addrs_for(&response, ns_name);
+            if found.is_empty() {
+                found = addrs_from_cache(cache, ns_name);
+            }
+            addrs.extend(&found);
+            found.is_empty()
+        });
+        Self {
+            child,
+            response,
+            addrs,
+            glueless,
         }
-        addrs.extend(&found);
-        found.is_empty()
-    });
-    cache_glue(&mut cache.write().unwrap(), &response, &ns_names);
-    (addrs, glueless)
+    }
+
+    fn remember(&self, cache: &mut DnsCache, server_zone: &str) {
+        cache_ns_delegation(cache, &self.child, &self.response);
+        cache_ds_from_authority(cache, &self.response, server_zone);
+        let ns_names = extract_ns_names(&self.response, &self.child);
+        cache_glue(cache, &self.response, &ns_names);
+    }
 }
 
 /// RFC 5452 §6: a referral may only introduce a zone at or below the zone of
@@ -605,7 +623,7 @@ fn glue_addrs_for(response: &DnsPacket, ns_name: &str) -> Vec<SocketAddr> {
 
 /// Caches whatever `ns_names` it is handed with no bailiwick check — callers
 /// must pre-filter to owners in-bailiwick of the sending server (see
-/// `resolve_ns_addrs_from_glue`). Prime is exempt: it sources glue from root.
+/// `Delegation::new`). Prime is exempt: it sources glue from root.
 fn cache_glue(cache: &mut DnsCache, response: &DnsPacket, ns_names: &[String]) {
     for ns_name in ns_names {
         let mut a_pkt: Option<DnsPacket> = None;
@@ -746,7 +764,7 @@ async fn send_query_hedged(
     cache: &RwLock<DnsCache>,
     srtt: &RwLock<SrttCache>,
     budget: &AtomicUsize,
-) -> crate::Result<DnsPacket> {
+) -> crate::Result<Reply> {
     let (q_name, q_type) = minimize_query(qname, qtype, zone);
     servers.retain(|&server| asked.insert(server));
     srtt.read().unwrap().sort_by_udp_rtt(&mut servers);
@@ -770,23 +788,19 @@ async fn send_query_hedged(
                 Some(_) => continue,
             };
             while let Ok(Some((server, reply))) = timeout(head_start, open.next()).await {
-                match reply {
-                    Ok(r) if is_lame(&r, zone, qname) => debug!(
-                        "recursive: {server} lame for {zone}: {:?}",
-                        r.header.rescode
-                    ),
-                    Ok(r) if lacks_glue(&r, zone, qname, cache) => {
-                        if leads_out_of_the_child(&r, zone, qname) {
-                            second_best.get_or_insert(r);
-                        }
+                match reply.map(|r| classify(r, zone, qname, cache)) {
+                    Ok(Some(Reply::Fallback(next))) => {
+                        second_best.get_or_insert(next);
                     }
-                    Ok(r) => return Ok(r),
+                    Ok(Some(usable)) => return Ok(usable),
+                    Ok(None) => debug!("recursive: {server} lame for {zone}"),
                     Err(e) => debug!("recursive: {server} failed: {e}"),
                 }
             }
         }
     }
-    second_best.ok_or_else(|| format!("no server of {zone} answered {q_name}").into())
+    let failed = || format!("no server of {zone} answered {q_name}").into();
+    second_best.map(Reply::Fallback).ok_or_else(failed)
 }
 
 /// Every nameserver reply comes through here. Its AD bit vouches for nothing:
@@ -1180,12 +1194,16 @@ mod tests {
             ttl: 3600,
         });
 
-        let (addrs, _) =
-            resolve_ns_addrs_from_glue(resp, "attacker.com", "sub.attacker.com", &cache);
-        assert!(addrs.is_empty(), "out-of-bailiwick glue must not be used");
+        let next = Delegation::new(resp, "attacker.com", "sub.attacker.com".into(), &cache);
+        next.remember(&mut cache.write().unwrap(), "attacker.com");
+        assert!(
+            next.addrs.is_empty(),
+            "out-of-bailiwick glue must not be used"
+        );
         let outside = ("ns.other", Some(Ipv4Addr::new(6, 6, 6, 6)));
         let reply = referral("a.zone", &[outside, ("ns.a.zone", None)]);
-        assert!(lacks_glue(&reply, "zone", "www.a.zone", &cache));
+        let got = classify(reply, "zone", "www.a.zone", &cache);
+        assert!(matches!(got, Some(Reply::Fallback(_))));
         assert!(
             cache
                 .read()
@@ -1212,7 +1230,7 @@ mod tests {
             ttl: 3600,
         });
 
-        let (addrs, _) = resolve_ns_addrs_from_glue(resp, "com", "example.com", &cache);
+        let addrs = Delegation::new(resp, "com", "example.com".into(), &cache).addrs;
         assert_eq!(addrs, vec![dns_addr(Ipv4Addr::new(192, 0, 2, 1))]);
     }
 
@@ -1294,7 +1312,7 @@ mod tests {
             ttl: 172800,
         });
 
-        let (addrs, _) = resolve_ns_addrs_from_glue(resp, ".", "com", &cache);
+        let addrs = Delegation::new(resp, ".", "com".into(), &cache).addrs;
         assert_eq!(addrs, vec![dns_addr(Ipv4Addr::new(192, 5, 6, 30))]);
     }
 
@@ -1859,13 +1877,16 @@ mod tests {
 
     #[test]
     fn a_foreign_ns_set_beside_a_final_reply_is_not_lame() {
+        let cache = RwLock::new(DnsCache::new(100, 60, 86400));
+        let lame =
+            |reply: &DnsPacket| classify(reply.clone(), "zone", "www.zone", &cache).is_none();
         let mut reply = referral("other", &[("ns.other", None)]);
-        assert!(is_lame(&reply, "zone", "www.zone"));
+        assert!(lame(&reply));
         reply.header.rescode = NXDOMAIN;
-        assert!(!is_lame(&reply, "zone", "www.zone"));
+        assert!(!lame(&reply));
         reply.header.rescode = NOERROR;
         reply.answers = vec![a_record("www.zone", Ipv4Addr::LOCALHOST, 300)];
-        assert!(!is_lame(&reply, "zone", "www.zone"));
+        assert!(!lame(&reply));
     }
 
     #[test]
