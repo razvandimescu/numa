@@ -729,11 +729,7 @@ async fn resolve_for_validation(
     let resolved =
         crate::recursive::resolve_iterative(name, qtype, cache, root_hints, srtt, 0, 0, &spent)
             .await;
-    let spent = spent.into_inner();
-    stats.lock().unwrap().upstream_queries = spent;
-    if resolved.is_err() && spent < crate::recursive::MAX_TOTAL_QUERIES {
-        cache.write().unwrap().remember_failure(name, qtype);
-    }
+    stats.lock().unwrap().upstream_queries = spent.into_inner();
     let pkt = resolved.ok()?;
     cache.write().unwrap().insert(name, qtype, &pkt);
     Some(pkt)

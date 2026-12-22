@@ -265,7 +265,12 @@ pub(crate) fn resolve_iterative<'a>(
             cname_depth,
             budget,
         )
-        .await?;
+        .await
+        .inspect_err(|_| {
+            if budget.load(Ordering::Relaxed) < MAX_TOTAL_QUERIES {
+                cache.write().unwrap().remember_failure(qname, qtype);
+            }
+        })?;
         if is_cacheable(&response) {
             cache.write().unwrap().insert(qname, qtype, &response);
         }
@@ -310,8 +315,9 @@ fn lacks_glue(response: &DnsPacket, zone: &str, qname: &str, cache: &RwLock<DnsC
 
 /// A glue-less NS name costs its own walk, so it waits until every server before
 /// it has failed. A name inside the zone is skipped, as a rule only those servers
-/// can answer for it. Past the query budget a cycle of cached NS sets would
-/// branch without sending a packet.
+/// can answer for it. Its AAAA is asked only when its A lookup answered without
+/// an address. Past the query budget a cycle of cached NS sets would branch
+/// without sending a packet.
 #[allow(clippy::too_many_arguments)]
 async fn walk(
     qname: &str,
@@ -341,7 +347,7 @@ async fn walk(
             let mut addrs = Vec::new();
             for qt in [QueryType::A, QueryType::AAAA] {
                 if addrs.is_empty() {
-                    if let Ok(ns_resp) = resolve_iterative(
+                    let resolved = resolve_iterative(
                         ns_name,
                         qt,
                         cache,
@@ -351,9 +357,12 @@ async fn walk(
                         cname_depth,
                         budget,
                     )
-                    .await
-                    {
-                        addrs.extend(ns_resp.answers.iter().filter_map(record_to_addr));
+                    .await;
+                    match resolved {
+                        Ok(ns_resp) if ns_resp.header.rescode == ResultCode::NOERROR => {
+                            addrs.extend(ns_resp.answers.iter().filter_map(record_to_addr))
+                        }
+                        _ => break,
                     }
                 }
             }
@@ -1755,6 +1764,27 @@ mod tests {
             let got = resolve("www.zone", &cache, &roots, Some(300)).await;
             assert_eq!(got, (Some(NOERROR), 2), "{glue:?}");
         }
+    }
+
+    /// The servers of `site` are named in `old`, whose server refuses everything,
+    /// as a hoster does once the zone is deleted.
+    #[tokio::test]
+    async fn a_nameserver_name_that_failed_is_asked_for_once() {
+        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        reset_udp_state();
+        let lame = mock_ip(rcode_server(REFUSED).await);
+        let root = mock_upstream_by_qname(vec![
+            (
+                "site",
+                referral("site", &[("a.old", None), ("b.old", None)]),
+            ),
+            ("old", referral("old", &[("ns.old", Some(lame))])),
+        ])
+        .await;
+        let cache = RwLock::new(DnsCache::new(100, 60, 86400));
+        let first = resolve("www.site", &cache, &[root], None).await;
+        let next = resolve("ftp.site", &cache, &[root], None).await;
+        assert_eq!((first, next), ((None, 4), (None, 1)));
     }
 
     /// The servers of `a` are named in `b` and the other way round, so without
