@@ -833,11 +833,6 @@ async fn query_server(
 
     let start = Instant::now();
 
-    // IPv6 forced to TCP — our UDP socket is bound to 0.0.0.0
-    if server.is_ipv6() {
-        return tcp_with_srtt(&query, server, srtt, start).await;
-    }
-
     // UDP detected as blocked — go TCP-first
     if UDP_DISABLED.load(Ordering::Acquire) {
         return tcp_with_srtt(&query, server, srtt, start).await;
@@ -859,7 +854,11 @@ async fn query_server(
             Ok(resp)
         }
         Err(e) => {
-            let fails = UDP_FAILURES.fetch_add(1, Ordering::AcqRel) + 1;
+            let fails = if server.is_ipv6() {
+                0
+            } else {
+                UDP_FAILURES.fetch_add(1, Ordering::AcqRel) + 1
+            };
             if fails >= UDP_FAIL_THRESHOLD && !UDP_DISABLED.load(Ordering::Acquire) {
                 UDP_DISABLED.store(true, Ordering::Release);
                 info!(
@@ -2299,6 +2298,32 @@ mod tests {
 
         assert!(!UDP_DISABLED.load(Ordering::Acquire));
         assert_eq!(UDP_FAILURES.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn a_dead_ipv6_nameserver_drops_below_an_unknown_one() {
+        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        reset_udp_state();
+        let dead_v6 = match std::net::UdpSocket::bind("[::1]:0") {
+            Ok(sock) => sock.local_addr().unwrap(),
+            Err(e) => {
+                eprintln!("skipping: IPv6 loopback not available ({e})");
+                return;
+            }
+        };
+        let unknown_v4: SocketAddr = "127.0.0.1:53".parse().unwrap();
+        let srtt = RwLock::new(SrttCache::new(true));
+
+        let _ = send_query("a.test", QueryType::A, dead_v6, &srtt, &AtomicUsize::new(0)).await;
+
+        let mut order = [dead_v6, unknown_v4];
+        srtt.read().unwrap().sort_by_udp_rtt(&mut order);
+        assert_eq!(order[0], unknown_v4);
+        assert_eq!(
+            UDP_FAILURES.load(Ordering::Acquire),
+            0,
+            "an IPv6 failure says nothing about UDP over IPv4"
+        );
     }
 
     /// Test forward_tcp directly — verifies the length-prefixed wire format.
