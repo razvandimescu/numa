@@ -289,10 +289,12 @@ pub(crate) fn resolve_iterative<'a>(
 pub(crate) fn is_cacheable(response: &DnsPacket) -> bool {
     !response.answers.is_empty()
         || response.header.rescode == ResultCode::NXDOMAIN
-        || response
-            .authorities
-            .iter()
-            .any(|r| matches!(r, DnsRecord::SOA { .. }))
+        || has_soa(response)
+}
+
+fn has_soa(response: &DnsPacket) -> bool {
+    let soa = |r: &DnsRecord| matches!(r, DnsRecord::SOA { .. });
+    response.authorities.iter().any(soa)
 }
 
 /// RFC 1034 §5.3.3: drop a server that fails the query or whose NS records do
@@ -517,6 +519,7 @@ pub(crate) fn zone_in_bailiwick(zone: &str, parent: &str) -> bool {
 fn referral_zone(response: &DnsPacket, zone: &str, qname: &str) -> Option<String> {
     let closer = |child: &&str| {
         response.header.rescode != ResultCode::NXDOMAIN
+            && !has_soa(response)
             && (response.answers.is_empty() || is_minimized(qname, zone))
             && !child.eq_ignore_ascii_case(zone)
             && zone_in_bailiwick(child, zone)
@@ -1755,6 +1758,22 @@ mod tests {
                 assert_eq!(got, want, "{parent} sends {first:?}, then {second:?}");
             }
         }
+    }
+
+    /// RFC 2308 §2.2: a NODATA reply may carry the NS set of its zone next to the
+    /// SOA, here from a server of both `zone` and `sub.zone`.
+    #[tokio::test]
+    async fn a_reply_with_an_soa_is_no_referral() {
+        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        reset_udp_state();
+        let lame = Some(mock_ip(rcode_server(REFUSED).await));
+        let mut nodata = referral("sub.zone", &[("ns.sub.zone", lame)]);
+        nodata.authorities.push(soa_record("sub.zone"));
+        let auth = mock_upstream(nodata).await;
+        let cache = RwLock::new(DnsCache::new(100, 60, 86400));
+        cache_ns_set("zone", &[("ns.zone", Some(mock_ip(auth)))], &cache);
+        let got = resolve("www.sub.zone", &cache, &[], None).await;
+        assert_eq!(got, (Some(NOERROR), 1));
     }
 
     /// A server that failed for its own name can still serve this zone.
