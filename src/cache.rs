@@ -54,7 +54,7 @@ struct CacheEntry {
 const STALE_WINDOW: Duration = Duration::from_secs(3600);
 
 /// RFC 9520 §3.2 bands a cached resolution failure at 1s..5min.
-const FAILURE_TTL: u32 = 5;
+pub(crate) const FAILURE_TTL: u32 = 5;
 
 /// RFC 2308 §5: one to three hours works well, beyond a day is problematic.
 const NEGATIVE_MAX_TTL: u32 = 3600;
@@ -363,7 +363,7 @@ impl DnsCache {
 
     /// Backdate an entry so expiry paths can be exercised without sleeping.
     #[cfg(test)]
-    fn age_entry(&mut self, domain: &str, qtype: QueryType, by: Duration) {
+    pub(crate) fn age_entry(&mut self, domain: &str, qtype: QueryType, by: Duration) {
         let entry = self
             .entries
             .get_mut(domain)
