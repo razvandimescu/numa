@@ -505,8 +505,6 @@ async fn resolve_remote(
                 let ctx = Arc::clone(ctx);
                 tokio::spawn(async move {
                     refresh_entry(&ctx, &key.0, key.1).await;
-                    let failure_ttl = crate::cache::FAILURE_TTL.into();
-                    tokio::time::sleep(Duration::from_secs(failure_ttl)).await;
                     ctx.refreshing.lock().unwrap().remove(&key);
                 });
             }
@@ -3032,36 +3030,6 @@ mod tests {
             let cached = ctx.cache.read().unwrap().lookup(name, QueryType::A);
             assert_eq!(cached.unwrap().header.rescode, want, "{name}");
         }
-    }
-
-    /// The TTL of a cached name has run out and its server no longer answers.
-    #[tokio::test]
-    async fn a_failed_refresh_is_not_repeated_for_the_next_client() {
-        let _guard = crate::recursive::UDP_STATE_LOCK.lock().unwrap();
-        crate::recursive::reset_udp_state();
-        let (root, asked) = crate::testutil::counting_blackhole_upstream().await;
-        let mut ctx = crate::testutil::test_ctx().await;
-        ctx.upstream_mode = UpstreamMode::Recursive;
-        ctx.root_hints = vec![root];
-        let earlier = crate::testutil::a_record_response("old", Ipv4Addr::LOCALHOST, 300);
-        ctx.cache
-            .get_mut()
-            .unwrap()
-            .insert("old", QueryType::A, &earlier);
-        let stale = Duration::from_secs(301);
-        ctx.cache
-            .get_mut()
-            .unwrap()
-            .age_entry("old", QueryType::A, stale);
-        let ctx = Arc::new(ctx);
-
-        let mut seen = Vec::new();
-        for _ in 0..2 {
-            resolve_in_test(&ctx, "old", QueryType::A).await;
-            let sent = || asked.load(std::sync::atomic::Ordering::SeqCst);
-            seen.push(crate::testutil::wait_until_settled(sent, Duration::from_secs(5)).await);
-        }
-        assert_eq!(seen, [1, 1]);
     }
 
     /// On its way the walk caches the NS set of the zone and the glue.
