@@ -105,6 +105,20 @@ pub fn cname_record(domain: &str, host: &str, ttl: u32) -> DnsRecord {
     }
 }
 
+pub fn soa_record(zone: &str) -> DnsRecord {
+    DnsRecord::SOA {
+        domain: zone.into(),
+        mname: format!("ns.{zone}"),
+        rname: format!("hostmaster.{zone}"),
+        serial: 1,
+        refresh: 7200,
+        retry: 3600,
+        expire: 1209600,
+        minimum: 3600,
+        ttl: 3600,
+    }
+}
+
 pub fn zone(domain: &str, record_type: &str, value: &str) -> ZoneRecord {
     ZoneRecord {
         domain: domain.into(),

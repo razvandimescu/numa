@@ -284,13 +284,14 @@ pub(crate) fn is_cacheable(response: &DnsPacket) -> bool {
             .any(|r| matches!(r, DnsRecord::SOA { .. }))
 }
 
-/// RFC 1034 §5.3.3: drop a server that fails the query or refers out of its
-/// own zone and ask the next one.
-fn is_lame(response: &DnsPacket, zone: &str) -> bool {
+/// RFC 1034 §5.3.3: drop a server that fails the query or whose NS records do
+/// not lead closer to QNAME and ask the next one.
+fn is_lame(response: &DnsPacket, zone: &str, qname: &str) -> bool {
     use ResultCode::{NOTIMP, REFUSED, SERVFAIL};
-    let foreign = |child: String| !zone_in_bailiwick(&child, zone);
     matches!(response.header.rescode, SERVFAIL | NOTIMP | REFUSED)
-        || !is_cacheable(response) && referral_zone(response).is_some_and(foreign)
+        || !is_cacheable(response)
+            && ns_records(response).next().is_some()
+            && referral_zone(response, zone, qname).is_none()
 }
 
 /// A glue-less NS name costs its own walk, so it waits until every server before
@@ -394,7 +395,7 @@ async fn walk(
             return Ok(response);
         }
 
-        let child = match referral_zone(&response) {
+        let child = match referral_zone(&response, &zone, q_name) {
             Some(child) => child,
             None if q_name == qname => return Ok(response),
             None => return Err(format!("no delegation for {}", q_name).into()),
@@ -487,8 +488,14 @@ pub(crate) fn zone_in_bailiwick(zone: &str, parent: &str) -> bool {
             .any(|name| name.eq_ignore_ascii_case(parent))
 }
 
-fn referral_zone(response: &DnsPacket) -> Option<String> {
-    ns_records(response).next().map(|r| r.domain().to_string())
+fn referral_zone(response: &DnsPacket, zone: &str, qname: &str) -> Option<String> {
+    let closer = |child: &&str| {
+        !child.eq_ignore_ascii_case(zone)
+            && zone_in_bailiwick(child, zone)
+            && zone_in_bailiwick(qname, child)
+    };
+    let mut children = ns_records(response).map(DnsRecord::domain);
+    children.find(closer).map(String::from)
 }
 
 /// `name` and its ancestors below the root, root side first; `\.` stays in its label.
@@ -714,7 +721,7 @@ async fn send_query_hedged(
             };
             while let Ok(Some((server, reply))) = timeout(head_start, open.next()).await {
                 match reply {
-                    Ok(r) if !is_lame(&r, zone) => return Ok(r),
+                    Ok(r) if !is_lame(&r, zone, qname) => return Ok(r),
                     Ok(r) => debug!(
                         "recursive: {server} lame for {zone}: {:?}",
                         r.header.rescode
@@ -1619,6 +1626,10 @@ mod tests {
         let good = mock_ip(rcode_server(NOERROR).await);
         let out_of_zone = referral("victim", &[("c.zone", Some(good))]);
         let evil = mock_ip(mock_upstream(out_of_zone).await);
+        let mut own_zone = referral("zone", &[("own.zone", None), ("good.zone", None)]);
+        let own = mock_ip(mock_upstream(own_zone.clone()).await);
+        own_zone.authorities.push(soa_record("zone"));
+        let nodata = mock_ip(mock_upstream(own_zone).await);
         let root = mock_upstream(a_record_response("good", good, 300)).await;
 
         for (ns, want) in [
@@ -1626,6 +1637,14 @@ mod tests {
             ([("lame.zone", Some(lame)), ("b.zone", None)], (None, 1)),
             ([("evil.zone", Some(evil)), ("b.zone", None)], (None, 1)),
             ([("a.zone", Some(lame)), ("b.zone", Some(lame))], (None, 1)),
+            (
+                [("own.zone", Some(own)), ("good.zone", Some(good))],
+                (Some(NOERROR), 2),
+            ),
+            (
+                [("nodata.zone", Some(nodata)), ("b.zone", None)],
+                (Some(NOERROR), 1),
+            ),
         ] {
             let cache = RwLock::new(DnsCache::new(100, 60, 86400));
             cache_ns_set("zone", &ns, &cache);
@@ -1666,12 +1685,27 @@ mod tests {
     #[test]
     fn a_foreign_ns_set_beside_a_final_reply_is_not_lame() {
         let mut reply = referral("other", &[("ns.other", None)]);
-        assert!(is_lame(&reply, "zone"));
+        assert!(is_lame(&reply, "zone", "www.zone"));
         reply.header.rescode = NXDOMAIN;
-        assert!(!is_lame(&reply, "zone"));
+        assert!(!is_lame(&reply, "zone", "www.zone"));
         reply.header.rescode = NOERROR;
         reply.answers = vec![a_record("www.zone", Ipv4Addr::LOCALHOST, 300)];
-        assert!(!is_lame(&reply, "zone"));
+        assert!(!is_lame(&reply, "zone", "www.zone"));
+    }
+
+    #[test]
+    fn a_referral_must_lead_closer_to_the_name() {
+        for (child, closer) in [
+            ("www.zone", true),
+            ("Zone", false),
+            ("other.zone", false),
+            ("other", false),
+            (".", false),
+        ] {
+            let reply = referral(child, &[("ns", None)]);
+            let child = closer.then(|| child.to_string());
+            assert_eq!(referral_zone(&reply, "zone", "a.www.zone"), child);
+        }
     }
 
     #[tokio::test]

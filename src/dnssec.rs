@@ -1582,6 +1582,7 @@ fn validate_denial(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::soa_record;
 
     #[test]
     fn key_tag_matches_published_root_anchor() {
@@ -3098,7 +3099,7 @@ mod tests {
         let mut denial = DnsPacket::query(0, "nope.test", QueryType::A);
         denial.header.rescode = crate::header::ResultCode::NXDOMAIN;
         denial.authorities = [
-            signed_by_test(&ksk, &[soa("test"), nsec("test", "z.test")]),
+            signed_by_test(&ksk, &[soa_record("test"), nsec("test", "z.test")]),
             vec![ns],
         ]
         .concat();
@@ -3118,8 +3119,11 @@ mod tests {
         let (ksk, anchors) = seed_chained_test_zone(&cache);
         let proof = signed_by_test(&ksk, &[nsec("test", "z.test")]);
         for (soa, want) in [
-            (signed_by_test(&ksk, &[soa("test")]), DnssecStatus::Secure),
-            (vec![soa("test")], DnssecStatus::Bogus),
+            (
+                signed_by_test(&ksk, &[soa_record("test")]),
+                DnssecStatus::Secure,
+            ),
+            (vec![soa_record("test")], DnssecStatus::Bogus),
         ] {
             let mut nxdomain = DnsPacket::query(0, "nope.test", QueryType::A);
             nxdomain.header.rescode = crate::header::ResultCode::NXDOMAIN;
@@ -3751,22 +3755,8 @@ mod tests {
                 .authorities
                 .push(mk_rrsig(key, zone, r.query_type(), &[r]));
         }
-        answer.authorities.push(soa(zone));
+        answer.authorities.push(soa_record(zone));
         cache.write().unwrap().insert(name, QueryType::DS, &answer);
-    }
-
-    fn soa(zone: &str) -> DnsRecord {
-        DnsRecord::SOA {
-            domain: zone.into(),
-            mname: format!("ns.{zone}"),
-            rname: format!("hostmaster.{zone}"),
-            serial: 1,
-            refresh: 7200,
-            retry: 3600,
-            expire: 1209600,
-            minimum: 3600,
-            ttl: 3600,
-        }
     }
 
     /// Each record followed by its RRSIG from the chained zone "test".
