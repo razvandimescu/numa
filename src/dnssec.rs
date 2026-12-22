@@ -698,7 +698,11 @@ async fn fetch_dnskeys(
     if signature_budget_spent(stats) {
         return Vec::new();
     }
-    if let Some(pkt) = cache.read().unwrap().lookup(zone, QueryType::DNSKEY) {
+    if let Some(pkt) = cache
+        .read()
+        .unwrap()
+        .lookup_for_walk(zone, QueryType::DNSKEY)
+    {
         stats.lock().unwrap().dnskey_cache_hits += 1;
         trace!(
             "dnssec: fetch_dnskeys('{}') cache hit — {} records",
@@ -731,7 +735,7 @@ async fn resolve_for_validation(
             .await;
     stats.lock().unwrap().upstream_queries = spent.into_inner();
     let pkt = resolved.ok()?;
-    cache.write().unwrap().insert(name, qtype, &pkt);
+    cache.write().unwrap().insert_for_walk(name, qtype, &pkt);
     Some(pkt)
 }
 
@@ -745,7 +749,7 @@ async fn fetch_ds(
     if signature_budget_spent(stats) {
         return DnsPacket::new();
     }
-    if let Some(pkt) = cache.read().unwrap().lookup(child, QueryType::DS) {
+    if let Some(pkt) = cache.read().unwrap().lookup_for_walk(child, QueryType::DS) {
         stats.lock().unwrap().ds_cache_hits += 1;
         return pkt;
     }
@@ -1963,7 +1967,10 @@ mod tests {
         for (spent, want) in [(crate::recursive::MAX_TOTAL_QUERIES, false), (0, true)] {
             stats.lock().unwrap().upstream_queries = spent;
             fetch_dnskeys("zone", &cache, &[], &srtt, &stats).await;
-            let cached = cache.read().unwrap().lookup("zone", QueryType::DNSKEY);
+            let cached = cache
+                .read()
+                .unwrap()
+                .lookup_for_walk("zone", QueryType::DNSKEY);
             assert_eq!(cached.is_some(), want, "{spent} queries spent");
         }
     }

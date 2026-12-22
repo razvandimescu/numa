@@ -3049,6 +3049,27 @@ mod tests {
         }
     }
 
+    /// A referral is no answer (RFC 2181 §5.4.1).
+    #[tokio::test]
+    async fn a_walk_through_a_zone_leaves_no_answer_for_a_client() {
+        use crate::testutil::{mock_ip, mock_upstream, rcode_server, referral};
+        let _guard = crate::recursive::UDP_STATE_LOCK.lock().unwrap();
+        crate::recursive::reset_udp_state();
+        let good = mock_ip(rcode_server(ResultCode::NOERROR).await);
+        let root = mock_upstream(referral("zone", &[("ns.zone", Some(good))])).await;
+        let ctx = Arc::new(strict_recursive_ctx(root).await);
+        resolve_in_test(&ctx, "www.zone", QueryType::A).await;
+        let walked = [
+            ("zone", QueryType::NS),
+            ("ns.zone", QueryType::A),
+            (".", QueryType::DNSKEY),
+        ];
+        for (name, qtype) in walked {
+            let (_, path) = resolve_in_test(&ctx, name, qtype).await;
+            assert_ne!(path, QueryPath::Cached, "{name}");
+        }
+    }
+
     #[tokio::test]
     async fn coalesced_followers_get_the_validated_answer() {
         let _guard = crate::recursive::UDP_STATE_LOCK.lock().unwrap();

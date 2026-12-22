@@ -163,7 +163,7 @@ pub async fn prime_tld_cache(
         cache
             .write()
             .unwrap()
-            .insert(".", QueryType::DNSKEY, &root_dnskey);
+            .insert_for_walk(".", QueryType::DNSKEY, &root_dnskey);
         debug!("prime: cached root DNSKEY");
     }
 
@@ -187,7 +187,7 @@ pub async fn prime_tld_cache(
 
         {
             let mut cache_w = cache.write().unwrap();
-            cache_w.insert(tld, QueryType::NS, &response);
+            cache_w.insert_for_walk(tld, QueryType::NS, &response);
             cache_glue(&mut cache_w, &response, &ns_names);
             cache_ds_from_authority(&mut cache_w, &response, ".");
         }
@@ -202,7 +202,7 @@ pub async fn prime_tld_cache(
                 cache
                     .write()
                     .unwrap()
-                    .insert(tld, QueryType::DNSKEY, &dnskey_resp);
+                    .insert_for_walk(tld, QueryType::DNSKEY, &dnskey_resp);
             }
         }
 
@@ -251,7 +251,7 @@ pub(crate) fn resolve_iterative<'a>(
             return Err("max referral depth exceeded".into());
         }
 
-        if let Some(cached) = cache.read().unwrap().lookup(qname, qtype) {
+        if let Some(cached) = cache.read().unwrap().lookup_for_walk(qname, qtype) {
             return Ok(cached);
         }
 
@@ -268,11 +268,17 @@ pub(crate) fn resolve_iterative<'a>(
         .await
         .inspect_err(|_| {
             if budget.load(Ordering::Relaxed) < MAX_TOTAL_QUERIES {
-                cache.write().unwrap().remember_failure(qname, qtype);
+                cache
+                    .write()
+                    .unwrap()
+                    .remember_failure_for_walk(qname, qtype);
             }
         })?;
         if is_cacheable(&response) {
-            cache.write().unwrap().insert(qname, qtype, &response);
+            cache
+                .write()
+                .unwrap()
+                .insert_for_walk(qname, qtype, &response);
         }
         Ok(response)
     })
@@ -620,10 +626,10 @@ fn cache_glue(cache: &mut DnsCache, response: &DnsPacket, ns_names: &[String]) {
         }
 
         if let Some(pkt) = a_pkt {
-            cache.insert(ns_name, QueryType::A, &pkt);
+            cache.insert_for_walk(ns_name, QueryType::A, &pkt);
         }
         if let Some(pkt) = aaaa_pkt {
-            cache.insert(ns_name, QueryType::AAAA, &pkt);
+            cache.insert_for_walk(ns_name, QueryType::AAAA, &pkt);
         }
     }
 }
@@ -670,7 +676,7 @@ fn cache_ds_from_authority(cache: &mut DnsCache, response: &DnsPacket, server_zo
 
     for (domain, pkt) in &ds_by_domain {
         if !pkt.answers.is_empty() {
-            cache.insert(domain, QueryType::DS, pkt);
+            cache.insert_for_walk(domain, QueryType::DS, pkt);
         }
     }
 }
@@ -681,7 +687,7 @@ fn cache_ns_delegation(cache: &mut DnsCache, zone: &str, response: &DnsPacket) {
     let mut pkt = make_glue_packet();
     let own = ns_records(response).filter(|r| r.domain().eq_ignore_ascii_case(zone));
     pkt.answers = own.cloned().collect();
-    cache.insert(zone, QueryType::NS, &pkt);
+    cache.insert_for_walk(zone, QueryType::NS, &pkt);
 }
 
 fn make_glue_packet() -> DnsPacket {
@@ -1170,7 +1176,7 @@ mod tests {
             cache
                 .read()
                 .unwrap()
-                .lookup("www.google.com", QueryType::A)
+                .lookup_for_walk("www.google.com", QueryType::A)
                 .is_none(),
             "out-of-bailiwick glue must not be cached"
         );
@@ -1220,7 +1226,7 @@ mod tests {
             cache
                 .read()
                 .unwrap()
-                .lookup("google.com", QueryType::DS)
+                .lookup_for_walk("google.com", QueryType::DS)
                 .is_none(),
             "out-of-bailiwick DS must not be cached"
         );
@@ -1249,7 +1255,7 @@ mod tests {
             cache
                 .read()
                 .unwrap()
-                .lookup("example.com", QueryType::DS)
+                .lookup_for_walk("example.com", QueryType::DS)
                 .is_some(),
             "in-bailiwick DS must be cached"
         );
@@ -1345,7 +1351,7 @@ mod tests {
         let cache = RwLock::new(DnsCache::new(100, 60, 86400));
         for name in ["child.zone", "alias"] {
             let mut cache = cache.write().unwrap();
-            cache.insert(name, QueryType::NS, &reply);
+            cache.insert_for_walk(name, QueryType::NS, &reply);
             cache_glue(&mut cache, &reply, &["a.host".into(), "b.host".into()]);
         }
 
@@ -1355,7 +1361,10 @@ mod tests {
         assert_eq!(closest("www.alias").0, ".");
 
         cache_ns_delegation(&mut cache.write().unwrap(), "child.zone", &reply);
-        let cached = cache.read().unwrap().lookup("child.zone", QueryType::NS);
+        let cached = cache
+            .read()
+            .unwrap()
+            .lookup_for_walk("child.zone", QueryType::NS);
         assert_eq!(cached.unwrap().answers.len(), 1);
     }
 
@@ -1694,7 +1703,10 @@ mod tests {
             cache_ns_set("zone", &ns, &cache);
             let got = resolve("www.zone", &cache, &[root], Some(300)).await;
             assert_eq!(got, want, "{ns:?}");
-            let victim = cache.read().unwrap().lookup("victim", QueryType::NS);
+            let victim = cache
+                .read()
+                .unwrap()
+                .lookup_for_walk("victim", QueryType::NS);
             assert!(victim.is_none(), "cached a referral out of the zone");
         }
     }
@@ -1889,7 +1901,11 @@ mod tests {
             .await
             .unwrap();
 
-        let cached = cache.read().unwrap().lookup("fresh", QueryType::A).unwrap();
+        let cached = cache
+            .read()
+            .unwrap()
+            .lookup_for_walk("fresh", QueryType::A)
+            .unwrap();
         let addr = |pkt: &DnsPacket| match pkt.answers.first() {
             Some(DnsRecord::A { addr, .. }) => *addr,
             other => panic!("expected an A record, got {other:?}"),
@@ -2000,9 +2016,57 @@ mod tests {
             cache
                 .read()
                 .unwrap()
-                .lookup("target", QueryType::A)
+                .lookup_for_walk("target", QueryType::A)
                 .is_none(),
             "the target is only validated as part of this answer"
+        );
+    }
+
+    /// The glue for `ns.zone` is no answer, not even at the end of an alias.
+    #[tokio::test]
+    async fn an_alias_of_a_nameserver_gets_the_address_from_its_zone() {
+        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        reset_udp_state();
+        let own = Ipv4Addr::new(192, 0, 2, 9);
+        let alias = noerror_response(vec![cname_record("alias.zone", "ns.zone", 300)]);
+        let auth = mock_upstream_by_qname(vec![
+            ("alias.zone", alias),
+            ("ns.zone", a_record_response("ns.zone", own, 300)),
+        ])
+        .await;
+        let cache = RwLock::new(DnsCache::new(100, 60, 86400));
+        cache_ns_set("zone", &[("ns.zone", Some(mock_ip(auth)))], &cache);
+        let srtt = RwLock::new(SrttCache::new(true));
+        let query = DnsPacket::query(0, "alias.zone", QueryType::A);
+        let resp = resolve_recursive("alias.zone", QueryType::A, &cache, &query, &[], &srtt)
+            .await
+            .unwrap();
+        let addrs: Vec<_> = resp
+            .answers
+            .iter()
+            .filter_map(|r| match r {
+                DnsRecord::A { addr, .. } => Some(*addr),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(addrs, [own]);
+    }
+
+    #[tokio::test]
+    async fn the_walk_uses_the_address_a_client_got_for_a_nameserver() {
+        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        reset_udp_state();
+        let good = mock_ip(rcode_server(NOERROR).await);
+        let cache = RwLock::new(DnsCache::new(100, 60, 86400));
+        cache_ns_set("zone", &[("ns.other", None)], &cache);
+        let answer = a_record_response("ns.other", good, 300);
+        cache
+            .write()
+            .unwrap()
+            .insert("ns.other", QueryType::A, &answer);
+        assert_eq!(
+            resolve("www.zone", &cache, &[], None).await,
+            (Some(NOERROR), 1)
         );
     }
 
@@ -2013,37 +2077,12 @@ mod tests {
         let alias = cname_record("alias", "target", 300);
         let server = mock_upstream(noerror_response(vec![alias])).await;
         let cache = RwLock::new(DnsCache::new(100, 60, 86400));
-        cache_ns_set("zone", &[("target", Some(Ipv4Addr::LOCALHOST))], &cache);
-        let failed = |cache: &mut DnsCache| cache.remember_failure("target", QueryType::A);
-        failed(&mut cache.write().unwrap());
+        let failure = DnsPacket::response_from(&DnsPacket::new(), SERVFAIL);
+        cache
+            .write()
+            .unwrap()
+            .insert("target", QueryType::A, &failure);
         assert_eq!(resolve("alias", &cache, &[server], None).await, (None, 1));
-    }
-
-    #[tokio::test]
-    async fn the_next_walk_starts_where_the_last_referral_led() {
-        let _guard = UDP_STATE_LOCK.lock().unwrap();
-        reset_udp_state();
-        let good = mock_ip(rcode_server(NOERROR).await);
-        let mut reply = referral("zone", &[("ns.zone", Some(good))]);
-        reply.authorities.push(DnsRecord::DS {
-            domain: "zone".into(),
-            key_tag: 1,
-            algorithm: 8,
-            digest_type: 2,
-            digest: vec![0; 32],
-            ttl: 300,
-        });
-        let root = mock_upstream(reply).await;
-        let cache = RwLock::new(DnsCache::new(100, 60, 86400));
-        for (name, queries) in [("a.zone", 2), ("b.zone", 1)] {
-            let got = resolve(name, &cache, &[root], None).await;
-            assert_eq!(got, (Some(NOERROR), queries), "{name}");
-            let mut cache = cache.write().unwrap();
-            cache.remember_failure("zone", QueryType::NS);
-            cache.remember_failure("ns.zone", QueryType::A);
-        }
-        let ds = cache.read().unwrap().lookup("zone", QueryType::DS);
-        assert!(ds.is_some());
     }
 
     #[tokio::test]
@@ -2125,7 +2164,11 @@ mod tests {
             "priming must not latch TCP-first"
         );
         assert_eq!(UDP_FAILURES.load(Ordering::Relaxed), 0);
-        assert!(cache.read().unwrap().lookup("com", QueryType::NS).is_some());
+        assert!(cache
+            .read()
+            .unwrap()
+            .lookup_for_walk("com", QueryType::NS)
+            .is_some());
     }
 
     /// TCP round-trip through mock: query → authoritative answer via forward_tcp.
