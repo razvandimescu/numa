@@ -287,11 +287,25 @@ pub(crate) fn is_cacheable(response: &DnsPacket) -> bool {
 /// RFC 1034 §5.3.3: drop a server that fails the query or whose NS records do
 /// not lead closer to QNAME and ask the next one.
 fn is_lame(response: &DnsPacket, zone: &str, qname: &str) -> bool {
-    use ResultCode::{NOTIMP, REFUSED, SERVFAIL};
+    use ResultCode::{NOTIMP, NXDOMAIN, REFUSED, SERVFAIL};
+    let leads_nowhere = referral_zone(response, zone, qname).is_none();
     matches!(response.header.rescode, SERVFAIL | NOTIMP | REFUSED)
-        || !is_cacheable(response)
-            && ns_records(response).next().is_some()
-            && referral_zone(response, zone, qname).is_none()
+        || leads_nowhere && !is_cacheable(response) && ns_records(response).next().is_some()
+        || leads_nowhere && is_minimized(qname, zone) && response.header.rescode != NXDOMAIN
+}
+
+/// Another server of `zone` may still send an address: the root has those of all
+/// TLD servers and a parent those of the servers inside its child (RFC 9471).
+fn lacks_glue(response: &DnsPacket, zone: &str, qname: &str, cache: &RwLock<DnsCache>) -> bool {
+    referral_zone(response, zone, qname).is_some_and(|child| {
+        let ns_names = extract_ns_names(response, &child);
+        let known = |ns_name: &String| {
+            zone_in_bailiwick(ns_name, zone) && !glue_addrs_for(response, ns_name).is_empty()
+                || !addrs_from_cache(cache, ns_name).is_empty()
+        };
+        let inside = |ns_name: &String| zone_in_bailiwick(ns_name, &child);
+        !ns_names.iter().any(known) && (zone == "." || ns_names.iter().any(inside))
+    })
 }
 
 /// A glue-less NS name costs its own walk, so it waits until every server before
@@ -312,10 +326,11 @@ async fn walk(
     let (mut zone, mut ns_addrs, mut glueless) = find_closest_ns(qname, qtype, cache, root_hints);
 
     for _ in 0..MAX_REFERRAL_DEPTH {
-        let (q_name, q_type) = minimize_query(qname, qtype, &zone);
         let mut asked = HashSet::new();
-        let mut reply =
-            send_query_hedged(&zone, q_name, q_type, ns_addrs, &mut asked, srtt, budget).await;
+        let mut reply = send_query_hedged(
+            &zone, qname, qtype, ns_addrs, &mut asked, cache, srtt, budget,
+        )
+        .await;
 
         let outside = |ns_name: &&String| !zone_in_bailiwick(ns_name, &zone);
         for ns_name in glueless.iter().filter(outside).take(MAX_NS_FETCH) {
@@ -342,11 +357,12 @@ async fn walk(
                     }
                 }
             }
-            reply = send_query_hedged(&zone, q_name, q_type, addrs, &mut asked, srtt, budget).await;
+            reply = send_query_hedged(&zone, qname, qtype, addrs, &mut asked, cache, srtt, budget)
+                .await;
         }
         let response = reply?;
 
-        if q_name == qname && !response.answers.is_empty() {
+        let Some(child) = referral_zone(&response, &zone, qname) else {
             if answers_at_chain_end(&response, qname, qtype) || qtype == QueryType::CNAME {
                 return Ok(response);
             }
@@ -392,16 +408,6 @@ async fn walk(
             }
 
             return Ok(response);
-        }
-
-        if response.header.rescode == ResultCode::NXDOMAIN {
-            return Ok(response);
-        }
-
-        let child = match referral_zone(&response, &zone, q_name) {
-            Some(child) => child,
-            None if q_name == qname => return Ok(response),
-            None => return Err(format!("no delegation for {}", q_name).into()),
         };
         cache_ns_delegation(&mut cache.write().unwrap(), &child, &response);
         cache_ds_from_authority(&mut cache.write().unwrap(), &response, &zone);
@@ -495,7 +501,9 @@ pub(crate) fn zone_in_bailiwick(zone: &str, parent: &str) -> bool {
 
 fn referral_zone(response: &DnsPacket, zone: &str, qname: &str) -> Option<String> {
     let closer = |child: &&str| {
-        !child.eq_ignore_ascii_case(zone)
+        response.header.rescode != ResultCode::NXDOMAIN
+            && (response.answers.is_empty() || is_minimized(qname, zone))
+            && !child.eq_ignore_ascii_case(zone)
             && zone_in_bailiwick(child, zone)
             && zone_in_bailiwick(qname, child)
     };
@@ -537,6 +545,10 @@ fn minimize_query<'a>(
         Some(&tld) if tld.len() < qname.len() => (tld, QueryType::NS),
         _ => (qname, qtype),
     }
+}
+
+fn is_minimized(qname: &str, zone: &str) -> bool {
+    minimize_query(qname, QueryType::NS, zone).0 != qname
 }
 
 fn addrs_from_cache(cache: &RwLock<DnsCache>, name: &str) -> Vec<SocketAddr> {
@@ -696,23 +708,28 @@ async fn tcp_with_srtt(
 
 /// Asks each server once and in pairs, fastest first: both at once when the first
 /// is unknown or timed out, else the second once the first fails or takes three RTTs.
+/// A referral that lacks glue is used only if no server sends a better reply.
+#[allow(clippy::too_many_arguments)]
 async fn send_query_hedged(
     zone: &str,
     qname: &str,
     qtype: QueryType,
     mut servers: Vec<SocketAddr>,
     asked: &mut HashSet<SocketAddr>,
+    cache: &RwLock<DnsCache>,
     srtt: &RwLock<SrttCache>,
     budget: &AtomicUsize,
 ) -> crate::Result<DnsPacket> {
+    let (q_name, q_type) = minimize_query(qname, qtype, zone);
     servers.retain(|&server| asked.insert(server));
     srtt.read().unwrap().sort_by_udp_rtt(&mut servers);
     let ask = |server: SocketAddr| async move {
-        debug!("recursive: querying {server} for {qtype:?} {qname} (zone: {zone})");
-        let reply = send_query(qname, qtype, server, srtt, budget).await;
+        debug!("recursive: querying {server} for {q_type:?} {q_name} (zone: {zone})");
+        let reply = send_query(q_name, q_type, server, srtt, budget).await;
         (server, reply)
     };
     let mut open = FuturesUnordered::new();
+    let mut second_best = None;
     for pair in servers.chunks(2) {
         for (i, &server) in pair.iter().enumerate() {
             open.push(ask(server));
@@ -727,17 +744,20 @@ async fn send_query_hedged(
             };
             while let Ok(Some((server, reply))) = timeout(head_start, open.next()).await {
                 match reply {
-                    Ok(r) if !is_lame(&r, zone, qname) => return Ok(r),
-                    Ok(r) => debug!(
+                    Ok(r) if is_lame(&r, zone, qname) => debug!(
                         "recursive: {server} lame for {zone}: {:?}",
                         r.header.rescode
                     ),
+                    Ok(r) if lacks_glue(&r, zone, qname, cache) => {
+                        second_best.get_or_insert(r);
+                    }
+                    Ok(r) => return Ok(r),
                     Err(e) => debug!("recursive: {server} failed: {e}"),
                 }
             }
         }
     }
-    Err(format!("no server of {zone} answered {qname}").into())
+    second_best.ok_or_else(|| format!("no server of {zone} answered {q_name}").into())
 }
 
 /// Every nameserver reply comes through here. Its AD bit vouches for nothing:
@@ -1134,6 +1154,9 @@ mod tests {
         let (addrs, _) =
             resolve_ns_addrs_from_glue(resp, "attacker.com", "sub.attacker.com", &cache);
         assert!(addrs.is_empty(), "out-of-bailiwick glue must not be used");
+        let outside = ("ns.other", Some(Ipv4Addr::new(6, 6, 6, 6)));
+        let reply = referral("a.zone", &[outside, ("ns.a.zone", None)]);
+        assert!(lacks_glue(&reply, "zone", "www.a.zone", &cache));
         assert!(
             cache
                 .read()
@@ -1667,6 +1690,73 @@ mod tests {
         }
     }
 
+    /// Two servers of `parent` refer to `child`. `zone` and `other` name their
+    /// servers in each other, so without glue the names lead round in circles.
+    #[tokio::test]
+    async fn a_referral_that_lacks_glue_is_the_second_choice() {
+        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        reset_udp_state();
+        let good = Some(mock_ip(rcode_server(NOERROR).await));
+        let lame = Some(mock_ip(rcode_server(REFUSED).await));
+        let internal = Some(Ipv4Addr::LOCALHOST);
+        let ok = Some(NOERROR);
+        for (parent, first, second, want) in [
+            (".", ("ns.zone", None), ("ns.zone", good), (ok, 3)),
+            (".", ("ns.other", None), ("ns.zone", good), (ok, 3)),
+            (".", ("ns.zone", internal), ("ns.zone", good), (ok, 3)),
+            (".", ("host", None), ("host", None), (ok, 4)),
+            (".", ("ns.zone", None), ("ns.zone", None), (None, 2)),
+            ("tld", ("ns.a.tld", None), ("ns.a.tld", good), (ok, 3)),
+            ("tld", ("host", None), ("ns.a.tld", lame), (ok, 3)),
+        ] {
+            let child = if parent == "." { "zone" } else { "a.tld" };
+            let name = format!("www.{child}");
+            for ns_in_answer in [false, parent == "."] {
+                let mut servers = Vec::new();
+                for ns in [first, second] {
+                    let mut reply = referral(child, &[ns]);
+                    if ns_in_answer {
+                        std::mem::swap(&mut reply.answers, &mut reply.authorities);
+                    }
+                    let replies = vec![
+                        (minimize_query(&name, QueryType::A, parent).0, reply),
+                        ("host", a_record_response("host", good.unwrap(), 300)),
+                        ("other", referral("other", &[("ns.zone", None)])),
+                    ];
+                    servers.push(mock_upstream_by_qname(replies).await);
+                }
+                let cache = RwLock::new(DnsCache::new(100, 60, 86400));
+                if parent != "." {
+                    let known = |i: usize| Some(mock_ip(servers[i]));
+                    cache_ns_set(parent, &[("x.tld", known(0)), ("y.tld", known(1))], &cache);
+                }
+                let got = resolve(&name, &cache, &servers, Some(300)).await;
+                assert_eq!(got, want, "{parent} sends {first:?}, then {second:?}");
+            }
+        }
+    }
+
+    /// A server that failed for its own name can still serve this zone.
+    #[tokio::test]
+    async fn a_cached_address_makes_up_for_missing_glue() {
+        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        reset_udp_state();
+        let good = mock_ip(rcode_server(NOERROR).await);
+        for glue in [None, Some(Ipv4Addr::LOCALHOST)] {
+            let reply = referral("zone", &[("ns.zone", glue)]);
+            let roots = [
+                mock_upstream(reply.clone()).await,
+                mock_upstream(reply).await,
+            ];
+            let cache = RwLock::new(DnsCache::new(100, 60, 86400));
+            cache_ns_set("other", &[("ns.zone", Some(good))], &cache);
+            let failed = |cache: &mut DnsCache| cache.remember_failure("ns.zone", QueryType::A);
+            failed(&mut cache.write().unwrap());
+            let got = resolve("www.zone", &cache, &roots, Some(300)).await;
+            assert_eq!(got, (Some(NOERROR), 2), "{glue:?}");
+        }
+    }
+
     /// The servers of `a` are named in `b` and the other way round, so without
     /// the budget check each level of the chase costs four walks and no packet.
     #[tokio::test]
@@ -1718,6 +1808,18 @@ mod tests {
             let child = closer.then(|| child.to_string());
             assert_eq!(referral_zone(&reply, "zone", "a.www.zone"), child);
         }
+    }
+
+    /// The root answers the minimized question for `arpa` itself.
+    #[test]
+    fn a_denial_or_an_answer_to_the_full_question_is_no_referral() {
+        let mut reply = referral("arpa", &[("ns.arpa", None)]);
+        reply.header.rescode = NXDOMAIN;
+        assert_eq!(referral_zone(&reply, ".", "www.arpa"), None);
+        reply.header.rescode = NOERROR;
+        std::mem::swap(&mut reply.answers, &mut reply.authorities);
+        assert_eq!(referral_zone(&reply, ".", "arpa"), None);
+        assert!(referral_zone(&reply, ".", "www.arpa").is_some());
     }
 
     /// A server of `test` that also serves `zone.test` puts the NS set of that
