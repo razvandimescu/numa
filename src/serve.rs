@@ -1062,7 +1062,7 @@ async fn warm_domain(ctx: &ServerCtx, domain: &str) {
         crate::question::QueryType::A,
         crate::question::QueryType::AAAA,
     ] {
-        crate::ctx::refresh_entry(ctx, domain, qtype).await;
+        let _ = crate::ctx::refresh_entry(ctx, domain, qtype).await;
     }
 }
 
