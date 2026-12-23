@@ -75,7 +75,9 @@ pub fn begin(
 }
 
 /// Ends when the reader falls behind, so a gap never passes for silence. An
-/// unidentified client may belong to the traced process, so it counts.
+/// unidentified client may belong to the traced process, so it counts. Queued
+/// events go out before the exit check: a client's last completion is queued
+/// before it gets its answer, so it can exit before the stream reads it.
 pub fn events(
     receiver: broadcast::Receiver<TraceEvent>,
     pid: u32,
@@ -87,16 +89,16 @@ pub fn events(
         move |(mut receiver, mut tick, alive)| async move {
             loop {
                 tokio::select! {
-                    _ = tick.tick() => if !alive() { return Ok(None); },
+                    biased;
                     event = receiver.recv() => {
                         let event = event.map_err(std::io::Error::other)?;
-                        if !event.lineage.is_empty() {
-                            if !event.lineage.contains(&pid) { continue; }
-                            if !alive() { return Ok(None); }
+                        if !event.lineage.is_empty() && !event.lineage.contains(&pid) {
+                            continue;
                         }
                         let line = serde_json::to_string(&event)?;
                         return Ok(Some((line + "\n", (receiver, tick, alive))));
                     }
+                    _ = tick.tick() => if !alive() { return Ok(None); },
                 }
             }
         },
@@ -229,10 +231,9 @@ impl std::fmt::Display for Report {
         )?;
         let width = self.domains.keys().map(String::len).max().unwrap_or(0);
         for (name, domain) in &self.domains {
-            let mut outcomes = Vec::from_iter(domain.outcomes.iter().cloned());
-            if !domain.unanswered.is_empty() {
-                outcomes.push(format!("{} UNANSWERED", domain.unanswered.len()));
-            }
+            let unanswered = domain.unanswered.len();
+            let missed = (unanswered > 0).then(|| format!("{unanswered} UNANSWERED"));
+            let outcomes = Vec::from_iter(domain.outcomes.iter().cloned().chain(missed));
             let processes = Vec::from_iter(domain.processes.iter().cloned()).join(", ");
             let (queries, outcomes) = (count(domain), outcomes.join(", "));
             writeln!(f, "{queries:>5}  {name:<width$}  {outcomes}  ({processes})")?;
@@ -433,9 +434,15 @@ mod tests {
     use super::*;
     use futures::StreamExt;
 
-    fn event(name: &str, lineage: &[u32], domain: &str, outcome: Option<&str>) -> TraceEvent {
+    fn event(
+        id: u64,
+        name: &str,
+        lineage: &[u32],
+        domain: &str,
+        outcome: Option<&str>,
+    ) -> TraceEvent {
         TraceEvent {
-            id: 1,
+            id,
             lineage: lineage.to_vec(),
             name: name.into(),
             domain: domain.into(),
@@ -447,8 +454,6 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_event_ends_pid_trace_even_if_stream_stays_open() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         let app = axum::Router::new().route(
             "/trace",
             axum::routing::post(|| async {
@@ -456,7 +461,7 @@ mod tests {
                 axum::body::Body::from_stream(bad.chain(futures::stream::pending()))
             }),
         );
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let addr = crate::testutil::serve(app).await;
         let code = tokio::time::timeout(Duration::from_secs(2), run(addr, 20, &[]))
             .await
             .unwrap()
@@ -464,63 +469,52 @@ mod tests {
         assert_eq!(code, 1);
     }
 
-    #[test]
-    fn earlier_completion_does_not_cancel_a_new_query() {
-        let mut report = Report::default();
-        let mut pending = event("sh", &[20], "same.example", None);
-        pending.id = 2;
-        report.add(pending);
-        report.add(event("sh", &[20], "same.example", Some("CACHED NOERROR")));
-        assert!(report
-            .to_string()
-            .contains("2  same.example  CACHED NOERROR, 1 UNANSWERED"));
-    }
-
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn trace_stops_when_target_is_gone() {
+    async fn a_trace_ends_when_the_target_exits_and_keeps_its_last_queries() {
         let mut child = std::process::Command::new("/bin/sleep")
             .arg("5")
             .spawn()
             .unwrap();
-        let alive = watch(child.id()).unwrap();
-        assert!(alive());
+        let pid = child.id();
+        let alive = watch(pid).unwrap();
+        let (sender, receiver) = broadcast::channel(8);
+        for id in 0..8 {
+            let last = event(id, "sleep", &[pid], "last.example", Some("CACHED NOERROR"));
+            assert!(sender.send(last).is_ok());
+        }
         child.kill().unwrap();
         child.wait().unwrap();
-        let (_sender, receiver) = broadcast::channel(1);
-        let stream = events(receiver, child.id(), alive);
+        let stream = events(receiver, pid, alive);
         futures::pin_mut!(stream);
-        assert!(tokio::time::timeout(Duration::from_secs(1), stream.next())
-            .await
-            .unwrap()
-            .is_none());
+        assert!(stream.next().await.is_some());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let rest = tokio::time::timeout(Duration::from_secs(1), stream.collect::<Vec<_>>()).await;
+        assert_eq!(rest.unwrap().len(), 7);
     }
 
     #[tokio::test]
     async fn report_covers_descendants_and_admits_what_it_missed() {
         let (sender, receiver) = broadcast::channel(16);
+        let (node, sh, upstream) = (&[30, 20, 1][..], &[20, 1][..], Some("UPSTREAM NOERROR"));
         for event in [
-            event("node", &[30, 20, 1], "registry.example", None),
-            event(
-                "node",
-                &[30, 20, 1],
-                "registry.example",
-                Some("UPSTREAM NOERROR"),
-            ),
-            event("sh", &[20, 1], "registry.example", None),
-            event("sh", &[20, 1], "registry.example", Some("CACHED NOERROR")),
-            event("sh", &[20, 1], "slow.example", None),
-            event("sh", &[20, 1], "before.example", Some("BLOCKED NOERROR")),
-            event("other", &[40, 1], "other.example", None),
-            event("", &[], "lost.example", None),
-            event("", &[], "lost.example", Some("CACHED NOERROR")),
+            event(1, "node", node, "registry.example", None),
+            event(1, "node", node, "registry.example", upstream),
+            event(2, "sh", sh, "registry.example", None),
+            event(2, "sh", sh, "registry.example", Some("CACHED NOERROR")),
+            event(3, "sh", sh, "slow.example", None),
+            event(4, "sh", sh, "slow.example", Some("CACHED NOERROR")),
+            event(5, "sh", sh, "before.example", Some("BLOCKED NOERROR")),
+            event(6, "other", &[40, 1], "other.example", None),
+            event(7, "", &[], "lost.example", None),
+            event(7, "", &[], "lost.example", Some("CACHED NOERROR")),
         ] {
             assert!(sender.send(event).is_ok());
         }
         drop(sender);
         let mut report = Report::default();
         for line in events(receiver, 20, || true)
-            .take(8)
+            .take(9)
             .collect::<Vec<_>>()
             .await
         {
@@ -530,10 +524,10 @@ mod tests {
             report.feed(tail.as_bytes()).unwrap();
         }
         let complete = "\
-            reached Numa: 4 queries, 3 domains, 1 from unidentified processes\n\
+            reached Numa: 5 queries, 3 domains, 1 from unidentified processes\n\
             \x20   1  before.example    BLOCKED NOERROR  (sh)\n\
             \x20   2  registry.example  CACHED NOERROR, UPSTREAM NOERROR  (node, sh)\n\
-            \x20   1  slow.example      1 UNANSWERED  (sh)\n";
+            \x20   2  slow.example      CACHED NOERROR, 1 UNANSWERED  (sh)\n";
         assert_eq!(report.to_string(), complete);
         assert!(report.feed(b"{}\n").is_err());
         report.cut_short = true;
