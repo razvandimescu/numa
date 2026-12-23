@@ -560,14 +560,16 @@ async fn trace(
     State(ctx): State<Arc<ServerCtx>>,
     Json(TraceRequest { pid }): Json<TraceRequest>,
 ) -> Result<Body, (StatusCode, String)> {
-    if crate::trace::inspect(pid).is_none() {
+    let Some(alive) = crate::trace::watch(pid) else {
         let reason = format!("cannot inspect process {pid}: tracing needs macOS and a live PID");
         return Err((StatusCode::BAD_REQUEST, reason));
-    }
+    };
     let receiver = ctx.trace.subscribe();
     #[cfg(target_os = "macos")]
     let _ = tokio::task::spawn_blocking(crate::system_dns::flush_mdns_responder).await;
-    Ok(Body::from_stream(crate::trace::events(receiver, pid)))
+    Ok(Body::from_stream(crate::trace::events(
+        receiver, pid, alive,
+    )))
 }
 
 async fn stats(State(ctx): State<Arc<ServerCtx>>) -> Json<StatsResponse> {

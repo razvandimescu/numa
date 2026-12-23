@@ -1,7 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::convert::Infallible;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Write;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures::Stream;
@@ -15,6 +15,7 @@ const DRAIN: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct TraceEvent {
+    pub id: u64,
     /// The client process, then its ancestors, read while the client still
     /// waits for its answer: a short-lived child is gone by the time anyone
     /// else looks. Empty when Numa cannot identify the client.
@@ -28,7 +29,12 @@ pub struct TraceEvent {
     pub latency_ms: f64,
 }
 
-pub fn inspect(pid: u32) -> Option<(Vec<u32>, String)> {
+pub fn watch(pid: u32) -> Option<impl Fn() -> bool> {
+    let started = os::start_time(pid)?;
+    Some(move || os::start_time(pid) == Some(started))
+}
+
+fn inspect(pid: u32) -> Option<(Vec<u32>, String)> {
     let (mut parent, name) = os::parent_and_name(pid)?;
     let mut lineage = vec![pid];
     while parent != 0 && !lineage.contains(&parent) {
@@ -54,7 +60,9 @@ pub fn begin(
         .and_then(inspect)
         .filter(|(_, name)| name != "mDNSResponder")
         .unwrap_or_default();
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let event = TraceEvent {
+        id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         lineage,
         name,
         domain: domain.to_string(),
@@ -71,16 +79,28 @@ pub fn begin(
 pub fn events(
     receiver: broadcast::Receiver<TraceEvent>,
     pid: u32,
-) -> impl Stream<Item = Result<String, Infallible>> {
-    futures::stream::unfold(receiver, move |mut receiver| async move {
-        loop {
-            let event = receiver.recv().await.ok()?;
-            if event.lineage.is_empty() || event.lineage.contains(&pid) {
-                let line = serde_json::to_string(&event).ok()?;
-                return Some((Ok(line + "\n"), receiver));
+    alive: impl Fn() -> bool,
+) -> impl Stream<Item = std::io::Result<String>> {
+    let tick = tokio::time::interval(Duration::from_millis(250));
+    futures::stream::try_unfold(
+        (receiver, tick, alive),
+        move |(mut receiver, mut tick, alive)| async move {
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => if !alive() { return Ok(None); },
+                    event = receiver.recv() => {
+                        let event = event.map_err(std::io::Error::other)?;
+                        if !event.lineage.is_empty() {
+                            if !event.lineage.contains(&pid) { continue; }
+                            if !alive() { return Ok(None); }
+                        }
+                        let line = serde_json::to_string(&event)?;
+                        return Ok(Some((line + "\n", (receiver, tick, alive))));
+                    }
+                }
             }
-        }
-    })
+        },
+    )
 }
 
 pub async fn run(daemon: SocketAddr, pid: u32, command: &[String]) -> crate::Result<i32> {
@@ -113,38 +133,31 @@ pub async fn run(daemon: SocketAddr, pid: u32, command: &[String]) -> crate::Res
         }
     };
     let mut report = Report::default();
-    let code = loop {
+    let (code, drain) = loop {
         tokio::select! {
             biased;
             interrupt = tokio::signal::ctrl_c() => {
                 interrupt?;
                 if exit.is_none() {
-                    break 0;
+                    break (0, true);
                 }
             }
             status = async { exit.as_mut().unwrap().await }, if exit.is_some() => {
-                break status??.code().unwrap_or(1);
+                break (status??.code().unwrap_or(1), true);
             }
-            chunk = response.chunk(), if !report.cut_short => {
-                if let Ok(Some(bytes)) = chunk {
-                    report.feed(&bytes);
-                    continue;
-                }
-                report.cut_short = true;
+            result = report.consume(&mut response), if !report.cut_short => {
+                report.cut_short = result.is_err() || exit.is_some();
                 if exit.is_none() {
-                    break 1;
+                    break (i32::from(report.cut_short), false);
                 }
             }
         }
     };
-    let ended = tokio::time::timeout(DRAIN, async {
-        while let Ok(Some(bytes)) = response.chunk().await {
-            report.feed(&bytes);
+    if drain && !report.cut_short {
+        if let Ok(result) = tokio::time::timeout(DRAIN, report.consume(&mut response)).await {
+            report.cut_short = result.is_err() || exit.is_some();
         }
-    })
-    .await
-    .is_ok();
-    report.cut_short |= ended;
+    }
     let _ = write!(std::io::stderr(), "\n{report}");
     Ok(code)
 }
@@ -160,21 +173,29 @@ struct Report {
 #[derive(Default)]
 struct Domain {
     answered: usize,
-    unanswered: usize,
+    unanswered: HashSet<u64>,
     outcomes: BTreeSet<String>,
     processes: BTreeSet<String>,
 }
 
 impl Report {
-    fn feed(&mut self, bytes: &[u8]) {
+    async fn consume(&mut self, response: &mut reqwest::Response) -> crate::Result<()> {
+        while let Some(bytes) = response.chunk().await? {
+            self.feed(&bytes)?;
+        }
+        if !self.partial.is_empty() {
+            return Err("truncated trace event".into());
+        }
+        Ok(())
+    }
+
+    fn feed(&mut self, bytes: &[u8]) -> serde_json::Result<()> {
         self.partial.extend_from_slice(bytes);
         while let Some(end) = self.partial.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = self.partial.drain(..=end).collect();
-            match serde_json::from_slice(&line) {
-                Ok(event) => self.add(event),
-                Err(_) => self.cut_short = true,
-            }
+            self.add(serde_json::from_slice(&line)?);
         }
+        Ok(())
     }
 
     fn add(&mut self, event: TraceEvent) {
@@ -188,10 +209,10 @@ impl Report {
             let line = format!("{name}[{pid}] {kind} {} {outcome} {ms:.1}ms", event.domain);
             let _ = writeln!(std::io::stderr(), "{line}");
             domain.answered += 1;
-            domain.unanswered = domain.unanswered.saturating_sub(1);
+            domain.unanswered.remove(&event.id);
             domain.outcomes.insert(outcome);
         } else {
-            domain.unanswered += 1;
+            domain.unanswered.insert(event.id);
         }
         domain.processes.insert(name);
     }
@@ -199,7 +220,7 @@ impl Report {
 
 impl std::fmt::Display for Report {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let count = |domain: &Domain| domain.answered + domain.unanswered;
+        let count = |domain: &Domain| domain.answered + domain.unanswered.len();
         let total: usize = self.domains.values().map(count).sum();
         let (domains, missed) = (self.domains.len(), self.unidentified);
         writeln!(
@@ -209,8 +230,8 @@ impl std::fmt::Display for Report {
         let width = self.domains.keys().map(String::len).max().unwrap_or(0);
         for (name, domain) in &self.domains {
             let mut outcomes = Vec::from_iter(domain.outcomes.iter().cloned());
-            if domain.unanswered > 0 {
-                outcomes.push(format!("{} UNANSWERED", domain.unanswered));
+            if !domain.unanswered.is_empty() {
+                outcomes.push(format!("{} UNANSWERED", domain.unanswered.len()));
             }
             let processes = Vec::from_iter(domain.processes.iter().cloned()).join(", ");
             let (queries, outcomes) = (count(domain), outcomes.join(", "));
@@ -229,6 +250,10 @@ impl std::fmt::Display for Report {
 #[cfg(not(target_os = "macos"))]
 mod os {
     pub fn socket_owner(_: std::net::IpAddr, _: u16, _: crate::stats::Transport) -> Option<u32> {
+        None
+    }
+
+    pub fn start_time(_: u32) -> Option<(u64, u64)> {
         None
     }
 
@@ -317,13 +342,23 @@ mod os {
         bound == ip || bound.iter().all(|&byte| byte == 0)
     }
 
-    pub fn parent_and_name(pid: u32) -> Option<(u32, String)> {
+    fn process(pid: u32) -> Option<libc::proc_bsdinfo> {
         let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of_val(&info) as i32;
         let buf = (&raw mut info).cast();
         let read = unsafe { libc::proc_pidinfo(pid as i32, libc::PROC_PIDTBSDINFO, 0, buf, size) };
+        (read == size && info.pbi_status != libc::SZOMB).then_some(info)
+    }
+
+    pub fn start_time(pid: u32) -> Option<(u64, u64)> {
+        let info = process(pid)?;
+        Some((info.pbi_start_tvsec, info.pbi_start_tvusec))
+    }
+
+    pub fn parent_and_name(pid: u32) -> Option<(u32, String)> {
+        let info = process(pid)?;
         let name = unsafe { CStr::from_ptr(info.pbi_name.as_ptr()) }.to_string_lossy();
-        (read == size).then(|| (info.pbi_ppid, name.escape_debug().to_string()))
+        Some((info.pbi_ppid, name.escape_debug().to_string()))
     }
 
     #[cfg(test)]
@@ -400,6 +435,7 @@ mod tests {
 
     fn event(name: &str, lineage: &[u32], domain: &str, outcome: Option<&str>) -> TraceEvent {
         TraceEvent {
+            id: 1,
             lineage: lineage.to_vec(),
             name: name.into(),
             domain: domain.into(),
@@ -407,6 +443,57 @@ mod tests {
             outcome: outcome.map(String::from),
             latency_ms: 1.0,
         }
+    }
+
+    #[tokio::test]
+    async fn malformed_event_ends_pid_trace_even_if_stream_stays_open() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/trace",
+            axum::routing::post(|| async {
+                let bad = futures::stream::iter([Ok::<_, std::io::Error>("{}\n")]);
+                axum::body::Body::from_stream(bad.chain(futures::stream::pending()))
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let code = tokio::time::timeout(Duration::from_secs(2), run(addr, 20, &[]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn earlier_completion_does_not_cancel_a_new_query() {
+        let mut report = Report::default();
+        let mut pending = event("sh", &[20], "same.example", None);
+        pending.id = 2;
+        report.add(pending);
+        report.add(event("sh", &[20], "same.example", Some("CACHED NOERROR")));
+        assert!(report
+            .to_string()
+            .contains("2  same.example  CACHED NOERROR, 1 UNANSWERED"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn trace_stops_when_target_is_gone() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        let alive = watch(child.id()).unwrap();
+        assert!(alive());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let (_sender, receiver) = broadcast::channel(1);
+        let stream = events(receiver, child.id(), alive);
+        futures::pin_mut!(stream);
+        assert!(tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
@@ -432,11 +519,15 @@ mod tests {
         }
         drop(sender);
         let mut report = Report::default();
-        for line in events(receiver, 20).collect::<Vec<_>>().await {
+        for line in events(receiver, 20, || true)
+            .take(8)
+            .collect::<Vec<_>>()
+            .await
+        {
             let line = line.unwrap();
             let (head, tail) = line.split_at(9);
-            report.feed(head.as_bytes());
-            report.feed(tail.as_bytes());
+            report.feed(head.as_bytes()).unwrap();
+            report.feed(tail.as_bytes()).unwrap();
         }
         let complete = "\
             reached Numa: 4 queries, 3 domains, 1 from unidentified processes\n\
@@ -444,7 +535,8 @@ mod tests {
             \x20   2  registry.example  CACHED NOERROR, UPSTREAM NOERROR  (node, sh)\n\
             \x20   1  slow.example      1 UNANSWERED  (sh)\n";
         assert_eq!(report.to_string(), complete);
-        report.feed(b"{}\n");
+        assert!(report.feed(b"{}\n").is_err());
+        report.cut_short = true;
         assert_eq!(
             report.to_string(),
             format!("{complete}incomplete: numa ended the trace early or runs another version\n")
