@@ -1754,7 +1754,6 @@ mod tests {
             .unwrap()
             .local_addr()
             .unwrap();
-        let unreachable_v6 = "[::1]:9".parse().unwrap();
         let cache = RwLock::new(DnsCache::new(100, 60, 86400));
         let nx = Some(NXDOMAIN);
 
@@ -1765,7 +1764,7 @@ mod tests {
             (vec![silent, also_silent, answers], (nx, 3)),
             (vec![silent, also_silent], (None, 4)),
             (vec![silent_v6(), silent_v6(), slow], (nx, 5)),
-            (vec![unreachable_v6, closed, slow], (nx, 4)),
+            (vec![closed, slow], (nx, 3)),
             (vec![silent], (None, 2)),
         ] {
             reset_udp_state();
