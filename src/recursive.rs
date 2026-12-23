@@ -31,6 +31,7 @@ const MIN_HEAD_START: Duration = Duration::from_millis(50);
 const UDP_FAIL_THRESHOLD: u32 = 3;
 
 static UDP_FAILURES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static UDP_REPLIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(crate) static UDP_DISABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -94,6 +95,11 @@ fn udp_failing() -> bool {
     UDP_FAILURES.load(Ordering::Acquire) >= UDP_FAIL_THRESHOLD
 }
 
+fn udp_replied() {
+    UDP_FAILURES.store(0, Ordering::Release);
+    UDP_REPLIED.store(true, Ordering::Release);
+}
+
 /// Called from the network watch loop. A run of UDP timeouts can be a few dead
 /// servers or a lossy link, so it switches to TCP-first only when a root server
 /// is silent over UDP too and no other UDP reply arrived meanwhile.
@@ -109,6 +115,7 @@ pub async fn probe_udp(root_hints: &[SocketAddr], recovery_due: bool) {
     };
     let mut probe = DnsPacket::query(crate::packet::random_id(), ".", QueryType::NS);
     probe.header.recursion_desired = false;
+    UDP_REPLIED.store(false, Ordering::Release);
     if forward_udp(&probe, hint, Duration::from_millis(1500))
         .await
         .is_ok()
@@ -117,7 +124,7 @@ pub async fn probe_udp(root_hints: &[SocketAddr], recovery_due: bool) {
             info!("UDP probe succeeded, re-enabling UDP");
         }
         reset_udp_state();
-    } else if !disabled && udp_failing() {
+    } else if !disabled && udp_failing() && !UDP_REPLIED.load(Ordering::Acquire) {
         UDP_DISABLED.store(true, Ordering::Release);
         info!("recursive: UDP to the root fails too, switching to TCP-first");
     }
@@ -858,13 +865,13 @@ async fn query_server(
 
     match forward_udp(&query, server, NS_QUERY_TIMEOUT).await {
         Ok(resp) if resp.header.truncated_message => {
-            UDP_FAILURES.store(0, Ordering::Release);
+            udp_replied();
             debug!("send_query: truncated from {}, retrying TCP", server);
             charge_query(budget)?;
             tcp_with_srtt(&query, server, srtt, start).await
         }
         Ok(resp) => {
-            UDP_FAILURES.store(0, Ordering::Release);
+            udp_replied();
             srtt.write().unwrap().record_rtt(
                 server.ip(),
                 UpstreamTransport::Udp,
@@ -2314,6 +2321,7 @@ mod tests {
     async fn after_probe(disabled: bool, recovery_due: bool, roots: &[SocketAddr]) -> (bool, u32) {
         UDP_DISABLED.store(disabled, Ordering::Release);
         UDP_FAILURES.store(UDP_FAIL_THRESHOLD, Ordering::Release);
+        UDP_REPLIED.store(true, Ordering::Release);
         probe_udp(roots, recovery_due).await;
         (
             UDP_DISABLED.load(Ordering::Acquire),
@@ -2354,7 +2362,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_truncated_reply_during_the_root_check_cancels_the_switch() {
+    async fn a_truncated_reply_during_the_root_check_cancels_the_switch_for_good() {
         let _guard = UDP_STATE_LOCK.lock().unwrap();
         reset_udp_state();
         UDP_FAILURES.store(UDP_FAIL_THRESHOLD, Ordering::Release);
@@ -2365,12 +2373,15 @@ mod tests {
         })
         .await;
         let silent_root = [crate::testutil::blackhole_upstream()];
-        let reply_meanwhile = async {
+        let [a, b, c] = [(); 3].map(|_| crate::testutil::blackhole_upstream());
+        let reply_then_fail_again = async {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            ask(truncating).await
+            let _ = ask(truncating).await;
+            let _ = tokio::join!(ask(a), ask(b), ask(c));
+            assert!(udp_failing());
         };
 
-        let _ = tokio::join!(probe_udp(&silent_root, false), reply_meanwhile);
+        tokio::join!(probe_udp(&silent_root, false), reply_then_fail_again);
 
         assert!(!UDP_DISABLED.load(Ordering::Acquire));
     }
