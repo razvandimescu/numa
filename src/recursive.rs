@@ -1629,8 +1629,10 @@ mod tests {
         tokio::spawn(async move {
             let mut buf = [0u8; 1232];
             loop {
-                let Ok((n, src)) = sock.recv_from(&mut buf).await else {
-                    break;
+                let (n, src) = match sock.recv_from(&mut buf).await {
+                    Ok(got) => got,
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                    Err(_) => break,
                 };
                 let Ok(query) =
                     DnsPacket::from_buffer(&mut BytePacketBuffer::from_bytes(&buf[..n]))
