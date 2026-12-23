@@ -26,7 +26,9 @@ const MAX_CNAME_DEPTH: u8 = 8;
 pub(crate) const MAX_TOTAL_QUERIES: usize = 48;
 const MAX_NS_FETCH: usize = 10;
 const NS_QUERY_TIMEOUT: Duration = Duration::from_millis(400);
-const TCP_TIMEOUT: Duration = Duration::from_millis(400);
+/// One more pair of tries for a zone whose servers all timed out: a far server can
+/// need more than `NS_QUERY_TIMEOUT`, and two NS names can share one address.
+const RETRY_TIMEOUT: Duration = Duration::from_millis(800);
 const MIN_HEAD_START: Duration = Duration::from_millis(50);
 const UDP_FAIL_THRESHOLD: u8 = 3;
 
@@ -352,7 +354,7 @@ async fn walk(
     let (mut zone, mut ns_addrs, mut glueless) = find_closest_ns(qname, qtype, cache, root_hints);
 
     for _ in 0..MAX_REFERRAL_DEPTH {
-        let mut asked = HashSet::new();
+        let mut asked = Asked::default();
         let mut reply = send_query_hedged(
             &zone, qname, qtype, ns_addrs, &mut asked, cache, srtt, budget,
         )
@@ -387,6 +389,18 @@ async fn walk(
                 }
             }
             reply = send_query_hedged(&zone, qname, qtype, addrs, &mut asked, cache, srtt, budget)
+                .await;
+        }
+        if reply.is_err() && !asked.timed_out.is_empty() {
+            let mut retry = std::mem::take(&mut asked.timed_out);
+            retry.sort_by_key(SocketAddr::is_ipv6);
+            retry.truncate(2);
+            debug!("recursive: no server of {zone} answered in time, asking {retry:?} again");
+            asked = Asked {
+                again: true,
+                ..Asked::default()
+            };
+            reply = send_query_hedged(&zone, qname, qtype, retry, &mut asked, cache, srtt, budget)
                 .await;
         }
         let response = match reply? {
@@ -732,8 +746,9 @@ async fn tcp_with_srtt(
     server: SocketAddr,
     srtt: &RwLock<SrttCache>,
     start: Instant,
+    wait: Duration,
 ) -> crate::Result<DnsPacket> {
-    match crate::forward::forward_tcp(query, server, TCP_TIMEOUT).await {
+    match crate::forward::forward_tcp(query, server, wait).await {
         Ok(resp) => {
             srtt.write().unwrap().record_rtt(
                 server.ip(),
@@ -751,6 +766,13 @@ async fn tcp_with_srtt(
     }
 }
 
+#[derive(Default)]
+struct Asked {
+    servers: HashSet<SocketAddr>,
+    timed_out: Vec<SocketAddr>,
+    again: bool,
+}
+
 /// Asks each server once and in pairs, fastest first: both at once when the first
 /// is unknown or timed out, else the second once the first fails or takes three RTTs.
 /// A referral that lacks glue is used only if no server sends a better reply.
@@ -760,17 +782,18 @@ async fn send_query_hedged(
     qname: &str,
     qtype: QueryType,
     mut servers: Vec<SocketAddr>,
-    asked: &mut HashSet<SocketAddr>,
+    asked: &mut Asked,
     cache: &RwLock<DnsCache>,
     srtt: &RwLock<SrttCache>,
     budget: &AtomicUsize,
 ) -> crate::Result<Reply> {
     let (q_name, q_type) = minimize_query(qname, qtype, zone);
-    servers.retain(|&server| asked.insert(server));
+    servers.retain(|&server| asked.servers.insert(server));
     srtt.read().unwrap().sort_by_udp_rtt(&mut servers);
+    let again = asked.again;
     let ask = |server: SocketAddr| async move {
         debug!("recursive: querying {server} for {q_type:?} {q_name} (zone: {zone})");
-        let reply = send_query(q_name, q_type, server, srtt, budget).await;
+        let reply = send_query_try(q_name, q_type, server, again, srtt, budget).await;
         (server, reply)
     };
     let mut open = FuturesUnordered::new();
@@ -794,7 +817,12 @@ async fn send_query_hedged(
                     }
                     Ok(Some(usable)) => return Ok(usable),
                     Ok(None) => debug!("recursive: {server} lame for {zone}"),
-                    Err(e) => debug!("recursive: {server} failed: {e}"),
+                    Err(e) => {
+                        if e.is::<tokio::time::error::Elapsed>() {
+                            asked.timed_out.push(server);
+                        }
+                        debug!("recursive: {server} failed: {e}");
+                    }
                 }
             }
         }
@@ -802,8 +830,6 @@ async fn send_query_hedged(
     second_best.ok_or_else(|| format!("no server of {zone} answered {q_name}").into())
 }
 
-/// Every nameserver reply comes through here. Its AD bit vouches for nothing:
-/// only our own validation sets AD.
 async fn send_query(
     qname: &str,
     qtype: QueryType,
@@ -811,7 +837,20 @@ async fn send_query(
     srtt: &RwLock<SrttCache>,
     budget: &AtomicUsize,
 ) -> crate::Result<DnsPacket> {
-    let mut resp = query_server(qname, qtype, server, srtt, budget).await?;
+    send_query_try(qname, qtype, server, false, srtt, budget).await
+}
+
+/// Every nameserver reply comes through here. Its AD bit vouches for nothing:
+/// only our own validation sets AD.
+async fn send_query_try(
+    qname: &str,
+    qtype: QueryType,
+    server: SocketAddr,
+    again: bool,
+    srtt: &RwLock<SrttCache>,
+    budget: &AtomicUsize,
+) -> crate::Result<DnsPacket> {
+    let mut resp = query_server(qname, qtype, server, again, srtt, budget).await?;
     resp.header.authed_data = false;
     Ok(resp)
 }
@@ -820,10 +859,16 @@ async fn query_server(
     qname: &str,
     qtype: QueryType,
     server: SocketAddr,
+    again: bool,
     srtt: &RwLock<SrttCache>,
     budget: &AtomicUsize,
 ) -> crate::Result<DnsPacket> {
     charge_query(budget)?;
+    let wait = if again {
+        RETRY_TIMEOUT
+    } else {
+        NS_QUERY_TIMEOUT
+    };
     let mut query = DnsPacket::query(crate::packet::random_id(), qname, qtype);
     query.header.recursion_desired = false;
     query.edns = Some(crate::packet::EdnsOpt {
@@ -835,19 +880,19 @@ async fn query_server(
 
     // IPv6 forced to TCP — our UDP socket is bound to 0.0.0.0
     if server.is_ipv6() {
-        return tcp_with_srtt(&query, server, srtt, start).await;
+        return tcp_with_srtt(&query, server, srtt, start, wait).await;
     }
 
     // UDP detected as blocked — go TCP-first
     if UDP_DISABLED.load(Ordering::Acquire) {
-        return tcp_with_srtt(&query, server, srtt, start).await;
+        return tcp_with_srtt(&query, server, srtt, start, wait).await;
     }
 
-    match forward_udp(&query, server, NS_QUERY_TIMEOUT).await {
+    match forward_udp(&query, server, wait).await {
         Ok(resp) if resp.header.truncated_message => {
             debug!("send_query: truncated from {}, retrying TCP", server);
             charge_query(budget)?;
-            tcp_with_srtt(&query, server, srtt, start).await
+            tcp_with_srtt(&query, server, srtt, start, wait).await
         }
         Ok(resp) => {
             UDP_FAILURES.store(0, Ordering::Release);
@@ -859,7 +904,11 @@ async fn query_server(
             Ok(resp)
         }
         Err(e) => {
-            let fails = UDP_FAILURES.fetch_add(1, Ordering::AcqRel) + 1;
+            let fails = if again {
+                0
+            } else {
+                UDP_FAILURES.fetch_add(1, Ordering::AcqRel) + 1
+            };
             if fails >= UDP_FAIL_THRESHOLD && !UDP_DISABLED.load(Ordering::Acquire) {
                 UDP_DISABLED.store(true, Ordering::Release);
                 info!(
@@ -868,7 +917,7 @@ async fn query_server(
                 );
                 // Now that UDP is disabled, retry this query via TCP
                 charge_query(budget)?;
-                return tcp_with_srtt(&query, server, srtt, start).await;
+                return tcp_with_srtt(&query, server, srtt, start, wait).await;
             }
             // UDP works in general (priming succeeded) but this server timed out.
             // Don't waste another 400ms on TCP — the server is unreachable.
@@ -1678,6 +1727,81 @@ mod tests {
         }
     }
 
+    /// Silent over both UDP and TCP, so it times out whichever transport asks.
+    fn silent_v6() -> SocketAddr {
+        let tcp = std::net::TcpListener::bind("[::1]:0").unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let udp = std::net::UdpSocket::bind(addr).unwrap();
+        Box::leak(Box::new((tcp, udp)));
+        addr
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_zone_whose_servers_all_time_out_gets_one_slower_retry() {
+        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        let answers = rcode_server(NXDOMAIN).await;
+        let slow = spawn_udp_dns_server(|q| {
+            tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(500)));
+            DnsPacket::response_from(q, NXDOMAIN)
+        })
+        .await;
+        let (silent, also_silent) = (blackhole_upstream(), blackhole_upstream());
+        let closed = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let unreachable_v6 = "[::1]:9".parse().unwrap();
+        let cache = RwLock::new(DnsCache::new(100, 60, 86400));
+        let nx = Some(NXDOMAIN);
+
+        for (servers, want) in [
+            (vec![answers], (nx, 1)),
+            (vec![slow], (nx, 2)),
+            (vec![slow, slow], (nx, 2)),
+            (vec![silent, also_silent, answers], (nx, 3)),
+            (vec![silent, also_silent], (None, 4)),
+            (vec![silent_v6(), silent_v6(), slow], (nx, 5)),
+            (vec![unreachable_v6, closed, slow], (nx, 4)),
+            (vec![silent], (None, 2)),
+        ] {
+            reset_udp_state();
+            let got = resolve("host", &cache, &servers, None).await;
+            assert_eq!(got, want, "{servers:?}");
+        }
+
+        reset_udp_state();
+        let spent = AtomicUsize::new(MAX_TOTAL_QUERIES - 1);
+        let srtt = RwLock::new(SrttCache::new(true));
+        let start = Instant::now();
+        let got = walk("host", QueryType::A, &cache, &[silent], &srtt, 0, 0, &spent).await;
+        assert!(got.is_err());
+        assert!(start.elapsed() < NS_QUERY_TIMEOUT * 2);
+        assert_eq!(spent.into_inner(), MAX_TOTAL_QUERIES);
+    }
+
+    #[tokio::test]
+    async fn the_retry_asks_one_pair_at_most_and_keeps_tcp_first() {
+        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        reset_udp_state();
+        UDP_DISABLED.store(true, Ordering::Release);
+        let listeners: Vec<_> = (0..3)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let silent: Vec<_> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+        let cache = RwLock::new(DnsCache::new(100, 60, 86400));
+
+        let start = Instant::now();
+        let got = resolve("host", &cache, &silent, None).await;
+        let took = start.elapsed();
+        reset_udp_state();
+
+        assert_eq!(got, (None, 5));
+        assert!(
+            (NS_QUERY_TIMEOUT * 4..NS_QUERY_TIMEOUT * 5).contains(&took),
+            "took {took:?}"
+        );
+    }
+
     /// The root also serves `arpa`, so it puts that NS set in the answer.
     #[tokio::test]
     async fn ns_names_are_resolved_one_by_one_until_a_server_answers() {
@@ -1715,9 +1839,14 @@ mod tests {
         own_zone.authorities.push(soa_record("zone"));
         let nodata = mock_ip(mock_upstream(own_zone).await);
         let root = mock_upstream(a_record_response("good", good, 300)).await;
+        let silent = mock_ip(blackhole_upstream());
 
         for (ns, want) in [
             ([("lame", Some(lame)), ("good", None)], (Some(NOERROR), 3)),
+            (
+                [("silent", Some(silent)), ("good", None)],
+                (Some(NOERROR), 3),
+            ),
             ([("lame.zone", Some(lame)), ("b.zone", None)], (None, 1)),
             ([("evil.zone", Some(evil)), ("b.zone", None)], (None, 1)),
             ([("a.zone", Some(lame)), ("b.zone", Some(lame))], (None, 1)),
@@ -2245,7 +2374,7 @@ mod tests {
         .await;
 
         let query = DnsPacket::query(0x1234, "hello.example.com", QueryType::A);
-        let resp = crate::forward::forward_tcp(&query, server_addr, TCP_TIMEOUT)
+        let resp = crate::forward::forward_tcp(&query, server_addr, NS_QUERY_TIMEOUT)
             .await
             .expect("TCP query should work");
         assert_eq!(resp.header.rescode, ResultCode::NOERROR);
