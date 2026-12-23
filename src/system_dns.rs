@@ -1118,10 +1118,15 @@ fn write_resolver_dropin() {
     // Force mDNSResponder to re-read /etc/resolver/* immediately. Without
     // a flush, the new file is picked up only after FSEvents propagation
     // (seconds) or until the negative cache for `.numa` lookups expires.
+    flush_mdns_responder();
+    eprintln!("  Anchored .numa resolution at {}", path.display());
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn flush_mdns_responder() {
     let _ = Command::new("killall")
         .args(["-HUP", "mDNSResponder"])
         .status();
-    eprintln!("  Anchored .numa resolution at {}", path.display());
 }
 
 #[cfg(target_os = "macos")]
@@ -1129,9 +1134,7 @@ fn remove_resolver_dropin() {
     let path = std::path::Path::new(MACOS_RESOLVER_DROPIN);
     match std::fs::remove_file(path) {
         Ok(_) => {
-            let _ = Command::new("killall")
-                .args(["-HUP", "mDNSResponder"])
-                .status();
+            flush_mdns_responder();
             eprintln!("  Removed {}", path.display());
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

@@ -34,6 +34,7 @@ use crate::service_store::ServiceStore;
 use crate::srtt::SrttCache;
 use crate::stats::{QueryPath, ServerStats, Transport};
 use crate::system_dns::ForwardingRule;
+use crate::trace::TraceEvent;
 
 pub struct ServerCtx {
     pub zone_map: ZoneMap,
@@ -45,6 +46,7 @@ pub struct ServerCtx {
     pub overrides: RwLock<OverrideStore>,
     pub blocklist: RwLock<BlocklistStore>,
     pub query_log: Mutex<QueryLog>,
+    pub trace: broadcast::Sender<TraceEvent>,
     pub services: Mutex<ServiceStore>,
     pub lan_peers: Mutex<PeerStore>,
     pub forwarding_rules: Vec<ForwardingRule>,
@@ -106,12 +108,12 @@ pub async fn resolve_query(
     ctx: &Arc<ServerCtx>,
     transport: Transport,
 ) -> crate::Result<(BytePacketBuffer, QueryPath)> {
-    let start = Instant::now();
-
     let (qname, qtype) = match query.questions.first() {
         Some(q) => (q.name.clone(), q.qtype),
         None => return Err("empty question section".into()),
     };
+    let traced = crate::trace::begin(&ctx.trace, src_addr, transport, &qname, qtype);
+    let start = Instant::now();
 
     // One charge for the whole query: CNAME targets and DNSSEC validation
     // ride the permit the first cache miss took, held until we return.
@@ -182,6 +184,16 @@ pub async fn resolve_query(
         if total.is_multiple_of(1000) {
             s.log_summary();
         }
+    }
+
+    if let Some(mut event) = traced {
+        event.outcome = Some(format!(
+            "{} {}",
+            path.as_str(),
+            response.header.rescode.as_str()
+        ));
+        event.latency_ms = elapsed.as_micros() as f64 / 1000.0;
+        let _ = ctx.trace.send(event);
     }
 
     ctx.query_log.lock().unwrap().push(QueryLogEntry {

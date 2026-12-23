@@ -196,6 +196,7 @@ pub async fn run(load: ConfigLoad) -> crate::Result<()> {
         overrides: RwLock::new(OverrideStore::new()),
         blocklist: RwLock::new(blocklist),
         query_log: Mutex::new(QueryLog::new(1000)),
+        trace: tokio::sync::broadcast::channel(256).0,
         services: Mutex::new(service_store),
         lan_peers: Mutex::new(crate::lan::PeerStore::new(config.lan.peer_timeout_secs)),
         forwarding_rules,

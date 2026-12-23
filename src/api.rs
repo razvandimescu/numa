@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
+use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
@@ -37,6 +38,7 @@ pub fn router(ctx: Arc<ServerCtx>) -> Router {
         .route("/overrides/{domain}", delete(remove_override))
         .route("/diagnose/{domain}", get(diagnose))
         .route("/query-log", get(query_log))
+        .route("/trace", post(trace))
         .route("/stats", get(stats))
         .route("/cache", get(list_cache))
         .route("/cache", delete(flush_cache))
@@ -547,6 +549,25 @@ async fn query_log(
     };
 
     Json(raw_entries)
+}
+
+#[derive(Deserialize)]
+struct TraceRequest {
+    pid: u32,
+}
+
+async fn trace(
+    State(ctx): State<Arc<ServerCtx>>,
+    Json(TraceRequest { pid }): Json<TraceRequest>,
+) -> Result<Body, (StatusCode, String)> {
+    if crate::trace::inspect(pid).is_none() {
+        let reason = format!("cannot inspect process {pid}: tracing needs macOS and a live PID");
+        return Err((StatusCode::BAD_REQUEST, reason));
+    }
+    let receiver = ctx.trace.subscribe();
+    #[cfg(target_os = "macos")]
+    let _ = tokio::task::spawn_blocking(crate::system_dns::flush_mdns_responder).await;
+    Ok(Body::from_stream(crate::trace::events(receiver, pid)))
 }
 
 async fn stats(State(ctx): State<Arc<ServerCtx>>) -> Json<StatsResponse> {
@@ -1222,7 +1243,6 @@ async fn check_tcp<A: tokio::net::ToSocketAddrs>(target: A) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::Body;
     use http::Request;
     use tower::ServiceExt;
 
@@ -1274,6 +1294,34 @@ mod tests {
         let body = axum::body::to_bytes(resp.into_body(), 1000).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["status"], "ok");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn trace_streams_the_queries_of_a_child_process() {
+        use futures::StreamExt;
+
+        let ctx = test_ctx().await;
+        let app = router(Arc::clone(&ctx));
+        let parent = std::os::unix::process::parent_id();
+        let resp = post_json(&app, "/trace", &format!(r#"{{"pid":{parent}}}"#)).await;
+        assert_eq!(resp.status(), 200);
+
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let query = crate::packet::DnsPacket::query(1, "app.localhost", QueryType::A);
+        let src = client.local_addr().unwrap();
+        crate::ctx::resolve_query(&query, src, &ctx, crate::stats::Transport::Udp)
+            .await
+            .unwrap();
+
+        let mut lines = resp.into_body().into_data_stream();
+        for outcome in [serde_json::Value::Null, "LOCAL NOERROR".into()] {
+            let line = lines.next().await.unwrap().unwrap();
+            let event: serde_json::Value = serde_json::from_slice(&line).unwrap();
+            assert_eq!(event["lineage"][0], std::process::id());
+            assert_eq!(event["domain"], "app.localhost");
+            assert_eq!(event["outcome"], outcome);
+        }
     }
 
     #[tokio::test]
