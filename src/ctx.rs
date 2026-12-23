@@ -558,7 +558,9 @@ async fn resolve_remote(
             query,
             QueryPath::Recursive,
             move || async move {
-                let (resp, status) = resolve_recursive_validated(ctx, query, qname, qtype).await?;
+                let (resp, status) = resolve_recursive_validated(ctx, query, qname, qtype)
+                    .await
+                    .inspect_err(|_| ctx.cache.write().unwrap().remember_failure(qname, qtype))?;
                 *leader_dnssec = status;
                 Ok(resp)
             },
@@ -3067,6 +3069,65 @@ mod tests {
         let (resp, _) = resolve_in_test(&Arc::new(ctx), "chain", QueryType::A).await;
         let owners: Vec<&str> = resp.answers.iter().map(|r| r.domain()).collect();
         assert_eq!(owners, ["chain"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_recursion_is_cached_for_the_client_but_not_by_a_refresh() {
+        let mut ctx = crate::testutil::test_ctx().await;
+        ctx.upstream_mode = UpstreamMode::Recursive;
+        let ctx = Arc::new(ctx);
+        let earlier = crate::testutil::a_record_response("old", Ipv4Addr::LOCALHOST, 300);
+        ctx.cache
+            .write()
+            .unwrap()
+            .insert("old", QueryType::A, &earlier);
+
+        refresh_entry(&ctx, "old", QueryType::A).await;
+        let (resp, _) = resolve_in_test(&ctx, "new", QueryType::A).await;
+
+        assert_eq!(resp.header.rescode, ResultCode::SERVFAIL);
+        for (name, want) in [("old", ResultCode::NOERROR), ("new", ResultCode::SERVFAIL)] {
+            let cached = ctx.cache.read().unwrap().lookup(name, QueryType::A);
+            assert_eq!(cached.unwrap().header.rescode, want, "{name}");
+        }
+    }
+
+    /// On its way the walk caches the NS set of the zone and the glue.
+    #[tokio::test]
+    async fn a_failed_recursion_is_not_answered_from_the_referral_it_followed() {
+        use crate::testutil::{mock_ip, mock_upstream, rcode_server, referral};
+        let _guard = crate::recursive::UDP_STATE_LOCK.lock().unwrap();
+        crate::recursive::reset_udp_state();
+        let lame = mock_ip(rcode_server(ResultCode::REFUSED).await);
+        let root = mock_upstream(referral("zone", &[("ns.zone", Some(lame))])).await;
+        for (name, qtype) in [("zone", QueryType::NS), ("ns.zone", QueryType::A)] {
+            let ctx = Arc::new(strict_recursive_ctx(root).await);
+            resolve_in_test(&ctx, name, qtype).await;
+            let (resp, path) = resolve_in_test(&ctx, name, qtype).await;
+            let got = (resp.header.rescode, path);
+            assert_eq!(got, (ResultCode::SERVFAIL, QueryPath::Cached), "{name}");
+        }
+    }
+
+    /// A referral is no answer (RFC 2181 §5.4.1).
+    #[tokio::test]
+    async fn a_walk_through_a_zone_leaves_no_answer_for_a_client() {
+        use crate::testutil::{mock_ip, mock_upstream, rcode_server, referral};
+        let _guard = crate::recursive::UDP_STATE_LOCK.lock().unwrap();
+        crate::recursive::reset_udp_state();
+        let good = mock_ip(rcode_server(ResultCode::NOERROR).await);
+        let root = mock_upstream(referral("zone", &[("ns.zone", Some(good))])).await;
+        let ctx = Arc::new(strict_recursive_ctx(root).await);
+        resolve_in_test(&ctx, "www.zone", QueryType::A).await;
+        let walked = [
+            ("zone", QueryType::NS),
+            ("ns.zone", QueryType::A),
+            (".", QueryType::DNSKEY),
+        ];
+        for (name, qtype) in walked {
+            let (_, path) = resolve_in_test(&ctx, name, qtype).await;
+            assert_ne!(path, QueryPath::Cached, "{name}");
+        }
     }
 
     #[tokio::test]

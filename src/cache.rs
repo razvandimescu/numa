@@ -77,9 +77,17 @@ fn soa_negative_ttl(wire: &[u8]) -> Option<u32> {
     })
 }
 
+/// Glue, delegations and the DNSSEC keys that the walk fetches are no answer
+/// to a client (RFC 2181 §5.4.1), so they keep a key of their own.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Key {
+    Answer(QueryType),
+    Walk(QueryType),
+}
+
 /// DNS cache with serve-stale (RFC 8767). Stores raw wire bytes.
 pub struct DnsCache {
-    entries: HashMap<String, HashMap<QueryType, CacheEntry>>,
+    entries: HashMap<String, HashMap<Key, CacheEntry>>,
     entry_count: usize,
     max_entries: usize,
     min_ttl: u32,
@@ -106,9 +114,11 @@ impl DnsCache {
         qtype: QueryType,
         new_id: u16,
     ) -> Option<(Vec<u8>, DnssecStatus, Freshness)> {
-        let type_map = self.entries.get(domain)?;
-        let entry = type_map.get(&qtype)?;
+        let entry = self.entries.get(domain)?.get(&Key::Answer(qtype))?;
+        Self::serve(entry, new_id)
+    }
 
+    fn serve(entry: &CacheEntry, new_id: u16) -> Option<(Vec<u8>, DnssecStatus, Freshness)> {
         let elapsed = entry.inserted_at.elapsed();
         let (remaining, freshness) = if elapsed < entry.ttl {
             let secs = (entry.ttl - elapsed).as_secs() as u32;
@@ -141,6 +151,10 @@ impl DnsCache {
         wire: &[u8],
         dnssec_status: DnssecStatus,
     ) {
+        self.put(domain, Key::Answer(qtype), wire, dnssec_status);
+    }
+
+    fn put(&mut self, domain: &str, key: Key, wire: &[u8], dnssec_status: DnssecStatus) {
         if crate::wire::is_truncated(wire) {
             return; // "ask again over TCP" is advice to one client, not an answer
         }
@@ -175,12 +189,12 @@ impl DnsCache {
             self.entries.entry(domain.to_string()).or_default()
         };
 
-        if !type_map.contains_key(&qtype) {
+        if !type_map.contains_key(&key) {
             self.entry_count += 1;
         }
 
         type_map.insert(
-            qtype,
+            key,
             CacheEntry {
                 wire: wire.to_vec(),
                 meta,
@@ -222,6 +236,38 @@ impl DnsCache {
         self.insert_with_status(domain, qtype, packet, DnssecStatus::Indeterminate);
     }
 
+    /// Usable data before stale data before a failure, the walk's own first.
+    pub fn lookup_for_walk(&self, domain: &str, qtype: QueryType) -> Option<DnsPacket> {
+        let slots = self.entries.get(domain)?;
+        let (wire, ..) = [Key::Walk(qtype), Key::Answer(qtype)]
+            .iter()
+            .filter_map(|key| Self::serve(slots.get(key)?, 0))
+            .min_by_key(|(wire, _, fresh)| (is_failure(wire), *fresh == Freshness::Stale))?;
+        DnsPacket::from_buffer(&mut BytePacketBuffer::from_bytes(&wire)).ok()
+    }
+
+    pub fn insert_for_walk(&mut self, domain: &str, qtype: QueryType, packet: &DnsPacket) {
+        let mut buf = BytePacketBuffer::new();
+        if packet.write(&mut buf).is_ok() {
+            let key = Key::Walk(qtype);
+            self.put(domain, key, buf.filled(), DnssecStatus::Indeterminate);
+        }
+    }
+
+    /// RFC 9520 §3.2. An answer that another resolution cached meanwhile stays.
+    pub fn remember_failure(&mut self, domain: &str, qtype: QueryType) {
+        if self.lookup(domain, qtype).is_none() {
+            self.insert(domain, qtype, &servfail(domain, qtype));
+        }
+    }
+
+    /// Glue stays: other zones may need it to reach a nameserver.
+    pub fn remember_failure_for_walk(&mut self, domain: &str, qtype: QueryType) {
+        if self.lookup_for_walk(domain, qtype).is_none() {
+            self.insert_for_walk(domain, qtype, &servfail(domain, qtype));
+        }
+    }
+
     pub fn insert_with_status(
         &mut self,
         domain: &str,
@@ -237,8 +283,7 @@ impl DnsCache {
     }
 
     pub fn ttl_remaining(&self, domain: &str, qtype: QueryType) -> Option<(u32, u32)> {
-        let type_map = self.entries.get(domain)?;
-        let entry = type_map.get(&qtype)?;
+        let entry = self.entries.get(domain)?.get(&Key::Answer(qtype))?;
         let elapsed = entry.inserted_at.elapsed();
         if elapsed >= entry.ttl {
             return None;
@@ -279,13 +324,13 @@ impl DnsCache {
     pub fn heap_bytes(&self) -> usize {
         let outer_slot = std::mem::size_of::<u64>()
             + std::mem::size_of::<String>()
-            + std::mem::size_of::<HashMap<QueryType, CacheEntry>>()
+            + std::mem::size_of::<HashMap<Key, CacheEntry>>()
             + 1;
         let mut total = self.entries.capacity() * outer_slot;
         for (domain, type_map) in &self.entries {
             total += domain.capacity();
             let inner_slot = std::mem::size_of::<u64>()
-                + std::mem::size_of::<QueryType>()
+                + std::mem::size_of::<Key>()
                 + std::mem::size_of::<CacheEntry>()
                 + 1;
             total += type_map.capacity() * inner_slot;
@@ -307,7 +352,7 @@ impl DnsCache {
     pub fn list(&self) -> Vec<CacheInfo> {
         let mut result = Vec::new();
         for (domain, type_map) in &self.entries {
-            for (qtype, entry) in type_map {
+            for (Key::Answer(qtype) | Key::Walk(qtype), entry) in type_map {
                 let elapsed = entry.inserted_at.elapsed();
                 if elapsed < entry.ttl {
                     let remaining = (entry.ttl - elapsed).as_secs() as u32;
@@ -335,23 +380,23 @@ impl DnsCache {
 
     /// Evict the single entry closest to (or furthest past) expiry.
     fn evict_stalest(&mut self) {
-        let mut worst: Option<(String, QueryType, Duration)> = None;
+        let mut worst: Option<(String, Key, Duration)> = None;
         for (domain, type_map) in &self.entries {
-            for (qtype, entry) in type_map {
+            for (key, entry) in type_map {
                 let age = entry.inserted_at.elapsed();
                 let remaining = entry.ttl.saturating_sub(age);
                 match &worst {
-                    None => worst = Some((domain.clone(), *qtype, remaining)),
+                    None => worst = Some((domain.clone(), *key, remaining)),
                     Some((_, _, w)) if remaining < *w => {
-                        worst = Some((domain.clone(), *qtype, remaining));
+                        worst = Some((domain.clone(), *key, remaining));
                     }
                     _ => {}
                 }
             }
         }
-        if let Some((domain, qtype, _)) = worst {
+        if let Some((domain, key, _)) = worst {
             if let Some(type_map) = self.entries.get_mut(&domain) {
-                if type_map.remove(&qtype).is_some() {
+                if type_map.remove(&key).is_some() {
                     self.entry_count -= 1;
                 }
                 if type_map.is_empty() {
@@ -367,13 +412,18 @@ impl DnsCache {
         let entry = self
             .entries
             .get_mut(domain)
-            .and_then(|m| m.get_mut(&qtype))
+            .and_then(|m| m.get_mut(&Key::Answer(qtype)))
             .expect("entry to age");
         entry.inserted_at = entry
             .inserted_at
             .checked_sub(by)
             .expect("monotonic clock older than the requested age");
     }
+}
+
+fn servfail(domain: &str, qtype: QueryType) -> DnsPacket {
+    let query = DnsPacket::query(0, domain, qtype);
+    DnsPacket::response_from(&query, crate::header::ResultCode::SERVFAIL)
 }
 
 pub struct CacheInfo {
@@ -387,6 +437,36 @@ mod tests {
     use super::*;
     use crate::packet::DnsPacket;
     use crate::record::DnsRecord;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn a_failure_leaves_a_servable_entry_in_place() {
+        let mut cache = DnsCache::new(100, 60, 3600);
+        let localhost = Ipv4Addr::LOCALHOST;
+        let answer = crate::testutil::a_record_response("name", localhost, 300);
+        cache.insert("name", QueryType::A, &answer);
+        cache.insert_for_walk("ns", QueryType::A, &answer);
+        cache.remember_failure("name", QueryType::A);
+        cache.remember_failure_for_walk("ns", QueryType::A);
+        let client = cache.lookup("name", QueryType::A).unwrap();
+        let walk = cache.lookup_for_walk("ns", QueryType::A).unwrap();
+        assert_eq!(client.header.rescode, crate::header::ResultCode::NOERROR);
+        assert_eq!(walk.header.rescode, crate::header::ResultCode::NOERROR);
+    }
+
+    #[test]
+    fn the_walk_takes_a_fresh_answer_over_its_own_stale_glue() {
+        let mut cache = DnsCache::new(100, 60, 3600);
+        let (stale, fresh) = (Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2));
+        let glue = crate::testutil::a_record_response("ns", stale, 300);
+        cache.insert_for_walk("ns", QueryType::A, &glue);
+        let slots = cache.entries.get_mut("ns").unwrap();
+        slots.get_mut(&Key::Walk(QueryType::A)).unwrap().inserted_at -= Duration::from_secs(400);
+        let answer = crate::testutil::a_record_response("ns", fresh, 300);
+        cache.insert("ns", QueryType::A, &answer);
+        let walk = cache.lookup_for_walk("ns", QueryType::A).unwrap();
+        assert!(matches!(walk.answers[..], [DnsRecord::A { addr, .. }] if addr == fresh));
+    }
 
     #[test]
     fn insert_wire_refuses_a_truncated_answer() {
