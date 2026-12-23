@@ -807,7 +807,9 @@ async fn send_query_hedged(
             let rtt = Duration::from_millis(srtt.read().unwrap().get(ip, UpstreamTransport::Udp));
             let head_start = match pair.get(i + 1) {
                 None => Duration::MAX,
-                Some(_) if known && rtt < NS_QUERY_TIMEOUT => (rtt * 3).max(MIN_HEAD_START),
+                Some(_) if known && rtt < NS_QUERY_TIMEOUT && !again => {
+                    (rtt * 3).max(MIN_HEAD_START)
+                }
                 Some(_) => continue,
             };
             while let Ok(Some((server, reply))) = timeout(head_start, open.next()).await {
@@ -1782,7 +1784,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_retry_asks_one_pair_at_most_and_keeps_tcp_first() {
+    async fn the_retry_asks_one_pair_at_once_and_keeps_tcp_first() {
         let _guard = UDP_STATE_LOCK.lock().unwrap();
         reset_udp_state();
         UDP_DISABLED.store(true, Ordering::Release);
@@ -1793,13 +1795,13 @@ mod tests {
         let cache = RwLock::new(DnsCache::new(100, 60, 86400));
 
         let start = Instant::now();
-        let got = resolve("host", &cache, &silent, None).await;
+        let got = resolve("host", &cache, &silent, Some(300)).await;
         let took = start.elapsed();
         reset_udp_state();
 
         assert_eq!(got, (None, 5));
         assert!(
-            (NS_QUERY_TIMEOUT * 4..NS_QUERY_TIMEOUT * 5).contains(&took),
+            (NS_QUERY_TIMEOUT * 5..NS_QUERY_TIMEOUT * 6).contains(&took),
             "took {took:?}"
         );
     }
