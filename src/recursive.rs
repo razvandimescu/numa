@@ -349,6 +349,10 @@ async fn walk(
     cname_depth: u8,
     budget: &AtomicUsize,
 ) -> crate::Result<DnsPacket> {
+    if crate::ctx::is_local_name(qname, qtype) {
+        let query = DnsPacket::query(0, qname, qtype);
+        return Ok(DnsPacket::response_from(&query, ResultCode::NXDOMAIN));
+    }
     let (mut zone, mut ns_addrs, mut glueless) = find_closest_ns(qname, qtype, cache, root_hints);
 
     for _ in 0..MAX_REFERRAL_DEPTH {
@@ -1638,6 +1642,20 @@ mod tests {
         let (srtt, sent) = (RwLock::new(srtt), AtomicUsize::new(0));
         let resp = walk(qname, QueryType::A, cache, roots, &srtt, 0, 0, &sent).await;
         (resp.ok().map(|r| r.header.rescode), sent.into_inner())
+    }
+
+    /// A public alias of a name that only the local network knows.
+    #[tokio::test]
+    async fn a_cname_to_a_local_name_ends_the_walk() {
+        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        reset_udp_state();
+        let alias = noerror_response(vec![cname_record("alias", "nas.home.arpa", 300)]);
+        let root = mock_upstream(alias).await;
+        let cache = RwLock::new(DnsCache::new(100, 60, 86400));
+
+        let got = resolve("alias", &cache, &[root], None).await;
+
+        assert_eq!(got, (Some(NXDOMAIN), 1));
     }
 
     #[tokio::test(flavor = "multi_thread")]
