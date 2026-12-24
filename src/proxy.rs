@@ -1203,7 +1203,10 @@ mod tests {
             ("x-real-ip", "127.0.0.1"),
         ];
         let forged_rfc7239: &[_] = &[("forwarded", "for=127.0.0.1")];
-        let outer_proxy: &[_] = &[("x-forwarded-for", "198.51.100.7")];
+        let outer_proxy: &[_] = &[
+            ("x-numa-client-ip", "127.0.0.1"),
+            ("x-forwarded-for", "198.51.100.7"),
+        ];
         for (peer, sent, want) in [
             ("192.0.2.1:5000", &[][..], "x-numa-client-ip: 192.0.2.1"),
             (
