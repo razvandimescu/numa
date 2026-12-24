@@ -1,4 +1,4 @@
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,7 +9,7 @@ use axum::response::IntoResponse;
 use axum::routing::{any, get};
 use axum::Router;
 use http_body_util::BodyExt;
-use hyper::header::HeaderValue;
+use hyper::header::{HeaderMap, HeaderValue};
 use hyper::service::Service;
 use hyper::StatusCode;
 use hyper_util::client::legacy::Client;
@@ -30,6 +30,7 @@ pub(crate) const REQUEST_READ_TIMEOUT: Duration =
     Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 // Caps proxied connections and in-flight proxied requests, each holding a backend socket.
 const MAX_PROXY_CONNECTIONS: usize = if cfg!(test) { 16 } else { 128 };
+const X_FORWARDED_FOR: &str = "x-forwarded-for";
 
 type HttpClient = Client<hyper_util::client::legacy::connect::HttpConnector, Body>;
 
@@ -530,14 +531,7 @@ async fn proxy_handler(
     .parse()
     .unwrap();
 
-    // Stamp the real client IP so the backend — and the API auth layer, which
-    // would otherwise see this loopback hop as exempt — sees the true peer.
-    // `insert` replaces any client-supplied value, so the header can't be smuggled.
-    req.headers_mut().insert(
-        crate::api_auth::CLIENT_IP_HEADER,
-        HeaderValue::from_str(&peer.ip().to_canonical().to_string())
-            .expect("an IP renders as a valid header value"),
-    );
+    stamp_client_ip(req.headers_mut(), peer.ip().to_canonical());
 
     // Check for upgrade request (WebSocket, etc.)
     let is_upgrade = req.headers().get(hyper::header::UPGRADE).is_some();
@@ -562,6 +556,22 @@ async fn proxy_handler(
         }
         Err(e) => (StatusCode::BAD_GATEWAY, format!("proxy error: {}", e)).into_response(),
     }
+}
+
+/// Without the stamp, the API auth layer and the backends take a remote client
+/// for this machine, because the proxy connects from loopback. A remote client
+/// can forge the forwarding headers, so its values are dropped. A loopback peer
+/// can be another proxy, so the client that it reports is kept.
+fn stamp_client_ip(headers: &mut HeaderMap, client: IpAddr) {
+    let stamp =
+        HeaderValue::from_str(&client.to_string()).expect("an IP renders as a valid header value");
+    headers.insert(crate::api_auth::CLIENT_IP_HEADER, stamp.clone());
+    if !client.is_loopback() {
+        for name in [X_FORWARDED_FOR, "x-real-ip", "forwarded"] {
+            headers.remove(name);
+        }
+    }
+    headers.append(X_FORWARDED_FOR, stamp);
 }
 
 async fn handle_upgrade(
@@ -1113,6 +1123,58 @@ mod tests {
             .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 5000))));
         let status = app.oneshot(req).await.unwrap().status();
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn backend_sees_the_client_in_forwarding_headers() {
+        use tower::ServiceExt;
+
+        const NAMES: [&str; 3] = ["x-forwarded-for", "x-real-ip", "forwarded"];
+        let backend = Router::new().fallback(|headers: HeaderMap| async move {
+            let seen = NAMES.map(|name| {
+                let values: Vec<_> = headers
+                    .get_all(name)
+                    .iter()
+                    .map(|v| v.to_str().unwrap())
+                    .collect();
+                values.join(", ")
+            });
+            seen.join(" | ")
+        });
+        let backend_port = crate::testutil::serve(backend).await.port();
+        let ctx = crate::testutil::test_ctx().await;
+        ctx.services
+            .lock()
+            .unwrap()
+            .insert_from_config("app", backend_port, None, Vec::new());
+        let state = ProxyState {
+            ctx: Arc::new(ctx),
+            client: Client::builder(TokioExecutor::new()).build_http(),
+        };
+        let app = Router::new().fallback(any(proxy_handler)).with_state(state);
+
+        for (peer, sent, want) in [
+            ("192.0.2.1:5000", None, "192.0.2.1 |  | "),
+            ("[::ffff:192.0.2.1]:5000", None, "192.0.2.1 |  | "),
+            ("192.0.2.1:5000", Some("127.0.0.1"), "192.0.2.1 |  | "),
+            ("127.0.0.1:5000", None, "127.0.0.1 |  | "),
+            (
+                "127.0.0.1:5000",
+                Some("198.51.100.7"),
+                "198.51.100.7, 127.0.0.1 | 198.51.100.7 | 198.51.100.7",
+            ),
+        ] {
+            let mut req = Request::builder().header("host", "app.numa");
+            if let Some(sent) = sent {
+                req = NAMES.iter().fold(req, |req, name| req.header(*name, sent));
+            }
+            let mut req = req.body(Body::empty()).unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            let seen = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(seen, want, "peer {peer}, sent {sent:?}");
+        }
     }
 
     /// The gated address is the proxied source in the PROXY header (not the
