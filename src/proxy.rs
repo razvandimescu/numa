@@ -1139,11 +1139,16 @@ mod tests {
     #[tokio::test]
     async fn remote_client_cannot_forge_forwarding_headers() {
         let backend = Router::new().fallback(|headers: HeaderMap| async move {
-            let seen: Vec<_> = ["x-forwarded-for", "x-real-ip", "forwarded"]
-                .iter()
-                .flat_map(|name| headers.get_all(*name).iter().map(move |v| (name, v)))
-                .map(|(name, value)| format!("{name}: {}", value.to_str().unwrap()))
-                .collect();
+            let seen: Vec<_> = [
+                "x-numa-client-ip",
+                "x-forwarded-for",
+                "x-real-ip",
+                "forwarded",
+            ]
+            .iter()
+            .flat_map(|name| headers.get_all(*name).iter().map(move |v| (name, v)))
+            .map(|(name, value)| format!("{name}: {}", value.to_str().unwrap()))
+            .collect();
             seen.join(", ")
         });
         let backend_port = crate::testutil::serve(backend).await.port();
@@ -1154,6 +1159,7 @@ mod tests {
             .insert_from_config("app", backend_port, None, Vec::new());
 
         let forged: &[_] = &[
+            ("x-numa-client-ip", "127.0.0.1"),
             ("x-forwarded-for", "127.0.0.1"),
             ("x-forwarded-for", "::1"),
             ("x-real-ip", "127.0.0.1"),
@@ -1161,23 +1167,27 @@ mod tests {
         let forged_rfc7239: &[_] = &[("forwarded", "for=127.0.0.1")];
         let outer_proxy: &[_] = &[("x-forwarded-for", "198.51.100.7")];
         for (peer, sent, want) in [
-            ("192.0.2.1:5000", &[][..], ""),
+            ("192.0.2.1:5000", &[][..], "x-numa-client-ip: 192.0.2.1"),
             (
                 "[::ffff:192.0.2.1]:5000",
                 forged,
-                "x-forwarded-for: 192.0.2.1, x-real-ip: 192.0.2.1",
+                "x-numa-client-ip: 192.0.2.1, x-forwarded-for: 192.0.2.1, x-real-ip: 192.0.2.1",
             ),
-            ("192.0.2.1:5000", forged_rfc7239, "forwarded: for=192.0.2.1"),
+            (
+                "192.0.2.1:5000",
+                forged_rfc7239,
+                "x-numa-client-ip: 192.0.2.1, forwarded: for=192.0.2.1",
+            ),
             (
                 "[2001:db8::1]:5000",
                 forged_rfc7239,
-                "forwarded: for=\"[2001:db8::1]\"",
+                "x-numa-client-ip: 2001:db8::1, forwarded: for=\"[2001:db8::1]\"",
             ),
-            ("127.0.0.1:5000", &[], ""),
+            ("127.0.0.1:5000", &[], "x-numa-client-ip: 127.0.0.1"),
             (
                 "127.0.0.1:5000",
                 outer_proxy,
-                "x-forwarded-for: 198.51.100.7",
+                "x-numa-client-ip: 127.0.0.1, x-forwarded-for: 198.51.100.7",
             ),
         ] {
             let mut req = Request::builder().header("host", "app.numa");
