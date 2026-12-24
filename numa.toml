@@ -213,6 +213,7 @@ tls_port = 443
 tld = "numa"
 # authoritative = true  # false when tld is a real domain: other names under it resolve as usual
 # bind_addr = "127.0.0.1"  # default; set to "0.0.0.0" for LAN access to .numa services
+# trusted_proxies = ["192.168.1.5"]  # keep X-Forwarded-For, X-Real-Ip and Forwarded from these IPs/CIDRs (loopback always kept); other clients can't forge them
 
 # ── Bring-your-own TLS cert ────────────────────────────────────────
 # Skip per-device CA install. `tld` must be a domain you own. Renew
