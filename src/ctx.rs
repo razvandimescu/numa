@@ -57,6 +57,7 @@ pub struct ServerCtx {
     pub proxy_tld: String,
     pub proxy_tld_suffix: String, // pre-computed ".{tld}" to avoid per-query allocation
     pub proxy_authoritative: bool,
+    pub(crate) trusted_proxies: crate::proxy::TrustedProxies,
     pub lan_enabled: bool,
     pub config_path: String,
     pub config_found: bool,
