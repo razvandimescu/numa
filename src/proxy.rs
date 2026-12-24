@@ -30,7 +30,6 @@ pub(crate) const REQUEST_READ_TIMEOUT: Duration =
     Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 // Caps proxied connections and in-flight proxied requests, each holding a backend socket.
 const MAX_PROXY_CONNECTIONS: usize = if cfg!(test) { 16 } else { 128 };
-const X_FORWARDED_FOR: &str = "x-forwarded-for";
 
 type HttpClient = Client<hyper_util::client::legacy::connect::HttpConnector, Body>;
 
@@ -558,20 +557,29 @@ async fn proxy_handler(
     }
 }
 
-/// Without the stamp, the API auth layer and the backends take a remote client
-/// for this machine, because the proxy connects from loopback. A remote client
-/// can forge the forwarding headers, so its values are dropped. A loopback peer
-/// can be another proxy, so the client that it reports is kept.
+/// Home Assistant answers 400 to an unexpected `X-Forwarded-For`, so an absent
+/// header stays absent. A loopback peer can be another proxy, so its values stay.
 fn stamp_client_ip(headers: &mut HeaderMap, client: IpAddr) {
-    let stamp =
-        HeaderValue::from_str(&client.to_string()).expect("an IP renders as a valid header value");
-    headers.insert(crate::api_auth::CLIENT_IP_HEADER, stamp.clone());
-    if !client.is_loopback() {
-        for name in [X_FORWARDED_FOR, "x-real-ip", "forwarded"] {
-            headers.remove(name);
+    let header_value =
+        |v: &str| HeaderValue::from_str(v).expect("an IP renders as a valid header value");
+    let ip = client.to_string();
+    headers.insert(crate::api_auth::CLIENT_IP_HEADER, header_value(&ip));
+    if client.is_loopback() {
+        return;
+    }
+    let node = match client {
+        IpAddr::V4(_) => format!("for={ip}"),
+        IpAddr::V6(_) => format!("for=\"[{ip}]\""),
+    };
+    for (name, value) in [
+        ("x-forwarded-for", &ip),
+        ("x-real-ip", &ip),
+        ("forwarded", &node),
+    ] {
+        if headers.contains_key(name) {
+            headers.insert(name, header_value(value));
         }
     }
-    headers.append(X_FORWARDED_FOR, stamp);
 }
 
 async fn handle_upgrade(
@@ -1096,12 +1104,22 @@ mod tests {
         }
     }
 
+    async fn proxy_request(
+        ctx: &Arc<ServerCtx>,
+        peer: SocketAddr,
+        req: Request,
+    ) -> axum::response::Response {
+        let state = ProxyState {
+            ctx: Arc::clone(ctx),
+            client: Client::builder(TokioExecutor::new()).build_http(),
+        };
+        proxy_handler(State(state), ConnectInfo(peer), req).await
+    }
+
     /// Under a tld that is a real domain, a name without a registered service
     /// reached the proxy through public DNS, so an mDNS peer must not get it.
     #[tokio::test]
     async fn non_authoritative_tld_is_not_proxied_to_lan_peers() {
-        use tower::ServiceExt;
-
         let mut ctx = crate::testutil::test_ctx().await;
         ctx.proxy_tld_suffix = ".home.example".to_string();
         ctx.proxy_authoritative = false;
@@ -1109,69 +1127,65 @@ mod tests {
             .lock()
             .unwrap()
             .update("127.0.0.1".parse().unwrap(), &[("tinyauth".into(), 1)]);
-        let state = ProxyState {
-            ctx: Arc::new(ctx),
-            client: Client::builder(TokioExecutor::new()).build_http(),
-        };
-        let app = Router::new().fallback(any(proxy_handler)).with_state(state);
-
-        let mut req = Request::builder()
+        let req = Request::builder()
             .header("host", "tinyauth.home.example")
             .body(Body::empty())
             .unwrap();
-        req.extensions_mut()
-            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 5000))));
-        let status = app.oneshot(req).await.unwrap().status();
+        let peer = SocketAddr::from(([127, 0, 0, 1], 5000));
+        let status = proxy_request(&Arc::new(ctx), peer, req).await.status();
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
-    async fn backend_sees_the_client_in_forwarding_headers() {
-        use tower::ServiceExt;
-
-        const NAMES: [&str; 3] = ["x-forwarded-for", "x-real-ip", "forwarded"];
+    async fn remote_client_cannot_forge_forwarding_headers() {
         let backend = Router::new().fallback(|headers: HeaderMap| async move {
-            let seen = NAMES.map(|name| {
-                let values: Vec<_> = headers
-                    .get_all(name)
-                    .iter()
-                    .map(|v| v.to_str().unwrap())
-                    .collect();
-                values.join(", ")
-            });
-            seen.join(" | ")
+            let seen: Vec<_> = ["x-forwarded-for", "x-real-ip", "forwarded"]
+                .iter()
+                .flat_map(|name| headers.get_all(*name).iter().map(move |v| (name, v)))
+                .map(|(name, value)| format!("{name}: {}", value.to_str().unwrap()))
+                .collect();
+            seen.join(", ")
         });
         let backend_port = crate::testutil::serve(backend).await.port();
-        let ctx = crate::testutil::test_ctx().await;
+        let ctx = Arc::new(crate::testutil::test_ctx().await);
         ctx.services
             .lock()
             .unwrap()
             .insert_from_config("app", backend_port, None, Vec::new());
-        let state = ProxyState {
-            ctx: Arc::new(ctx),
-            client: Client::builder(TokioExecutor::new()).build_http(),
-        };
-        let app = Router::new().fallback(any(proxy_handler)).with_state(state);
 
+        let forged: &[_] = &[
+            ("x-forwarded-for", "127.0.0.1"),
+            ("x-forwarded-for", "::1"),
+            ("x-real-ip", "127.0.0.1"),
+        ];
+        let forged_rfc7239: &[_] = &[("forwarded", "for=127.0.0.1")];
+        let outer_proxy: &[_] = &[("x-forwarded-for", "198.51.100.7")];
         for (peer, sent, want) in [
-            ("192.0.2.1:5000", None, "192.0.2.1 |  | "),
-            ("[::ffff:192.0.2.1]:5000", None, "192.0.2.1 |  | "),
-            ("192.0.2.1:5000", Some("127.0.0.1"), "192.0.2.1 |  | "),
-            ("127.0.0.1:5000", None, "127.0.0.1 |  | "),
+            ("192.0.2.1:5000", &[][..], ""),
+            (
+                "[::ffff:192.0.2.1]:5000",
+                forged,
+                "x-forwarded-for: 192.0.2.1, x-real-ip: 192.0.2.1",
+            ),
+            ("192.0.2.1:5000", forged_rfc7239, "forwarded: for=192.0.2.1"),
+            (
+                "[2001:db8::1]:5000",
+                forged_rfc7239,
+                "forwarded: for=\"[2001:db8::1]\"",
+            ),
+            ("127.0.0.1:5000", &[], ""),
             (
                 "127.0.0.1:5000",
-                Some("198.51.100.7"),
-                "198.51.100.7, 127.0.0.1 | 198.51.100.7 | 198.51.100.7",
+                outer_proxy,
+                "x-forwarded-for: 198.51.100.7",
             ),
         ] {
             let mut req = Request::builder().header("host", "app.numa");
-            if let Some(sent) = sent {
-                req = NAMES.iter().fold(req, |req, name| req.header(*name, sent));
+            for (name, value) in sent {
+                req = req.header(*name, *value);
             }
-            let mut req = req.body(Body::empty()).unwrap();
-            req.extensions_mut()
-                .insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
-            let resp = app.clone().oneshot(req).await.unwrap();
+            let req = req.body(Body::empty()).unwrap();
+            let resp = proxy_request(&ctx, peer.parse().unwrap(), req).await;
             let seen = resp.into_body().collect().await.unwrap().to_bytes();
             assert_eq!(seen, want, "peer {peer}, sent {sent:?}");
         }
