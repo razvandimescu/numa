@@ -924,19 +924,20 @@ async fn query_server(
             Ok(resp)
         }
         Err(e) => {
-            if !again
-                && server.is_ipv4()
-                && UDP_FAILURES.fetch_add(1, Ordering::AcqRel) + 1 >= UDP_FAIL_THRESHOLD
-            {
-                charge_query(budget)?;
-                return tcp_with_srtt(&query, server, srtt, start, wait).await;
-            }
             srtt.write()
                 .unwrap()
                 .record_failure(server.ip(), UpstreamTransport::Udp);
-            if !again && server.is_ipv6() && e.is::<tokio::time::error::Elapsed>() {
+            let try_tcp = !again
+                && if server.is_ipv4() {
+                    UDP_FAILURES.fetch_add(1, Ordering::AcqRel) + 1 >= UDP_FAIL_THRESHOLD
+                } else {
+                    e.is::<tokio::time::error::Elapsed>()
+                };
+            if try_tcp {
                 charge_query(budget)?;
-                return tcp_with_srtt(&query, server, srtt, Instant::now(), wait).await;
+                if let Ok(resp) = tcp_with_srtt(&query, server, srtt, Instant::now(), wait).await {
+                    return Ok(resp);
+                }
             }
             Err(e)
         }
@@ -1744,15 +1745,6 @@ mod tests {
         }
     }
 
-    /// Silent over both UDP and TCP, so it times out whichever transport asks.
-    fn silent_v6() -> SocketAddr {
-        let tcp = std::net::TcpListener::bind("[::1]:0").unwrap();
-        let addr = tcp.local_addr().unwrap();
-        let udp = std::net::UdpSocket::bind(addr).unwrap();
-        Box::leak(Box::new((tcp, udp)));
-        addr
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_zone_whose_servers_all_time_out_gets_one_slower_retry() {
         let _guard = UDP_STATE_LOCK.lock().unwrap();
@@ -1770,16 +1762,24 @@ mod tests {
         let cache = RwLock::new(DnsCache::new(100, 60, 86400));
         let nx = Some(NXDOMAIN);
 
-        for (servers, want) in [
+        let mut rows = vec![
             (vec![answers], (nx, 1)),
             (vec![slow], (nx, 2)),
             (vec![slow, slow], (nx, 2)),
             (vec![silent, also_silent, answers], (nx, 3)),
             (vec![silent, also_silent], (None, 4)),
-            (vec![silent_v6(), silent_v6(), slow], (nx, 7)),
             (vec![closed, slow], (nx, 3)),
             (vec![silent], (None, 2)),
-        ] {
+        ];
+        let v6 = [(); 2].map(|_| std::net::UdpSocket::bind("[::1]:0"));
+        if let [Ok(a), Ok(b)] = &v6 {
+            let [a, b] = [a, b].map(|sock| sock.local_addr().unwrap());
+            rows.push((vec![a], (None, 3)));
+            rows.push((vec![a, b, slow], (nx, 7)));
+        } else {
+            eprintln!("skipping the IPv6 rows: IPv6 loopback not available");
+        }
+        for (servers, want) in rows {
             reset_udp_state();
             let got = resolve("host", &cache, &servers, None).await;
             assert_eq!(got, want, "{servers:?}");
