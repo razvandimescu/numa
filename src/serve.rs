@@ -145,6 +145,8 @@ pub async fn run(load: ConfigLoad) -> crate::Result<()> {
 
     let ca_pem = std::fs::read_to_string(resolved_data_dir.join("ca.pem")).ok();
 
+    let trusted_proxies =
+        crate::proxy::TrustedProxies::from_entries(&config.proxy.trusted_proxies)?;
     let allow_from = crate::acl::AllowFromAcl::from_entries(&config.server.allow_from)
         .map_err(|e| format!("invalid [server].allow_from: {e}"))?;
     if allow_from.is_enabled() {
@@ -212,6 +214,7 @@ pub async fn run(load: ConfigLoad) -> crate::Result<()> {
         },
         proxy_tld: config.proxy.tld.clone(),
         proxy_authoritative: config.proxy.authoritative,
+        trusted_proxies,
         lan_enabled: config.lan.enabled,
         config_path: resolved_config_path,
         config_found,
@@ -874,10 +877,7 @@ async fn network_watch_loop(ctx: Arc<ServerCtx>) {
             info!("flushed LAN peers after network change");
         }
 
-        // Re-probe UDP every 5 minutes when disabled
-        if tick.is_multiple_of(60) {
-            crate::recursive::probe_udp(&ctx.root_hints).await;
-        }
+        crate::recursive::probe_udp(&ctx.root_hints, tick.is_multiple_of(6)).await;
     }
 }
 
@@ -1062,7 +1062,7 @@ async fn warm_domain(ctx: &ServerCtx, domain: &str) {
         crate::question::QueryType::A,
         crate::question::QueryType::AAAA,
     ] {
-        crate::ctx::refresh_entry(ctx, domain, qtype).await;
+        let _ = crate::ctx::refresh_entry(ctx, domain, qtype).await;
     }
 }
 
