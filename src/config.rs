@@ -679,6 +679,8 @@ pub struct ProxyConfig {
     #[serde(default = "default_proxy_bind_addr")]
     pub bind_addr: String,
     #[serde(default)]
+    pub trusted_proxies: Vec<String>,
+    #[serde(default)]
     pub cert_path: Option<PathBuf>,
     #[serde(default)]
     pub key_path: Option<PathBuf>,
@@ -695,6 +697,7 @@ impl Default for ProxyConfig {
             tld: default_proxy_tld(),
             authoritative: default_true(),
             bind_addr: default_proxy_bind_addr(),
+            trusted_proxies: Vec::new(),
             cert_path: None,
             key_path: None,
             proxy_protocol: ProxyProtocolConfig::default(),

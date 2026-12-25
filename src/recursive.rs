@@ -28,9 +28,10 @@ const MAX_NS_FETCH: usize = 10;
 const NS_QUERY_TIMEOUT: Duration = Duration::from_millis(400);
 const TCP_TIMEOUT: Duration = Duration::from_millis(400);
 const MIN_HEAD_START: Duration = Duration::from_millis(50);
-const UDP_FAIL_THRESHOLD: u8 = 3;
+const UDP_FAIL_THRESHOLD: u32 = 3;
 
-static UDP_FAILURES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static UDP_FAILURES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static UDP_REPLIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(crate) static UDP_DISABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -90,23 +91,42 @@ pub fn reset_udp_state() {
     UDP_FAILURES.store(0, Ordering::Release);
 }
 
-/// Probe whether UDP works again. Called periodically from the network watch loop.
-pub async fn probe_udp(root_hints: &[SocketAddr]) {
-    if !UDP_DISABLED.load(Ordering::Acquire) {
+fn udp_failing() -> bool {
+    UDP_FAILURES.load(Ordering::Acquire) >= UDP_FAIL_THRESHOLD
+}
+
+fn udp_replied() {
+    UDP_FAILURES.store(0, Ordering::Release);
+    UDP_REPLIED.store(true, Ordering::Release);
+}
+
+/// Called from the network watch loop. A run of UDP timeouts can be a few dead
+/// servers or a lossy link, so it switches to TCP-first only when a root server
+/// is silent over UDP too and no other UDP reply arrived meanwhile.
+pub async fn probe_udp(root_hints: &[SocketAddr], recovery_due: bool) {
+    let disabled = UDP_DISABLED.load(Ordering::Acquire);
+    let due = if disabled {
+        recovery_due
+    } else {
+        udp_failing()
+    };
+    let (true, Some(&hint)) = (due, root_hints.iter().find(|h| h.is_ipv4())) else {
         return;
-    }
-    let hint = match root_hints.first() {
-        Some(h) => *h,
-        None => return,
     };
     let mut probe = DnsPacket::query(crate::packet::random_id(), ".", QueryType::NS);
     probe.header.recursion_desired = false;
+    UDP_REPLIED.store(false, Ordering::Release);
     if forward_udp(&probe, hint, Duration::from_millis(1500))
         .await
         .is_ok()
     {
-        info!("UDP probe succeeded — re-enabling UDP");
+        if disabled {
+            info!("UDP probe succeeded, re-enabling UDP");
+        }
         reset_udp_state();
+    } else if !disabled && udp_failing() && !UDP_REPLIED.load(Ordering::Acquire) {
+        UDP_DISABLED.store(true, Ordering::Release);
+        info!("recursive: UDP to the root fails too, switching to TCP-first");
     }
 }
 
@@ -837,24 +857,22 @@ async fn query_server(
 
     let start = Instant::now();
 
-    // IPv6 forced to TCP — our UDP socket is bound to 0.0.0.0
-    if server.is_ipv6() {
-        return tcp_with_srtt(&query, server, srtt, start).await;
-    }
-
     // UDP detected as blocked — go TCP-first
     if UDP_DISABLED.load(Ordering::Acquire) {
         return tcp_with_srtt(&query, server, srtt, start).await;
     }
 
-    match forward_udp(&query, server, NS_QUERY_TIMEOUT).await {
+    let reply = forward_udp(&query, server, NS_QUERY_TIMEOUT).await;
+    if server.is_ipv4() && reply.is_ok() {
+        udp_replied();
+    }
+    match reply {
         Ok(resp) if resp.header.truncated_message => {
             debug!("send_query: truncated from {}, retrying TCP", server);
             charge_query(budget)?;
             tcp_with_srtt(&query, server, srtt, start).await
         }
         Ok(resp) => {
-            UDP_FAILURES.store(0, Ordering::Release);
             srtt.write().unwrap().record_rtt(
                 server.ip(),
                 UpstreamTransport::Udp,
@@ -863,22 +881,19 @@ async fn query_server(
             Ok(resp)
         }
         Err(e) => {
-            let fails = UDP_FAILURES.fetch_add(1, Ordering::AcqRel) + 1;
-            if fails >= UDP_FAIL_THRESHOLD && !UDP_DISABLED.load(Ordering::Acquire) {
-                UDP_DISABLED.store(true, Ordering::Release);
-                info!(
-                    "send_query: {} consecutive UDP failures — switching to TCP-first",
-                    fails
-                );
-                // Now that UDP is disabled, retry this query via TCP
+            if server.is_ipv4()
+                && UDP_FAILURES.fetch_add(1, Ordering::AcqRel) + 1 >= UDP_FAIL_THRESHOLD
+            {
                 charge_query(budget)?;
                 return tcp_with_srtt(&query, server, srtt, start).await;
             }
-            // UDP works in general (priming succeeded) but this server timed out.
-            // Don't waste another 400ms on TCP — the server is unreachable.
             srtt.write()
                 .unwrap()
                 .record_failure(server.ip(), UpstreamTransport::Udp);
+            if server.is_ipv6() && e.is::<tokio::time::error::Elapsed>() {
+                charge_query(budget)?;
+                return tcp_with_srtt(&query, server, srtt, Instant::now()).await;
+            }
             Err(e)
         }
     }
@@ -1473,9 +1488,10 @@ mod tests {
     /// Spawn a TCP-only DNS server on localhost. Returns the address.
     /// The handler receives each query and returns a response packet.
     async fn spawn_tcp_dns_server(
+        bind: SocketAddr,
         handler: impl Fn(&DnsPacket) -> DnsPacket + Send + Sync + 'static,
     ) -> SocketAddr {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TcpListener::bind(bind).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handler = std::sync::Arc::new(handler);
         tokio::spawn(async move {
@@ -1539,7 +1555,7 @@ mod tests {
         UDP_DISABLED.store(true, Ordering::Relaxed);
         UDP_FAILURES.store(0, Ordering::Release);
 
-        let server_addr = spawn_tcp_dns_server(|query| {
+        let server_addr = spawn_tcp_dns_server(LOOPBACK, |query| {
             let mut resp = DnsPacket::response_from(query, ResultCode::NOERROR);
             resp.header.authoritative_answer = true;
             if let Some(q) = query.questions.first() {
@@ -2245,7 +2261,7 @@ mod tests {
     /// which is shared across concurrent tests.
     #[tokio::test]
     async fn tcp_only_iterative_resolution() {
-        let server_addr = spawn_tcp_dns_server(|query| {
+        let server_addr = spawn_tcp_dns_server(LOOPBACK, |query| {
             let q = match query.questions.first() {
                 Some(q) => q,
                 None => return DnsPacket::response_from(query, ResultCode::SERVFAIL),
@@ -2279,7 +2295,7 @@ mod tests {
         UDP_DISABLED.store(true, Ordering::Relaxed);
         UDP_FAILURES.store(0, Ordering::Release);
 
-        let server_addr = spawn_tcp_dns_server(|query| {
+        let server_addr = spawn_tcp_dns_server(LOOPBACK, |query| {
             let mut resp = DnsPacket::response_from(query, ResultCode::NXDOMAIN);
             resp.header.authoritative_answer = true;
             resp
@@ -2319,10 +2335,162 @@ mod tests {
         assert_eq!(UDP_FAILURES.load(Ordering::Relaxed), 0);
     }
 
+    async fn ask(server: SocketAddr) -> crate::Result<DnsPacket> {
+        let srtt = RwLock::new(SrttCache::new(true));
+        send_query("a.test", QueryType::A, server, &srtt, &AtomicUsize::new(0)).await
+    }
+
+    async fn after_probe(disabled: bool, recovery_due: bool, roots: &[SocketAddr]) -> (bool, u32) {
+        UDP_DISABLED.store(disabled, Ordering::Release);
+        UDP_FAILURES.store(UDP_FAIL_THRESHOLD, Ordering::Release);
+        UDP_REPLIED.store(true, Ordering::Release);
+        probe_udp(roots, recovery_due).await;
+        (
+            UDP_DISABLED.load(Ordering::Acquire),
+            UDP_FAILURES.load(Ordering::Acquire),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_third_udp_failure_retries_over_tcp_without_switching() {
+        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        reset_udp_state();
+        UDP_FAILURES.store(UDP_FAIL_THRESHOLD - 1, Ordering::Release);
+        let tcp_only = spawn_tcp_dns_server(LOOPBACK, |query| {
+            DnsPacket::response_from(query, ResultCode::NOERROR)
+        })
+        .await;
+
+        assert!(ask(tcp_only).await.is_ok());
+        assert!(!UDP_DISABLED.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn the_root_decides_whether_udp_is_blocked() {
+        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        let answering =
+            spawn_udp_dns_server(|query| DnsPacket::response_from(query, ResultCode::NOERROR))
+                .await;
+        let silent = crate::testutil::blackhole_upstream();
+        let unreachable_v6: SocketAddr = "[2001:db8::53]:53".parse().unwrap();
+
+        assert_eq!(after_probe(false, false, &[answering]).await, (false, 0));
+        assert_eq!(
+            after_probe(false, false, &[unreachable_v6, answering]).await,
+            (false, 0)
+        );
+        assert!(after_probe(false, false, &[silent]).await.0);
+        assert!(after_probe(true, false, &[answering]).await.0);
+        assert_eq!(after_probe(true, true, &[answering]).await, (false, 0));
+    }
+
+    #[tokio::test]
+    async fn a_truncated_reply_during_the_root_check_cancels_the_switch_for_good() {
+        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        reset_udp_state();
+        UDP_FAILURES.store(UDP_FAIL_THRESHOLD, Ordering::Release);
+        let truncating = spawn_udp_dns_server(|query| {
+            let mut resp = DnsPacket::response_from(query, ResultCode::NOERROR);
+            resp.header.truncated_message = true;
+            resp
+        })
+        .await;
+        let silent_root = [crate::testutil::blackhole_upstream()];
+        let [a, b, c] = [(); 3].map(|_| crate::testutil::blackhole_upstream());
+        let reply_then_fail_again = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = ask(truncating).await;
+            let _ = tokio::join!(ask(a), ask(b), ask(c));
+            assert!(udp_failing());
+        };
+
+        tokio::join!(probe_udp(&silent_root, false), reply_then_fail_again);
+
+        assert!(!UDP_DISABLED.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn a_dead_ipv6_nameserver_drops_below_an_unknown_one() {
+        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        reset_udp_state();
+        let dead_v6 = match std::net::UdpSocket::bind("[::1]:0") {
+            Ok(sock) => sock.local_addr().unwrap(),
+            Err(e) => {
+                eprintln!("skipping: IPv6 loopback not available ({e})");
+                return;
+            }
+        };
+        let unknown_v4: SocketAddr = "127.0.0.1:53".parse().unwrap();
+        let srtt = RwLock::new(SrttCache::new(true));
+
+        let _ = send_query("a.test", QueryType::A, dead_v6, &srtt, &AtomicUsize::new(0)).await;
+
+        let mut order = [dead_v6, unknown_v4];
+        srtt.read().unwrap().sort_by_udp_rtt(&mut order);
+        assert_eq!(order[0], unknown_v4);
+        assert_eq!(
+            UDP_FAILURES.load(Ordering::Acquire),
+            0,
+            "an IPv6 failure says nothing about UDP over IPv4"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_an_ipv4_reply_clears_the_udp_failure_count() {
+        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        for (bind, want) in [("127.0.0.1:0", 0), ("[::1]:0", 2)] {
+            let Ok(sock) = tokio::net::UdpSocket::bind(bind).await else {
+                eprintln!("skipping: {bind} not available");
+                continue;
+            };
+            let server = sock.local_addr().unwrap();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let (n, src) = sock.recv_from(&mut buf).await.unwrap();
+                buf[2] |= 0x80;
+                sock.send_to(&buf[..n], src).await.unwrap();
+            });
+            reset_udp_state();
+            UDP_FAILURES.store(2, Ordering::Release);
+
+            ask(server).await.unwrap();
+
+            assert_eq!(UDP_FAILURES.load(Ordering::Acquire), want, "{server}");
+        }
+        reset_udp_state();
+    }
+
+    const LOOPBACK: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+
+    #[tokio::test]
+    async fn an_ipv6_nameserver_silent_over_udp_is_asked_over_tcp() {
+        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        let Ok(silent_udp) = std::net::UdpSocket::bind("[::1]:0") else {
+            eprintln!("skipping: IPv6 loopback not available");
+            return;
+        };
+        let tcp_only = silent_udp.local_addr().unwrap();
+        spawn_tcp_dns_server(tcp_only, |q| DnsPacket::response_from(q, NXDOMAIN)).await;
+        let closed = std::net::UdpSocket::bind("[::1]:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let cache = RwLock::new(DnsCache::new(100, 60, 86400));
+
+        for (server, want) in [
+            (tcp_only, (Some(NXDOMAIN), 2)),
+            (closed, (None, 1)),
+            (blackhole_upstream(), (None, 1)),
+        ] {
+            reset_udp_state();
+            assert_eq!(resolve("host", &cache, &[server], None).await, want);
+        }
+    }
+
     /// Test forward_tcp directly — verifies the length-prefixed wire format.
     #[tokio::test]
     async fn forward_tcp_wire_format() {
-        let server_addr = spawn_tcp_dns_server(|query| {
+        let server_addr = spawn_tcp_dns_server(LOOPBACK, |query| {
             let mut resp = DnsPacket::response_from(query, ResultCode::NOERROR);
             resp.header.authoritative_answer = true;
             if let Some(q) = query.questions.first() {

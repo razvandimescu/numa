@@ -52,6 +52,7 @@ pub async fn test_ctx() -> ServerCtx {
         proxy_tld: "numa".to_string(),
         proxy_tld_suffix: ".numa".to_string(),
         proxy_authoritative: true,
+        trusted_proxies: Default::default(),
         lan_enabled: false,
         config_path: "/tmp/test-numa.toml".to_string(),
         config_found: false,
