@@ -193,6 +193,14 @@ where
     }
 }
 
+pub fn daemon_addr(explicit: Option<&str>) -> crate::Result<SocketAddr> {
+    let load = match explicit {
+        Some(path) => crate::config::load_config_file(path)?,
+        None => crate::config::load_config(&crate::cli_config_path())?,
+    };
+    Ok(probe_addr(&load.config.server))
+}
+
 fn probe_addr(server: &ServerConfig) -> SocketAddr {
     let ip = match server.api_bind_addr.parse::<IpAddr>() {
         Ok(IpAddr::V4(ip)) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),

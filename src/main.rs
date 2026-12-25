@@ -60,7 +60,7 @@ fn run() -> numa::Result<()> {
 
     let reads_config = matches!(
         arg1.as_str(),
-        "" | "run" | "config" | "token" | "lan" | "block" | "dnssec"
+        "" | "run" | "config" | "token" | "trace" | "lan" | "block" | "dnssec"
     ) || names_config_file(&arg1);
     if config_flag.is_some() && !reads_config {
         return Err(format!("-c/--config is not supported by `numa {arg1}`").into());
@@ -118,6 +118,7 @@ fn run() -> numa::Result<()> {
                 .block_on(numa::setup_phone::run())
                 .map_err(|e| e.into());
         }
+        "trace" => return trace(config_flag.as_deref(), &args[1..]),
         "relay" => {
             let port: u16 = arg(1)
                 .as_deref()
@@ -197,6 +198,10 @@ fn run() -> numa::Result<()> {
             eprintln!("  config path     Show the effective config file");
             eprintln!("  config edit     Open the effective config file in an editor");
             eprintln!("  token           Print the dashboard/API token for other devices");
+            eprintln!(
+                "  trace PID       Show the DNS queries of a process and its children (macOS)"
+            );
+            eprintln!("  trace -- CMD    Run CMD and show the DNS queries it makes (macOS)");
             eprintln!("  lan on|off      Enable/disable LAN service discovery (mDNS)");
             eprintln!("  block on|off    Enable/disable ad-blocking");
             eprintln!("  dnssec on|off   Enable/disable DNSSEC validation (recursive mode)");
@@ -241,17 +246,40 @@ fn run() -> numa::Result<()> {
     runtime.block_on(numa::serve::run(load))
 }
 
+/// A command runs as our child, so our own PID covers it from its first query.
+fn trace(config: Option<&str>, args: &[String]) -> numa::Result<()> {
+    let usage = "usage: numa trace <PID> | numa trace -- <COMMAND> [ARGS]";
+    let (pid, command) = match args {
+        [dashes, command @ ..] if dashes == "--" && !command.is_empty() => {
+            (std::process::id(), command)
+        }
+        [pid] => (pid.parse().map_err(|_| usage)?, &[][..]),
+        _ => return Err(usage.into()),
+    };
+    let daemon = numa::config_cli::daemon_addr(config)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    std::process::exit(runtime.block_on(numa::trace::run(daemon, pid, command))?);
+}
+
 fn names_config_file(arg: &str) -> bool {
     arg.contains('/') || arg.contains('\\') || arg.ends_with(".toml")
 }
 
 /// Pulls `-c FILE`, `--config FILE` or `--config=FILE` out of argv so the
-/// flag can sit before or after the subcommand.
+/// flag can sit before or after the subcommand. Arguments after `--` belong to
+/// the command `numa trace` runs.
 fn take_config_flag(args: Vec<String>) -> Result<(Option<String>, Vec<String>), String> {
     let mut config = None;
     let mut rest = Vec::with_capacity(args.len());
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
+        if arg == "--" {
+            rest.push(arg);
+            rest.extend(args);
+            break;
+        }
         let value = match arg.strip_prefix("--config=") {
             Some(value) => Some(value.to_string()),
             None if arg == "-c" || arg == "--config" => args.next(),
@@ -420,6 +448,14 @@ mod tests {
         let (config, rest) = split(&["install", "--no-system-dns"]).unwrap();
         assert_eq!(config, None);
         assert_eq!(rest, ["install", "--no-system-dns"]);
+    }
+
+    #[test]
+    fn config_flag_stops_at_double_dash() {
+        let (config, rest) =
+            split(&["-c", "t1.toml", "trace", "--", "bash", "-c", "true"]).unwrap();
+        assert_eq!(config.as_deref(), Some("t1.toml"));
+        assert_eq!(rest, ["trace", "--", "bash", "-c", "true"]);
     }
 
     #[test]

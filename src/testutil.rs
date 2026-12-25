@@ -37,6 +37,7 @@ pub async fn test_ctx() -> ServerCtx {
             crate::domain_list::PersistedDomainList::unpersisted(),
         )),
         query_log: Mutex::new(QueryLog::new(100)),
+        trace: tokio::sync::broadcast::channel(256).0,
         services: Mutex::new(ServiceStore::new()),
         lan_peers: Mutex::new(PeerStore::new(90)),
         forwarding_rules: Vec::new(),
