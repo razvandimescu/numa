@@ -228,7 +228,7 @@ pub(crate) async fn handle_framed_dns_connection<S>(
             break;
         };
 
-        let query = match DnsPacket::from_buffer(&mut buffer) {
+        let query = match DnsPacket::from_query_buffer(&mut buffer) {
             Ok(q) => q,
             Err(e) => {
                 warn!("{} | PARSE ERROR | {}", remote_addr, e);
@@ -249,15 +249,7 @@ pub(crate) async fn handle_framed_dns_connection<S>(
             }
         };
 
-        match resolve_query(
-            query.clone(),
-            &buffer.buf[..msg_len],
-            remote_addr,
-            ctx,
-            transport,
-        )
-        .await
-        {
+        match resolve_query(&query, remote_addr, ctx, transport).await {
             Ok((resp_buffer, _)) => {
                 if write_framed(&mut stream, resp_buffer.filled())
                     .await
@@ -436,6 +428,20 @@ mod tests {
         assert_eq!(resp.header.rescode, ResultCode::SERVFAIL);
         assert_eq!(resp.questions.len(), 1);
         assert_eq!(resp.questions[0].name, "nonexistent.test");
+    }
+
+    #[tokio::test]
+    async fn tcp_formerr_for_two_questions() {
+        let addr = spawn_tcp_server().await;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+
+        let mut query = DnsPacket::query(0xBEEF, "tcp-test.example", QueryType::A);
+        query.questions.push(query.questions[0].clone());
+        let resp = tcp_exchange(&mut stream, &query).await;
+
+        assert_eq!(resp.header.id, 0xBEEF);
+        assert!(resp.header.response);
+        assert_eq!(resp.header.rescode, ResultCode::FORMERR);
     }
 
     #[tokio::test]

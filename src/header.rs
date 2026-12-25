@@ -1,6 +1,8 @@
 use crate::buffer::BytePacketBuffer;
 use crate::Result;
 
+pub const OPCODE_QUERY: u8 = 0;
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ResultCode {
     NOERROR = 0,
@@ -14,12 +16,12 @@ pub enum ResultCode {
 impl ResultCode {
     pub fn from_num(num: u8) -> ResultCode {
         match num {
+            0 => ResultCode::NOERROR,
             1 => ResultCode::FORMERR,
-            2 => ResultCode::SERVFAIL,
             3 => ResultCode::NXDOMAIN,
             4 => ResultCode::NOTIMP,
             5 => ResultCode::REFUSED,
-            _ => ResultCode::NOERROR,
+            _ => ResultCode::SERVFAIL,
         }
     }
 
@@ -135,5 +137,17 @@ impl DnsHeader {
         buffer.write_u16(self.resource_entries)?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_rcode_without_a_name_here_is_a_failure() {
+        const NOTAUTH: u8 = 9;
+        assert_eq!(ResultCode::from_num(NOTAUTH), ResultCode::SERVFAIL);
+        assert_eq!(ResultCode::from_num(0), ResultCode::NOERROR);
     }
 }

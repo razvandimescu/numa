@@ -104,6 +104,7 @@ impl DnsPacket {
     pub fn response_from(query: &DnsPacket, rescode: crate::header::ResultCode) -> DnsPacket {
         let mut resp = DnsPacket::new();
         resp.header.id = query.header.id;
+        resp.header.opcode = query.header.opcode;
         resp.header.response = true;
         resp.header.recursion_desired = query.header.recursion_desired;
         resp.header.recursion_available = true;
@@ -116,6 +117,14 @@ impl DnsPacket {
         let mut resp = Self::response_from(query, rescode);
         resp.header.authoritative_answer = true;
         resp
+    }
+
+    pub fn from_query_buffer(buffer: &mut BytePacketBuffer) -> Result<DnsPacket> {
+        if crate::wire::is_plain_query(buffer.get_range(buffer.pos(), 12)?) {
+            Self::from_buffer(buffer)
+        } else {
+            Err("expected a query with at most one question and two additional records".into())
+        }
     }
 
     pub fn from_buffer(buffer: &mut BytePacketBuffer) -> Result<DnsPacket> {
@@ -150,6 +159,9 @@ impl DnsPacket {
                     .is_ok_and(|t| t == QueryType::OPT.to_num());
 
             if is_opt {
+                if result.edns.is_some() {
+                    return Err("more than one OPT record".into());
+                }
                 // Positioned past name + type; the class field is the UDP payload size.
                 let udp_payload_size = buffer.read_u16()?;
                 let ttl_field = buffer.read_u32()?; // packed flags
@@ -314,6 +326,18 @@ mod tests {
         assert_eq!(edns.udp_payload_size, 1232);
         assert!(edns.do_bit);
         assert!(parsed.resources.is_empty());
+    }
+
+    #[test]
+    fn a_second_opt_record_is_refused() {
+        let mut query = DnsPacket::query(1, "example.com", QueryType::A);
+        let bare = crate::testutil::to_wire(&query);
+        query.edns = Some(EdnsOpt::default());
+        let mut wire = crate::testutil::to_wire(&query);
+        let opt = wire[bare.len()..].to_vec();
+        wire.extend(opt);
+        wire[11] = 2;
+        assert!(DnsPacket::from_buffer(&mut BytePacketBuffer::from_bytes(&wire)).is_err());
     }
 
     #[test]

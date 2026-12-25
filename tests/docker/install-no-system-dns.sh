@@ -151,7 +151,7 @@ RUN apt-get update -qq && apt-get install -y -qq \
       pkg-config libssl-dev cmake make perl iproute2 \
     && rm -rf /var/lib/apt/lists/* \
     && for u in dev-hugepages.mount sys-fs-fuse-connections.mount \
-                systemd-logind.service getty.target console-getty.service; do \
+                systemd-logind.service systemd-binfmt.service getty.target console-getty.service; do \
          systemctl mask \$u; \
        done
 STOPSIGNAL SIGRTMIN+3

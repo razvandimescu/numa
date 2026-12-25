@@ -22,8 +22,8 @@ use crate::cache::DnsCache;
 use crate::config::{build_zone_map, ConfigLoad};
 use crate::ctx::{handle_query, PipelineResolver, ServerCtx};
 use crate::forward::{
-    build_https_client_with_resolver, companion, parse_upstream_list, Upstream, UpstreamPool,
-    DOH_FALLBACK,
+    build_https_client_with_resolver, build_odoh_client, companion, parse_upstream_list, Upstream,
+    UpstreamPool, DOH_FALLBACK,
 };
 use crate::odoh::OdohConfigCache;
 use crate::override_store::OverrideStore;
@@ -145,6 +145,8 @@ pub async fn run(load: ConfigLoad) -> crate::Result<()> {
 
     let ca_pem = std::fs::read_to_string(resolved_data_dir.join("ca.pem")).ok();
 
+    let trusted_proxies =
+        crate::proxy::TrustedProxies::from_entries(&config.proxy.trusted_proxies)?;
     let allow_from = crate::acl::AllowFromAcl::from_entries(&config.server.allow_from)
         .map_err(|e| format!("invalid [server].allow_from: {e}"))?;
     if !config.server.allow_from.is_empty() {
@@ -212,6 +214,7 @@ pub async fn run(load: ConfigLoad) -> crate::Result<()> {
         },
         proxy_tld: config.proxy.tld.clone(),
         proxy_authoritative: config.proxy.authoritative,
+        trusted_proxies,
         lan_enabled: config.lan.enabled,
         config_path: resolved_config_path,
         config_found,
@@ -370,7 +373,7 @@ fn spawn_background_services(
 
     if !config.cache.warm.is_empty() {
         let warm_ctx = Arc::clone(ctx);
-        let warm_domains = config.cache.warm.clone();
+        let warm_domains = warm_names(&config.cache.warm);
         tokio::spawn(async move {
             cache_warm_loop(warm_ctx, warm_domains).await;
         });
@@ -503,7 +506,7 @@ async fn udp_serve_loop(
             Err(e) => return Err(e.into()),
         };
         let pp = crate::pp2_udp::parse_if_trusted(&buffer.buf[..len], peer, udp_pp, ctx);
-        let Some((src_addr, dns_len, local_command)) = pp.apply(&mut buffer.buf, len, peer) else {
+        let Some((src_addr, _, local_command)) = pp.apply(&mut buffer.buf, len, peer) else {
             continue;
         };
         if !ctx.allow_from.admits(src_addr.ip(), local_command) {
@@ -520,7 +523,6 @@ async fn udp_serve_loop(
         tokio::spawn(async move {
             if let Err(e) = handle_query(
                 buffer,
-                dns_len,
                 src_addr,
                 peer,
                 local_dst,
@@ -795,7 +797,7 @@ async fn resolve_upstream_pool(
         }
         crate::config::UpstreamMode::Odoh => {
             let odoh = config.upstream.odoh_upstream()?;
-            let client = build_https_client_with_resolver(1, Some(bootstrap_resolver.clone()));
+            let client = build_odoh_client(Some(bootstrap_resolver.clone()));
             let target_config = Arc::new(OdohConfigCache::new(
                 odoh.target_host.clone(),
                 client.clone(),
@@ -875,10 +877,7 @@ async fn network_watch_loop(ctx: Arc<ServerCtx>) {
             info!("flushed LAN peers after network change");
         }
 
-        // Re-probe UDP every 5 minutes when disabled
-        if tick.is_multiple_of(60) {
-            crate::recursive::probe_udp(&ctx.root_hints).await;
-        }
+        crate::recursive::probe_udp(&ctx.root_hints, tick.is_multiple_of(6)).await;
     }
 }
 
@@ -1058,12 +1057,19 @@ fn log_refresh(label: &str, parsed: &ParsedSources, broke: bool, total: usize) {
     }
 }
 
+fn warm_names(configured: &[String]) -> Vec<String> {
+    configured
+        .iter()
+        .flat_map(|name| crate::buffer::canonical_name(name))
+        .collect()
+}
+
 async fn warm_domain(ctx: &ServerCtx, domain: &str) {
     for qtype in [
         crate::question::QueryType::A,
         crate::question::QueryType::AAAA,
     ] {
-        crate::ctx::refresh_entry(ctx, domain, qtype).await;
+        let _ = crate::ctx::refresh_entry(ctx, domain, qtype).await;
     }
 }
 
@@ -1123,6 +1129,11 @@ async fn bind_api(addr: SocketAddr, retry: Duration) -> tokio::net::TcpListener 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warm_names_take_the_form_of_names_in_queries() {
+        assert_eq!(warm_names(&["NAS.Home.ARPA.".into()]), ["nas.home.arpa"]);
+    }
 
     #[test]
     fn per_datagram_recv_errors_do_not_stop_the_udp_loop() {

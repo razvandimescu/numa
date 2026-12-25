@@ -1,5 +1,6 @@
-use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -9,7 +10,7 @@ use axum::response::IntoResponse;
 use axum::routing::{any, get};
 use axum::Router;
 use http_body_util::BodyExt;
-use hyper::header::HeaderValue;
+use hyper::header::{HeaderMap, HeaderValue};
 use hyper::service::Service;
 use hyper::StatusCode;
 use hyper_util::client::legacy::Client;
@@ -20,6 +21,7 @@ use tokio::sync::{Notify, Semaphore};
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
 
+use crate::acl::CidrMatcher;
 use crate::config::ProxyProtocolConfig;
 use crate::ctx::ServerCtx;
 use crate::pp2::{self, PpConfig};
@@ -31,6 +33,8 @@ pub(crate) const REQUEST_READ_TIMEOUT: Duration =
 // Caps proxied connections and in-flight proxied requests, each holding a backend socket.
 const MAX_PROXY_CONNECTIONS: usize = if cfg!(test) { 16 } else { 128 };
 
+const MAX_REPORTED_CLIENTS: usize = 64;
+
 type HttpClient = Client<hyper_util::client::legacy::connect::HttpConnector, Body>;
 
 /// State passed to the DoH handler. Includes the remote address so
@@ -39,6 +43,30 @@ type HttpClient = Client<hyper_util::client::legacy::connect::HttpConnector, Bod
 pub struct DohState {
     pub ctx: Arc<ServerCtx>,
     pub remote_addr: SocketAddr,
+}
+
+#[derive(Default)]
+pub(crate) struct TrustedProxies {
+    matcher: CidrMatcher,
+    reported: Mutex<HashSet<IpAddr>>,
+}
+
+impl TrustedProxies {
+    pub(crate) fn from_entries(entries: &[String]) -> Result<Self, String> {
+        Ok(TrustedProxies {
+            matcher: CidrMatcher::from_entries(entries, &[], "[proxy].trusted_proxies")?,
+            reported: Mutex::default(),
+        })
+    }
+
+    fn trusts(&self, client: IpAddr) -> bool {
+        client.is_loopback() || self.matcher.matches(client)
+    }
+
+    fn is_first_report(&self, client: IpAddr) -> bool {
+        let mut reported = self.reported.lock().unwrap();
+        reported.len() < MAX_REPORTED_CLIENTS && reported.insert(client)
+    }
 }
 
 #[derive(Clone)]
@@ -529,13 +557,10 @@ async fn proxy_handler(
     .parse()
     .unwrap();
 
-    // Stamp the real client IP so the backend — and the API auth layer, which
-    // would otherwise see this loopback hop as exempt — sees the true peer.
-    // `insert` replaces any client-supplied value, so the header can't be smuggled.
-    req.headers_mut().insert(
-        crate::api_auth::CLIENT_IP_HEADER,
-        HeaderValue::from_str(&peer.ip().to_canonical().to_string())
-            .expect("an IP renders as a valid header value"),
+    stamp_client_ip(
+        req.headers_mut(),
+        peer.ip().to_canonical(),
+        &state.ctx.trusted_proxies,
     );
 
     // Check for upgrade request (WebSocket, etc.)
@@ -560,6 +585,36 @@ async fn proxy_handler(
             axum::response::Response::from_parts(parts, body)
         }
         Err(e) => (StatusCode::BAD_GATEWAY, format!("proxy error: {}", e)).into_response(),
+    }
+}
+
+/// Home Assistant answers 400 to an unexpected `X-Forwarded-For`, so an absent
+/// header stays absent.
+fn stamp_client_ip(headers: &mut HeaderMap, client: IpAddr, trusted_proxies: &TrustedProxies) {
+    let header_value =
+        |v: &str| HeaderValue::from_str(v).expect("an IP renders as a valid header value");
+    let ip = client.to_string();
+    headers.insert(crate::api_auth::CLIENT_IP_HEADER, header_value(&ip));
+    if trusted_proxies.trusts(client) {
+        return;
+    }
+    let node = match client {
+        IpAddr::V4(_) => format!("for={ip}"),
+        IpAddr::V6(_) => format!("for=\"[{ip}]\""),
+    };
+    let mut replaced = false;
+    for (name, value) in [
+        ("x-forwarded-for", &ip),
+        ("x-real-ip", &ip),
+        ("forwarded", &node),
+    ] {
+        if headers.contains_key(name) {
+            headers.insert(name, header_value(value));
+            replaced = true;
+        }
+    }
+    if replaced && trusted_proxies.is_first_report(client) {
+        warn!("proxy: replaced the forwarding headers from {client} with its own address; if it is a reverse proxy, add it to [proxy] trusted_proxies");
     }
 }
 
@@ -623,7 +678,6 @@ async fn handle_upgrade(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
     use rustls::pki_types::{CertificateDer, ServerName};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1085,12 +1139,22 @@ mod tests {
         }
     }
 
+    async fn proxy_request(
+        ctx: &Arc<ServerCtx>,
+        peer: SocketAddr,
+        req: Request,
+    ) -> axum::response::Response {
+        let state = ProxyState {
+            ctx: Arc::clone(ctx),
+            client: Client::builder(TokioExecutor::new()).build_http(),
+        };
+        proxy_handler(State(state), ConnectInfo(peer), req).await
+    }
+
     /// Under a tld that is a real domain, a name without a registered service
     /// reached the proxy through public DNS, so an mDNS peer must not get it.
     #[tokio::test]
     async fn non_authoritative_tld_is_not_proxied_to_lan_peers() {
-        use tower::ServiceExt;
-
         let mut ctx = crate::testutil::test_ctx().await;
         ctx.proxy_tld_suffix = ".home.example".to_string();
         ctx.proxy_authoritative = false;
@@ -1098,20 +1162,98 @@ mod tests {
             .lock()
             .unwrap()
             .update("127.0.0.1".parse().unwrap(), &[("tinyauth".into(), 1)]);
-        let state = ProxyState {
-            ctx: Arc::new(ctx),
-            client: Client::builder(TokioExecutor::new()).build_http(),
-        };
-        let app = Router::new().fallback(any(proxy_handler)).with_state(state);
-
-        let mut req = Request::builder()
+        let req = Request::builder()
             .header("host", "tinyauth.home.example")
             .body(Body::empty())
             .unwrap();
-        req.extensions_mut()
-            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 5000))));
-        let status = app.oneshot(req).await.unwrap().status();
+        let peer = SocketAddr::from(([127, 0, 0, 1], 5000));
+        let status = proxy_request(&Arc::new(ctx), peer, req).await.status();
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn remote_client_cannot_forge_forwarding_headers() {
+        let backend = Router::new().fallback(|headers: HeaderMap| async move {
+            let seen: Vec<_> = [
+                "x-numa-client-ip",
+                "x-forwarded-for",
+                "x-real-ip",
+                "forwarded",
+            ]
+            .iter()
+            .flat_map(|name| headers.get_all(*name).iter().map(move |v| (name, v)))
+            .map(|(name, value)| format!("{name}: {}", value.to_str().unwrap()))
+            .collect();
+            seen.join(", ")
+        });
+        let backend_port = crate::testutil::serve(backend).await.port();
+        let mut ctx = crate::testutil::test_ctx().await;
+        ctx.trusted_proxies = TrustedProxies::from_entries(&["10.0.0.0/8".to_string()]).unwrap();
+        ctx.services
+            .lock()
+            .unwrap()
+            .insert_from_config("app", backend_port, None, Vec::new());
+        let ctx = Arc::new(ctx);
+
+        let forged: &[_] = &[
+            ("x-numa-client-ip", "127.0.0.1"),
+            ("x-forwarded-for", "127.0.0.1"),
+            ("x-forwarded-for", "::1"),
+            ("x-real-ip", "127.0.0.1"),
+        ];
+        let forged_rfc7239: &[_] = &[("forwarded", "for=127.0.0.1")];
+        let outer_proxy: &[_] = &[
+            ("x-numa-client-ip", "127.0.0.1"),
+            ("x-forwarded-for", "198.51.100.7"),
+        ];
+        for (peer, sent, want) in [
+            ("192.0.2.1:5000", &[][..], "x-numa-client-ip: 192.0.2.1"),
+            (
+                "[::ffff:192.0.2.1]:5000",
+                forged,
+                "x-numa-client-ip: 192.0.2.1, x-forwarded-for: 192.0.2.1, x-real-ip: 192.0.2.1",
+            ),
+            (
+                "192.0.2.1:5000",
+                forged_rfc7239,
+                "x-numa-client-ip: 192.0.2.1, forwarded: for=192.0.2.1",
+            ),
+            (
+                "[2001:db8::1]:5000",
+                forged_rfc7239,
+                "x-numa-client-ip: 2001:db8::1, forwarded: for=\"[2001:db8::1]\"",
+            ),
+            ("127.0.0.1:5000", &[], "x-numa-client-ip: 127.0.0.1"),
+            (
+                "127.0.0.1:5000",
+                outer_proxy,
+                "x-numa-client-ip: 127.0.0.1, x-forwarded-for: 198.51.100.7",
+            ),
+            (
+                "10.1.2.3:5000",
+                outer_proxy,
+                "x-numa-client-ip: 10.1.2.3, x-forwarded-for: 198.51.100.7",
+            ),
+        ] {
+            let mut req = Request::builder().header("host", "app.numa");
+            for (name, value) in sent {
+                req = req.header(*name, *value);
+            }
+            let req = req.body(Body::empty()).unwrap();
+            let resp = proxy_request(&ctx, peer.parse().unwrap(), req).await;
+            let seen = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(seen, want, "peer {peer}, sent {sent:?}");
+        }
+    }
+
+    #[test]
+    fn untrusted_client_is_reported_once() {
+        let trusted_proxies = TrustedProxies::default();
+        let client = |n| IpAddr::from(Ipv4Addr::from_bits(n));
+        assert!(trusted_proxies.is_first_report(client(1)));
+        assert!(!trusted_proxies.is_first_report(client(1)));
+        let reports = (0..1000).filter(|n| trusted_proxies.is_first_report(client(*n)));
+        assert_eq!(reports.count(), MAX_REPORTED_CLIENTS - 1);
     }
 
     /// The gated address is the proxied source in the PROXY header (not the

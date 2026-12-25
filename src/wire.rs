@@ -143,6 +143,13 @@ pub fn is_response(wire: &[u8]) -> bool {
     wire.get(2).is_some_and(|flags| flags & QR_FLAG != 0)
 }
 
+pub(crate) fn is_plain_query(header: &[u8]) -> bool {
+    !is_response(header)
+        && count(header, 4) <= 1
+        && count(header, 6) + count(header, 8) == 0
+        && count(header, 10) <= 2
+}
+
 /// Make a query wire carry DO=1 within a budget that can hold the answer:
 /// flip the flag on the client's OPT, or append one and bump ARCOUNT. Patches
 /// bytes rather than reserializing, so client EDNS options, name compression
@@ -900,6 +907,25 @@ mod tests {
 
         patch_id(&mut wire, 0x0000);
         assert_eq!(&wire[0..2], &[0x00, 0x00]);
+    }
+
+    #[test]
+    fn only_plain_queries_pass_the_count_check() {
+        for (flags, counts, ok) in [
+            (0, [1, 0, 0, 0], true),
+            (0, [1, 0, 0, 1], true),
+            (0, [0, 0, 0, 1], true),
+            (QR_FLAG, [1, 0, 0, 0], false),
+            (0, [2, 0, 0, 0], false),
+            (0, [1, 1, 0, 0], false),
+            (0, [1, 0, 1, 0], false),
+            (0, [1, 0, 0, 2], true),
+            (0, [1, 0, 0, 3], false),
+        ] {
+            let mut header = vec![0, 0, flags, 0];
+            header.extend(counts.iter().flat_map(|c: &u16| c.to_be_bytes()));
+            assert_eq!(is_plain_query(&header), ok, "{header:?}");
+        }
     }
 
     // ── D. min_ttl_from_wire ────────────────────────────────────────

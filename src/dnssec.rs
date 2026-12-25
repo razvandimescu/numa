@@ -698,7 +698,11 @@ async fn fetch_dnskeys(
     if signature_budget_spent(stats) {
         return Vec::new();
     }
-    if let Some(pkt) = cache.read().unwrap().lookup(zone, QueryType::DNSKEY) {
+    if let Some(pkt) = cache
+        .read()
+        .unwrap()
+        .lookup_for_walk(zone, QueryType::DNSKEY)
+    {
         stats.lock().unwrap().dnskey_cache_hits += 1;
         trace!(
             "dnssec: fetch_dnskeys('{}') cache hit — {} records",
@@ -731,7 +735,7 @@ async fn resolve_for_validation(
             .await;
     stats.lock().unwrap().upstream_queries = spent.into_inner();
     let pkt = resolved.ok()?;
-    cache.write().unwrap().insert(name, qtype, &pkt);
+    cache.write().unwrap().insert_for_walk(name, qtype, &pkt);
     Some(pkt)
 }
 
@@ -745,7 +749,7 @@ async fn fetch_ds(
     if signature_budget_spent(stats) {
         return DnsPacket::new();
     }
-    if let Some(pkt) = cache.read().unwrap().lookup(child, QueryType::DS) {
+    if let Some(pkt) = cache.read().unwrap().lookup_for_walk(child, QueryType::DS) {
         stats.lock().unwrap().ds_cache_hits += 1;
         return pkt;
     }
@@ -1582,6 +1586,7 @@ fn validate_denial(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::soa_record;
 
     #[test]
     fn key_tag_matches_published_root_anchor() {
@@ -1952,6 +1957,22 @@ mod tests {
             RwLock::new(SrttCache::new(false)),
             Mutex::new(ValidationStats::default()),
         )
+    }
+
+    /// Without budget the fetch says nothing about the zone, which other names
+    /// need as well.
+    #[tokio::test]
+    async fn a_failed_key_fetch_is_remembered_unless_the_budget_ran_out() {
+        let (cache, srtt, stats) = empty_ctx();
+        for (spent, want) in [(crate::recursive::MAX_TOTAL_QUERIES, false), (0, true)] {
+            stats.lock().unwrap().upstream_queries = spent;
+            fetch_dnskeys("zone", &cache, &[], &srtt, &stats).await;
+            let cached = cache
+                .read()
+                .unwrap()
+                .lookup_for_walk("zone", QueryType::DNSKEY);
+            assert_eq!(cached.is_some(), want, "{spent} queries spent");
+        }
     }
 
     // Duplicate keys share a key tag, so every RRSIG x DNSKEY pair reaches the
@@ -3098,7 +3119,7 @@ mod tests {
         let mut denial = DnsPacket::query(0, "nope.test", QueryType::A);
         denial.header.rescode = crate::header::ResultCode::NXDOMAIN;
         denial.authorities = [
-            signed_by_test(&ksk, &[soa("test"), nsec("test", "z.test")]),
+            signed_by_test(&ksk, &[soa_record("test"), nsec("test", "z.test")]),
             vec![ns],
         ]
         .concat();
@@ -3118,8 +3139,11 @@ mod tests {
         let (ksk, anchors) = seed_chained_test_zone(&cache);
         let proof = signed_by_test(&ksk, &[nsec("test", "z.test")]);
         for (soa, want) in [
-            (signed_by_test(&ksk, &[soa("test")]), DnssecStatus::Secure),
-            (vec![soa("test")], DnssecStatus::Bogus),
+            (
+                signed_by_test(&ksk, &[soa_record("test")]),
+                DnssecStatus::Secure,
+            ),
+            (vec![soa_record("test")], DnssecStatus::Bogus),
         ] {
             let mut nxdomain = DnsPacket::query(0, "nope.test", QueryType::A);
             nxdomain.header.rescode = crate::header::ResultCode::NXDOMAIN;
@@ -3751,22 +3775,8 @@ mod tests {
                 .authorities
                 .push(mk_rrsig(key, zone, r.query_type(), &[r]));
         }
-        answer.authorities.push(soa(zone));
+        answer.authorities.push(soa_record(zone));
         cache.write().unwrap().insert(name, QueryType::DS, &answer);
-    }
-
-    fn soa(zone: &str) -> DnsRecord {
-        DnsRecord::SOA {
-            domain: zone.into(),
-            mname: format!("ns.{zone}"),
-            rname: format!("hostmaster.{zone}"),
-            serial: 1,
-            refresh: 7200,
-            retry: 3600,
-            expire: 1209600,
-            minimum: 3600,
-            ttl: 3600,
-        }
     }
 
     /// Each record followed by its RRSIG from the chained zone "test".
