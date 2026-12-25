@@ -881,15 +881,15 @@ fn is_special_use_domain(qname: &str) -> bool {
 }
 
 fn is_locally_served(ctx: &ServerCtx, qname: &str, qtype: QueryType) -> bool {
-    if ctx.upstream_mode == UpstreamMode::Recursive {
-        is_local_name(qname, qtype)
-    } else {
+    if ctx.upstream_mode == UpstreamMode::Forward {
         is_special_use_domain(qname)
+    } else {
+        is_local_name(qname, qtype)
     }
 }
 
-/// Names that recursion answers itself, also when the walk meets them as a
-/// CNAME target or a nameserver name.
+/// Names that recursion and ODoH answer themselves, also when the walk meets
+/// them as a CNAME target or a nameserver name.
 pub(crate) fn is_local_name(qname: &str, qtype: QueryType) -> bool {
     is_special_use_domain(qname) || is_local_network_name(qname, qtype)
 }
@@ -1619,10 +1619,10 @@ mod tests {
     }
 
     /// The shared range that Tailscale uses, ULA and link-local addresses and
-    /// `home.arpa`. A forwarder may know them, so only the walk keeps them home,
-    /// also when it warms or refreshes the cache.
+    /// `home.arpa`. A forwarder may know them. The root servers and an ODoH target
+    /// do not, so there they stay home, also when the cache is warmed or refreshed.
     #[tokio::test]
-    async fn recursion_answers_names_of_the_local_network_itself() {
+    async fn only_a_forwarder_is_asked_for_names_of_the_local_network() {
         let _guard = crate::recursive::UDP_STATE_LOCK.lock().unwrap();
         crate::recursive::reset_udp_state();
         let mut ctx = crate::testutil::test_ctx().await;
@@ -1655,15 +1655,20 @@ mod tests {
             "the DS of a zone is served by its parent"
         );
 
-        let reply = crate::testutil::noerror_response(vec![]);
-        let upstream = crate::testutil::mock_upstream(reply).await;
-        let forwarding = crate::testutil::test_ctx().await;
-        *forwarding.upstream_pool.lock().unwrap() =
-            UpstreamPool::new(vec![Upstream::Udp(upstream)], vec![]);
-        let forwarding = Arc::new(forwarding);
-        let name = "4.3.100.100.in-addr.arpa";
-        let (_, path) = resolve_in_test(&forwarding, name, QueryType::PTR).await;
-        assert_eq!(path, QueryPath::Upstream);
+        for (mode, want) in [
+            (UpstreamMode::Forward, QueryPath::Upstream),
+            (UpstreamMode::Odoh, QueryPath::Local),
+        ] {
+            let reply = crate::testutil::noerror_response(vec![]);
+            let upstream = crate::testutil::mock_upstream(reply).await;
+            let mut ctx = crate::testutil::test_ctx().await;
+            ctx.upstream_mode = mode;
+            *ctx.upstream_pool.lock().unwrap() =
+                UpstreamPool::new(vec![Upstream::Udp(upstream)], vec![]);
+            let name = "4.3.100.100.in-addr.arpa";
+            let (_, path) = resolve_in_test(&Arc::new(ctx), name, QueryType::PTR).await;
+            assert_eq!(path, want, "{}", mode.as_str());
+        }
     }
 
     #[tokio::test]
