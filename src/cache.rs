@@ -164,11 +164,8 @@ impl DnsCache {
             Err(_) => return, // malformed wire, skip
         };
 
-        if self.entry_count >= self.max_entries {
-            self.evict_expired();
-            if self.entry_count >= self.max_entries {
-                self.evict_stalest();
-            }
+        if self.entry_count >= self.max_entries.max(1) {
+            self.make_room();
         }
 
         // The failure TTL is deliberately outside the min_ttl/max_ttl clamp:
@@ -367,43 +364,20 @@ impl DnsCache {
         result
     }
 
-    fn evict_expired(&mut self) {
-        let mut count = 0;
+    /// Drops what expired and what expires soonest, at least a tenth at once:
+    /// the scan reads every entry, so it must not run on each insert.
+    fn make_room(&mut self) {
+        let now = Instant::now();
+        let time_left = |entry: &CacheEntry| entry.ttl.saturating_sub(now - entry.inserted_at);
+        let entries = self.entries.values().flat_map(HashMap::values);
+        let mut times: Vec<Duration> = entries.map(time_left).collect();
+        let tenth = times.len() / 10;
+        let cutoff = *times.select_nth_unstable(tenth).1;
         self.entries.retain(|_, type_map| {
-            let before = type_map.len();
-            type_map.retain(|_, entry| entry.inserted_at.elapsed() < entry.ttl);
-            count += before - type_map.len();
+            type_map.retain(|_, entry| time_left(entry) > cutoff);
             !type_map.is_empty()
         });
-        self.entry_count -= count;
-    }
-
-    /// Evict the single entry closest to (or furthest past) expiry.
-    fn evict_stalest(&mut self) {
-        let mut worst: Option<(String, Key, Duration)> = None;
-        for (domain, type_map) in &self.entries {
-            for (key, entry) in type_map {
-                let age = entry.inserted_at.elapsed();
-                let remaining = entry.ttl.saturating_sub(age);
-                match &worst {
-                    None => worst = Some((domain.clone(), *key, remaining)),
-                    Some((_, _, w)) if remaining < *w => {
-                        worst = Some((domain.clone(), *key, remaining));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if let Some((domain, key, _)) = worst {
-            if let Some(type_map) = self.entries.get_mut(&domain) {
-                if type_map.remove(&key).is_some() {
-                    self.entry_count -= 1;
-                }
-                if type_map.is_empty() {
-                    self.entries.remove(&domain);
-                }
-            }
-        }
+        self.entry_count = self.entries.values().map(HashMap::len).sum();
     }
 
     /// Backdate an entry so expiry paths can be exercised without sleeping.
@@ -466,6 +440,40 @@ mod tests {
         cache.insert("ns", QueryType::A, &answer);
         let walk = cache.lookup_for_walk("ns", QueryType::A).unwrap();
         assert!(matches!(walk.answers[..], [DnsRecord::A { addr, .. }] if addr == fresh));
+    }
+
+    /// `n0` expires first.
+    fn insert_numbered(cache: &mut DnsCache, i: u32) {
+        let name = format!("n{i}");
+        let answer = crate::testutil::a_record_response(&name, Ipv4Addr::LOCALHOST, 100 + i);
+        cache.insert(&name, QueryType::A, &answer);
+    }
+
+    #[test]
+    fn a_full_cache_drops_a_tenth_at_once() {
+        let mut cache = DnsCache::new(100, 1, 3600);
+        (0..=100).for_each(|i| insert_numbered(&mut cache, i));
+        assert_eq!(cache.len(), 90);
+        assert!(cache.lookup("n10", QueryType::A).is_none());
+        assert!(cache.lookup("n11", QueryType::A).is_some());
+    }
+
+    #[test]
+    fn a_full_cache_drops_every_expired_entry() {
+        let mut cache = DnsCache::new(100, 1, 3600);
+        (0..100).for_each(|i| insert_numbered(&mut cache, i));
+        for i in 0..30 {
+            cache.age_entry(&format!("n{i}"), QueryType::A, Duration::from_secs(200));
+        }
+        insert_numbered(&mut cache, 100);
+        assert_eq!(cache.len(), 71);
+    }
+
+    #[test]
+    fn a_cache_of_size_zero_takes_inserts() {
+        let mut cache = DnsCache::new(0, 1, 3600);
+        (0..3).for_each(|i| insert_numbered(&mut cache, i));
+        assert_eq!(cache.len(), 1);
     }
 
     #[test]
