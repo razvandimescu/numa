@@ -505,7 +505,10 @@ async fn resolve_remote(
             if !already {
                 let ctx = Arc::clone(ctx);
                 tokio::spawn(async move {
-                    refresh_entry(&ctx, &key.0, key.1).await;
+                    if refresh_entry(&ctx, &key.0, key.1).await.is_err() {
+                        let failure_ttl = crate::cache::FAILURE_TTL.into();
+                        tokio::time::sleep(Duration::from_secs(failure_ttl)).await;
+                    }
                     ctx.refreshing.lock().unwrap().remove(&key);
                 });
             }
@@ -726,7 +729,7 @@ impl Resolve for PipelineResolver {
 
 /// Re-resolve a single (domain, qtype) and update the cache.
 /// Used for both stale-entry refresh and proactive cache warming.
-pub async fn refresh_entry(ctx: &ServerCtx, qname: &str, qtype: QueryType) {
+pub async fn refresh_entry(ctx: &ServerCtx, qname: &str, qtype: QueryType) -> crate::Result<()> {
     // Opportunistic work: under pressure the still-cached entry is served as
     // is, rather than competing with client queries for the same ceiling.
     let mut charge = QueryAdmission::default();
@@ -735,7 +738,7 @@ pub async fn refresh_entry(ctx: &ServerCtx, qname: &str, qtype: QueryType) {
             "REFRESH | {:?} {} | skipped, at resolution capacity",
             qtype, qname
         );
-        return;
+        return Ok(());
     }
 
     // Forwarding rules must win here, mirroring `resolve_query` — otherwise
@@ -745,13 +748,14 @@ pub async fn refresh_entry(ctx: &ServerCtx, qname: &str, qtype: QueryType) {
     // On failure the cached entry stays and keeps being served stale.
     if rule.is_none() && ctx.upstream_mode == UpstreamMode::Recursive {
         let query = DnsPacket::query(0, qname, qtype);
-        let _ = resolve_recursive_validated(ctx, &query, qname, qtype).await;
+        resolve_recursive_validated(ctx, &query, qname, qtype).await?;
     } else {
         let pool = rule
             .cloned()
             .unwrap_or_else(|| ctx.upstream_pool.lock().unwrap().clone());
-        let _ = forward(ctx, &pool, qname, qtype).await;
+        forward(ctx, &pool, qname, qtype).await?;
     }
+    Ok(())
 }
 
 pub async fn handle_query(
@@ -2894,7 +2898,7 @@ mod tests {
             .set_primary(vec![Upstream::Udp(crate::testutil::blackhole_upstream())]);
         let ctx = Arc::new(ctx);
 
-        refresh_entry(&ctx, "internal.corp", QueryType::A).await;
+        let _ = refresh_entry(&ctx, "internal.corp", QueryType::A).await;
 
         let cached = ctx
             .cache
@@ -2924,7 +2928,7 @@ mod tests {
         // the rule branch fired instead.
         let ctx = Arc::new(ctx);
 
-        refresh_entry(&ctx, "db.internal.corp", QueryType::A).await;
+        let _ = refresh_entry(&ctx, "db.internal.corp", QueryType::A).await;
 
         let cached = ctx
             .cache
@@ -3010,6 +3014,76 @@ mod tests {
         let (resp, _) = resolve_in_test(&Arc::new(ctx), "chain", QueryType::A).await;
         let owners: Vec<&str> = resp.answers.iter().map(|r| r.domain()).collect();
         assert_eq!(owners, ["chain"]);
+    }
+
+    /// The TTL of a cached name has run out and its server no longer answers.
+    #[tokio::test]
+    async fn a_failed_refresh_is_not_repeated_for_the_next_client() {
+        let _guard = crate::recursive::UDP_STATE_LOCK.lock().unwrap();
+        crate::recursive::reset_udp_state();
+        let (root, asked) = crate::testutil::counting_blackhole_upstream().await;
+        let mut ctx = crate::testutil::test_ctx().await;
+        ctx.upstream_mode = UpstreamMode::Recursive;
+        ctx.root_hints = vec![root];
+        let earlier = crate::testutil::a_record_response("old", Ipv4Addr::LOCALHOST, 300);
+        ctx.cache
+            .get_mut()
+            .unwrap()
+            .insert("old", QueryType::A, &earlier);
+        let stale = Duration::from_secs(301);
+        ctx.cache
+            .get_mut()
+            .unwrap()
+            .age_entry("old", QueryType::A, stale);
+        let ctx = Arc::new(ctx);
+
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            resolve_in_test(&ctx, "old", QueryType::A).await;
+            let sent = || asked.load(std::sync::atomic::Ordering::SeqCst);
+            seen.push(crate::testutil::wait_until_settled(sent, Duration::from_secs(5)).await);
+        }
+        assert_eq!(seen[1], seen[0]);
+    }
+
+    /// A short TTL runs out again soon after a refresh that worked.
+    #[tokio::test]
+    async fn a_refresh_that_worked_does_not_hold_back_the_next_one() {
+        let answer = crate::testutil::a_record_response("short", Ipv4Addr::LOCALHOST, 300);
+        let (upstream, mut asked) = crate::testutil::recording_upstream(answer.clone()).await;
+        let ctx = Arc::new(crate::testutil::test_ctx().await);
+        ctx.upstream_pool
+            .lock()
+            .unwrap()
+            .set_primary(vec![Upstream::Udp(upstream)]);
+
+        let (mut sent, mut seen) = (0, Vec::new());
+        for _ in 0..2 {
+            {
+                let mut cache = ctx.cache.write().unwrap();
+                cache.insert("short", QueryType::A, &answer);
+                cache.age_entry("short", QueryType::A, Duration::from_secs(301));
+            }
+            resolve_in_test(&ctx, "short", QueryType::A).await;
+            let count = || {
+                while asked.try_recv().is_ok() {
+                    sent += 1;
+                }
+                sent
+            };
+            seen.push(crate::testutil::wait_until_settled(count, Duration::from_secs(5)).await);
+        }
+        assert_eq!(seen, [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn a_refresh_skipped_at_capacity_is_no_failure() {
+        let mut ctx = crate::testutil::test_ctx().await;
+        ctx.admission = crate::admission::ResolutionAdmission::new(1);
+        let mut held = QueryAdmission::default();
+        assert!(held.admit(&ctx.admission), "the only permit");
+
+        assert!(refresh_entry(&ctx, "busy", QueryType::A).await.is_ok());
     }
 
     #[tokio::test]
@@ -3127,7 +3201,7 @@ mod tests {
             .insert("gone", QueryType::A, &earlier);
         let ctx = Arc::new(ctx);
 
-        refresh_entry(&ctx, "gone", QueryType::A).await;
+        let _ = refresh_entry(&ctx, "gone", QueryType::A).await;
 
         let cached = ctx
             .cache
@@ -3156,7 +3230,7 @@ mod tests {
             DnssecStatus::Secure,
         );
 
-        refresh_entry(&ctx, "bogus", QueryType::A).await;
+        let _ = refresh_entry(&ctx, "bogus", QueryType::A).await;
 
         let (resp, status, _) = ctx
             .cache
@@ -4169,7 +4243,7 @@ mod tests {
         *ctx.upstream_pool.lock().unwrap() =
             crate::forward::UpstreamPool::new(vec![crate::forward::Upstream::Udp(addr)], vec![]);
 
-        refresh_entry(&ctx, "example.com", QueryType::A).await;
+        let _ = refresh_entry(&ctx, "example.com", QueryType::A).await;
 
         let sent = tokio::time::timeout(std::time::Duration::from_secs(1), seen.recv())
             .await
