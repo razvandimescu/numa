@@ -57,6 +57,7 @@ pub struct ServerCtx {
     pub proxy_tld: String,
     pub proxy_tld_suffix: String, // pre-computed ".{tld}" to avoid per-query allocation
     pub proxy_authoritative: bool,
+    pub(crate) trusted_proxies: crate::proxy::TrustedProxies,
     pub lan_enabled: bool,
     pub config_path: String,
     pub config_found: bool,
@@ -384,7 +385,7 @@ fn resolve_local(
             return Some(answer);
         }
     }
-    let locally_served = is_special_use_domain(qname);
+    let locally_served = is_locally_served(ctx, qname, qtype);
     if (locally_served || is_reverse_dns_sd(qname))
         && crate::system_dns::match_forwarding_rule(qname, &ctx.forwarding_rules).is_none()
     {
@@ -504,7 +505,10 @@ async fn resolve_remote(
             if !already {
                 let ctx = Arc::clone(ctx);
                 tokio::spawn(async move {
-                    refresh_entry(&ctx, &key.0, key.1).await;
+                    if refresh_entry(&ctx, &key.0, key.1).await.is_err() {
+                        let failure_ttl = crate::cache::FAILURE_TTL.into();
+                        tokio::time::sleep(Duration::from_secs(failure_ttl)).await;
+                    }
                     ctx.refreshing.lock().unwrap().remove(&key);
                 });
             }
@@ -558,7 +562,9 @@ async fn resolve_remote(
             query,
             QueryPath::Recursive,
             move || async move {
-                let (resp, status) = resolve_recursive_validated(ctx, query, qname, qtype).await?;
+                let (resp, status) = resolve_recursive_validated(ctx, query, qname, qtype)
+                    .await
+                    .inspect_err(|_| ctx.cache.write().unwrap().remember_failure(qname, qtype))?;
                 *leader_dnssec = status;
                 Ok(resp)
             },
@@ -723,7 +729,7 @@ impl Resolve for PipelineResolver {
 
 /// Re-resolve a single (domain, qtype) and update the cache.
 /// Used for both stale-entry refresh and proactive cache warming.
-pub async fn refresh_entry(ctx: &ServerCtx, qname: &str, qtype: QueryType) {
+pub async fn refresh_entry(ctx: &ServerCtx, qname: &str, qtype: QueryType) -> crate::Result<()> {
     // Opportunistic work: under pressure the still-cached entry is served as
     // is, rather than competing with client queries for the same ceiling.
     let mut charge = QueryAdmission::default();
@@ -732,23 +738,27 @@ pub async fn refresh_entry(ctx: &ServerCtx, qname: &str, qtype: QueryType) {
             "REFRESH | {:?} {} | skipped, at resolution capacity",
             qtype, qname
         );
-        return;
+        return Ok(());
     }
 
     // Forwarding rules must win here, mirroring `resolve_query` — otherwise
     // refresh re-resolves private zones through the default upstream and
     // poisons the cache with NXDOMAIN.
     let rule = crate::system_dns::match_forwarding_rule(qname, &ctx.forwarding_rules);
+    if rule.is_none() && (is_locally_served(ctx, qname, qtype) || is_reverse_dns_sd(qname)) {
+        return Ok(());
+    }
     // On failure the cached entry stays and keeps being served stale.
     if rule.is_none() && ctx.upstream_mode == UpstreamMode::Recursive {
         let query = DnsPacket::query(0, qname, qtype);
-        let _ = resolve_recursive_validated(ctx, &query, qname, qtype).await;
+        resolve_recursive_validated(ctx, &query, qname, qtype).await?;
     } else {
         let pool = rule
             .cloned()
             .unwrap_or_else(|| ctx.upstream_pool.lock().unwrap().clone());
-        let _ = forward(ctx, &pool, qname, qtype).await;
+        forward(ctx, &pool, qname, qtype).await?;
     }
+    Ok(())
 }
 
 pub async fn handle_query(
@@ -859,18 +869,8 @@ fn is_special_use_domain(qname: &str) -> bool {
         {
             return true;
         }
-        // 172.16-31.x.x (RFC 1918) — extract second octet from reverse name
-        if qname.ends_with(".172.in-addr.arpa") {
-            if let Some(octet_str) = qname
-                .strip_suffix(".172.in-addr.arpa")
-                .and_then(|s| s.rsplit('.').next())
-            {
-                if let Ok(octet) = octet_str.parse::<u8>() {
-                    return (16..=31).contains(&octet);
-                }
-            }
-        }
-        return false;
+        // 172.16-31.x.x (RFC 1918)
+        return in_second_octets(qname, "172", 16..=31);
     }
     // DDR (RFC 9462)
     if is_resolver_arpa(qname) {
@@ -878,6 +878,52 @@ fn is_special_use_domain(qname: &str) -> bool {
     }
     // RFC 6762: .local is reserved for mDNS — never forward to upstream
     qname == "local" || qname.ends_with(".local")
+}
+
+fn is_locally_served(ctx: &ServerCtx, qname: &str, qtype: QueryType) -> bool {
+    if ctx.upstream_mode == UpstreamMode::Forward {
+        is_special_use_domain(qname)
+    } else {
+        is_local_name(qname, qtype)
+    }
+}
+
+/// Names that recursion and ODoH answer themselves, also when the walk meets
+/// them as a CNAME target or a nameserver name.
+pub(crate) fn is_local_name(qname: &str, qtype: QueryType) -> bool {
+    is_special_use_domain(qname) || is_local_network_name(qname, qtype)
+}
+
+/// Names of the local network that `is_special_use_domain` leaves to a forwarder,
+/// which may know them (RFC 6303, RFC 7793, RFC 8375). The parent serves the DS
+/// of a zone, so a DS question is matched by the parent's name.
+fn is_local_network_name(qname: &str, qtype: QueryType) -> bool {
+    const ZONES: [&str; 6] = [
+        "d.f.ip6.arpa",
+        "8.e.f.ip6.arpa",
+        "9.e.f.ip6.arpa",
+        "a.e.f.ip6.arpa",
+        "b.e.f.ip6.arpa",
+        "home.arpa",
+    ];
+    let owner = match qtype {
+        QueryType::DS => qname.split_once('.').map_or("", |(_, parent)| parent),
+        _ => qname,
+    };
+    let at_or_below = |zone: &&str| {
+        owner
+            .strip_suffix(zone)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    };
+    in_second_octets(owner, "100", 64..=127) || ZONES.iter().any(at_or_below)
+}
+
+fn in_second_octets(qname: &str, first: &str, seconds: std::ops::RangeInclusive<u8>) -> bool {
+    let rest = qname
+        .strip_suffix(".in-addr.arpa")
+        .and_then(|r| r.strip_suffix(first));
+    let second = rest.and_then(|r| r.strip_suffix('.')?.rsplit('.').next()?.parse().ok());
+    second.is_some_and(|octet| seconds.contains(&octet))
 }
 
 fn is_resolver_arpa(qname: &str) -> bool {
@@ -1570,6 +1616,59 @@ mod tests {
             resolve_in_test(&ctx, "153.188.168.192.in-addr.arpa", QueryType::PTR).await;
         assert_eq!(path, QueryPath::Local);
         assert_eq!(resp.header.rescode, ResultCode::NXDOMAIN);
+    }
+
+    /// The shared range that Tailscale uses, ULA and link-local addresses and
+    /// `home.arpa`. A forwarder may know them. The root servers and an ODoH target
+    /// do not, so there they stay home, also when the cache is warmed or refreshed.
+    #[tokio::test]
+    async fn only_a_forwarder_is_asked_for_names_of_the_local_network() {
+        let _guard = crate::recursive::UDP_STATE_LOCK.lock().unwrap();
+        crate::recursive::reset_udp_state();
+        let mut ctx = crate::testutil::test_ctx().await;
+        ctx.upstream_mode = UpstreamMode::Recursive;
+        let (root, asked) = crate::testutil::counting_blackhole_upstream().await;
+        ctx.root_hints = vec![root];
+        let ctx = Arc::new(ctx);
+        for (name, qtype) in [
+            ("4.3.100.100.in-addr.arpa", QueryType::PTR),
+            ("4.3.20.172.in-addr.arpa", QueryType::PTR),
+            ("1.d.f.ip6.arpa", QueryType::PTR),
+            ("1.8.e.f.ip6.arpa", QueryType::PTR),
+            ("nas.home.arpa", QueryType::A),
+            ("home.arpa", QueryType::NS),
+            ("d.f.ip6.arpa", QueryType::NS),
+            ("8.e.f.ip6.arpa", QueryType::NS),
+            ("64.100.in-addr.arpa", QueryType::NS),
+            ("nas.home.arpa", QueryType::DS),
+        ] {
+            let (resp, path) = resolve_in_test(&ctx, name, qtype).await;
+            let got = (resp.header.rescode, path);
+            assert_eq!(got, (ResultCode::NXDOMAIN, QueryPath::Local), "{name}");
+            assert!(refresh_entry(&ctx, name, qtype).await.is_ok(), "{name}");
+        }
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let (_, path) = resolve_in_test(&ctx, "home.arpa", QueryType::DS).await;
+        assert_ne!(
+            path,
+            QueryPath::Local,
+            "the DS of a zone is served by its parent"
+        );
+
+        for (mode, want) in [
+            (UpstreamMode::Forward, QueryPath::Upstream),
+            (UpstreamMode::Odoh, QueryPath::Local),
+        ] {
+            let reply = crate::testutil::noerror_response(vec![]);
+            let upstream = crate::testutil::mock_upstream(reply).await;
+            let mut ctx = crate::testutil::test_ctx().await;
+            ctx.upstream_mode = mode;
+            *ctx.upstream_pool.lock().unwrap() =
+                UpstreamPool::new(vec![Upstream::Udp(upstream)], vec![]);
+            let name = "4.3.100.100.in-addr.arpa";
+            let (_, path) = resolve_in_test(&Arc::new(ctx), name, QueryType::PTR).await;
+            assert_eq!(path, want, "{}", mode.as_str());
+        }
     }
 
     #[tokio::test]
@@ -2891,7 +2990,7 @@ mod tests {
             .set_primary(vec![Upstream::Udp(crate::testutil::blackhole_upstream())]);
         let ctx = Arc::new(ctx);
 
-        refresh_entry(&ctx, "internal.corp", QueryType::A).await;
+        let _ = refresh_entry(&ctx, "internal.corp", QueryType::A).await;
 
         let cached = ctx
             .cache
@@ -2921,7 +3020,7 @@ mod tests {
         // the rule branch fired instead.
         let ctx = Arc::new(ctx);
 
-        refresh_entry(&ctx, "db.internal.corp", QueryType::A).await;
+        let _ = refresh_entry(&ctx, "db.internal.corp", QueryType::A).await;
 
         let cached = ctx
             .cache
@@ -3009,6 +3108,135 @@ mod tests {
         assert_eq!(owners, ["chain"]);
     }
 
+    /// The TTL of a cached name has run out and its server no longer answers.
+    #[tokio::test]
+    async fn a_failed_refresh_is_not_repeated_for_the_next_client() {
+        let _guard = crate::recursive::UDP_STATE_LOCK.lock().unwrap();
+        crate::recursive::reset_udp_state();
+        let (root, asked) = crate::testutil::counting_blackhole_upstream().await;
+        let mut ctx = crate::testutil::test_ctx().await;
+        ctx.upstream_mode = UpstreamMode::Recursive;
+        ctx.root_hints = vec![root];
+        let earlier = crate::testutil::a_record_response("old", Ipv4Addr::LOCALHOST, 300);
+        ctx.cache
+            .get_mut()
+            .unwrap()
+            .insert("old", QueryType::A, &earlier);
+        let stale = Duration::from_secs(301);
+        ctx.cache
+            .get_mut()
+            .unwrap()
+            .age_entry("old", QueryType::A, stale);
+        let ctx = Arc::new(ctx);
+
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            resolve_in_test(&ctx, "old", QueryType::A).await;
+            let sent = || asked.load(std::sync::atomic::Ordering::SeqCst);
+            seen.push(crate::testutil::wait_until_settled(sent, Duration::from_secs(5)).await);
+        }
+        assert_eq!(seen[1], seen[0]);
+    }
+
+    /// A short TTL runs out again soon after a refresh that worked.
+    #[tokio::test]
+    async fn a_refresh_that_worked_does_not_hold_back_the_next_one() {
+        let answer = crate::testutil::a_record_response("short", Ipv4Addr::LOCALHOST, 300);
+        let (upstream, mut asked) = crate::testutil::recording_upstream(answer.clone()).await;
+        let ctx = Arc::new(crate::testutil::test_ctx().await);
+        ctx.upstream_pool
+            .lock()
+            .unwrap()
+            .set_primary(vec![Upstream::Udp(upstream)]);
+
+        let (mut sent, mut seen) = (0, Vec::new());
+        for _ in 0..2 {
+            {
+                let mut cache = ctx.cache.write().unwrap();
+                cache.insert("short", QueryType::A, &answer);
+                cache.age_entry("short", QueryType::A, Duration::from_secs(301));
+            }
+            resolve_in_test(&ctx, "short", QueryType::A).await;
+            let count = || {
+                while asked.try_recv().is_ok() {
+                    sent += 1;
+                }
+                sent
+            };
+            seen.push(crate::testutil::wait_until_settled(count, Duration::from_secs(5)).await);
+        }
+        assert_eq!(seen, [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn a_refresh_skipped_at_capacity_is_no_failure() {
+        let mut ctx = crate::testutil::test_ctx().await;
+        ctx.admission = crate::admission::ResolutionAdmission::new(1);
+        let mut held = QueryAdmission::default();
+        assert!(held.admit(&ctx.admission), "the only permit");
+
+        assert!(refresh_entry(&ctx, "busy", QueryType::A).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_failed_recursion_is_cached_for_the_client_but_not_by_a_refresh() {
+        let mut ctx = crate::testutil::test_ctx().await;
+        ctx.upstream_mode = UpstreamMode::Recursive;
+        let ctx = Arc::new(ctx);
+        let earlier = crate::testutil::a_record_response("old", Ipv4Addr::LOCALHOST, 300);
+        ctx.cache
+            .write()
+            .unwrap()
+            .insert("old", QueryType::A, &earlier);
+
+        refresh_entry(&ctx, "old", QueryType::A).await;
+        let (resp, _) = resolve_in_test(&ctx, "new", QueryType::A).await;
+
+        assert_eq!(resp.header.rescode, ResultCode::SERVFAIL);
+        for (name, want) in [("old", ResultCode::NOERROR), ("new", ResultCode::SERVFAIL)] {
+            let cached = ctx.cache.read().unwrap().lookup(name, QueryType::A);
+            assert_eq!(cached.unwrap().header.rescode, want, "{name}");
+        }
+    }
+
+    /// On its way the walk caches the NS set of the zone and the glue.
+    #[tokio::test]
+    async fn a_failed_recursion_is_not_answered_from_the_referral_it_followed() {
+        use crate::testutil::{mock_ip, mock_upstream, rcode_server, referral};
+        let _guard = crate::recursive::UDP_STATE_LOCK.lock().unwrap();
+        crate::recursive::reset_udp_state();
+        let lame = mock_ip(rcode_server(ResultCode::REFUSED).await);
+        let root = mock_upstream(referral("zone", &[("ns.zone", Some(lame))])).await;
+        for (name, qtype) in [("zone", QueryType::NS), ("ns.zone", QueryType::A)] {
+            let ctx = Arc::new(strict_recursive_ctx(root).await);
+            resolve_in_test(&ctx, name, qtype).await;
+            let (resp, path) = resolve_in_test(&ctx, name, qtype).await;
+            let got = (resp.header.rescode, path);
+            assert_eq!(got, (ResultCode::SERVFAIL, QueryPath::Cached), "{name}");
+        }
+    }
+
+    /// A referral is no answer (RFC 2181 §5.4.1).
+    #[tokio::test]
+    async fn a_walk_through_a_zone_leaves_no_answer_for_a_client() {
+        use crate::testutil::{mock_ip, mock_upstream, rcode_server, referral};
+        let _guard = crate::recursive::UDP_STATE_LOCK.lock().unwrap();
+        crate::recursive::reset_udp_state();
+        let good = mock_ip(rcode_server(ResultCode::NOERROR).await);
+        let root = mock_upstream(referral("zone", &[("ns.zone", Some(good))])).await;
+        let ctx = Arc::new(strict_recursive_ctx(root).await);
+        resolve_in_test(&ctx, "www.zone", QueryType::A).await;
+        let walked = [
+            ("zone", QueryType::NS),
+            ("ns.zone", QueryType::A),
+            (".", QueryType::DNSKEY),
+        ];
+        for (name, qtype) in walked {
+            let (_, path) = resolve_in_test(&ctx, name, qtype).await;
+            assert_ne!(path, QueryPath::Cached, "{name}");
+        }
+    }
+
     #[tokio::test]
     async fn coalesced_followers_get_the_validated_answer() {
         let _guard = crate::recursive::UDP_STATE_LOCK.lock().unwrap();
@@ -3065,7 +3293,7 @@ mod tests {
             .insert("gone", QueryType::A, &earlier);
         let ctx = Arc::new(ctx);
 
-        refresh_entry(&ctx, "gone", QueryType::A).await;
+        let _ = refresh_entry(&ctx, "gone", QueryType::A).await;
 
         let cached = ctx
             .cache
@@ -3094,7 +3322,7 @@ mod tests {
             DnssecStatus::Secure,
         );
 
-        refresh_entry(&ctx, "bogus", QueryType::A).await;
+        let _ = refresh_entry(&ctx, "bogus", QueryType::A).await;
 
         let (resp, status, _) = ctx
             .cache
@@ -4107,7 +4335,7 @@ mod tests {
         *ctx.upstream_pool.lock().unwrap() =
             crate::forward::UpstreamPool::new(vec![crate::forward::Upstream::Udp(addr)], vec![]);
 
-        refresh_entry(&ctx, "example.com", QueryType::A).await;
+        let _ = refresh_entry(&ctx, "example.com", QueryType::A).await;
 
         let sent = tokio::time::timeout(std::time::Duration::from_secs(1), seen.recv())
             .await

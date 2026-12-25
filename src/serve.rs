@@ -145,6 +145,8 @@ pub async fn run(load: ConfigLoad) -> crate::Result<()> {
 
     let ca_pem = std::fs::read_to_string(resolved_data_dir.join("ca.pem")).ok();
 
+    let trusted_proxies =
+        crate::proxy::TrustedProxies::from_entries(&config.proxy.trusted_proxies)?;
     let allow_from = crate::acl::AllowFromAcl::from_entries(&config.server.allow_from)
         .map_err(|e| format!("invalid [server].allow_from: {e}"))?;
     if allow_from.is_enabled() {
@@ -212,6 +214,7 @@ pub async fn run(load: ConfigLoad) -> crate::Result<()> {
         },
         proxy_tld: config.proxy.tld.clone(),
         proxy_authoritative: config.proxy.authoritative,
+        trusted_proxies,
         lan_enabled: config.lan.enabled,
         config_path: resolved_config_path,
         config_found,
@@ -370,7 +373,7 @@ fn spawn_background_services(
 
     if !config.cache.warm.is_empty() {
         let warm_ctx = Arc::clone(ctx);
-        let warm_domains = config.cache.warm.clone();
+        let warm_domains = warm_names(&config.cache.warm);
         tokio::spawn(async move {
             cache_warm_loop(warm_ctx, warm_domains).await;
         });
@@ -874,10 +877,7 @@ async fn network_watch_loop(ctx: Arc<ServerCtx>) {
             info!("flushed LAN peers after network change");
         }
 
-        // Re-probe UDP every 5 minutes when disabled
-        if tick.is_multiple_of(60) {
-            crate::recursive::probe_udp(&ctx.root_hints).await;
-        }
+        crate::recursive::probe_udp(&ctx.root_hints, tick.is_multiple_of(6)).await;
     }
 }
 
@@ -1057,12 +1057,19 @@ fn log_refresh(label: &str, parsed: &ParsedSources, broke: bool, total: usize) {
     }
 }
 
+fn warm_names(configured: &[String]) -> Vec<String> {
+    configured
+        .iter()
+        .flat_map(|name| crate::buffer::canonical_name(name))
+        .collect()
+}
+
 async fn warm_domain(ctx: &ServerCtx, domain: &str) {
     for qtype in [
         crate::question::QueryType::A,
         crate::question::QueryType::AAAA,
     ] {
-        crate::ctx::refresh_entry(ctx, domain, qtype).await;
+        let _ = crate::ctx::refresh_entry(ctx, domain, qtype).await;
     }
 }
 
@@ -1122,6 +1129,11 @@ async fn bind_api(addr: SocketAddr, retry: Duration) -> tokio::net::TcpListener 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warm_names_take_the_form_of_names_in_queries() {
+        assert_eq!(warm_names(&["NAS.Home.ARPA.".into()]), ["nas.home.arpa"]);
+    }
 
     #[test]
     fn per_datagram_recv_errors_do_not_stop_the_udp_loop() {

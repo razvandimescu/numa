@@ -133,6 +133,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: build
         run: cargo build --release
+      - name: bypass the runner's resolver if it holds 127.0.0.100:53
+        run: |
+          if ss -Hlnu 'src 127.0.0.100 and sport = :53' | grep .; then
+            sudo mkdir -p /var/lib/numa
+            printf '[server]\nbind_addr = "127.0.0.1:53"\n[upstream]\naddress = "8.8.8.8"\n' | sudo tee /var/lib/numa/numa.toml
+          fi
       - name: install / verify / re-install / uninstall
         run: |
           sudo ./target/release/numa install
