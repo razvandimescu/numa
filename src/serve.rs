@@ -373,7 +373,7 @@ fn spawn_background_services(
 
     if !config.cache.warm.is_empty() {
         let warm_ctx = Arc::clone(ctx);
-        let warm_domains = config.cache.warm.clone();
+        let warm_domains = warm_names(&config.cache.warm);
         tokio::spawn(async move {
             cache_warm_loop(warm_ctx, warm_domains).await;
         });
@@ -1057,6 +1057,13 @@ fn log_refresh(label: &str, parsed: &ParsedSources, broke: bool, total: usize) {
     }
 }
 
+fn warm_names(configured: &[String]) -> Vec<String> {
+    configured
+        .iter()
+        .flat_map(|name| crate::buffer::canonical_name(name))
+        .collect()
+}
+
 async fn warm_domain(ctx: &ServerCtx, domain: &str) {
     for qtype in [
         crate::question::QueryType::A,
@@ -1122,6 +1129,11 @@ async fn bind_api(addr: SocketAddr, retry: Duration) -> tokio::net::TcpListener 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warm_names_take_the_form_of_names_in_queries() {
+        assert_eq!(warm_names(&["NAS.Home.ARPA.".into()]), ["nas.home.arpa"]);
+    }
 
     #[test]
     fn per_datagram_recv_errors_do_not_stop_the_udp_loop() {

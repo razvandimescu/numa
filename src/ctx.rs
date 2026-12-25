@@ -385,7 +385,7 @@ fn resolve_local(
             return Some(answer);
         }
     }
-    let locally_served = is_special_use_domain(qname);
+    let locally_served = is_locally_served(ctx, qname, qtype);
     if (locally_served || is_reverse_dns_sd(qname))
         && crate::system_dns::match_forwarding_rule(qname, &ctx.forwarding_rules).is_none()
     {
@@ -745,6 +745,9 @@ pub async fn refresh_entry(ctx: &ServerCtx, qname: &str, qtype: QueryType) -> cr
     // refresh re-resolves private zones through the default upstream and
     // poisons the cache with NXDOMAIN.
     let rule = crate::system_dns::match_forwarding_rule(qname, &ctx.forwarding_rules);
+    if rule.is_none() && (is_locally_served(ctx, qname, qtype) || is_reverse_dns_sd(qname)) {
+        return Ok(());
+    }
     // On failure the cached entry stays and keeps being served stale.
     if rule.is_none() && ctx.upstream_mode == UpstreamMode::Recursive {
         let query = DnsPacket::query(0, qname, qtype);
@@ -866,18 +869,8 @@ fn is_special_use_domain(qname: &str) -> bool {
         {
             return true;
         }
-        // 172.16-31.x.x (RFC 1918) — extract second octet from reverse name
-        if qname.ends_with(".172.in-addr.arpa") {
-            if let Some(octet_str) = qname
-                .strip_suffix(".172.in-addr.arpa")
-                .and_then(|s| s.rsplit('.').next())
-            {
-                if let Ok(octet) = octet_str.parse::<u8>() {
-                    return (16..=31).contains(&octet);
-                }
-            }
-        }
-        return false;
+        // 172.16-31.x.x (RFC 1918)
+        return in_second_octets(qname, "172", 16..=31);
     }
     // DDR (RFC 9462)
     if is_resolver_arpa(qname) {
@@ -885,6 +878,52 @@ fn is_special_use_domain(qname: &str) -> bool {
     }
     // RFC 6762: .local is reserved for mDNS — never forward to upstream
     qname == "local" || qname.ends_with(".local")
+}
+
+fn is_locally_served(ctx: &ServerCtx, qname: &str, qtype: QueryType) -> bool {
+    if ctx.upstream_mode == UpstreamMode::Forward {
+        is_special_use_domain(qname)
+    } else {
+        is_local_name(qname, qtype)
+    }
+}
+
+/// Names that recursion and ODoH answer themselves, also when the walk meets
+/// them as a CNAME target or a nameserver name.
+pub(crate) fn is_local_name(qname: &str, qtype: QueryType) -> bool {
+    is_special_use_domain(qname) || is_local_network_name(qname, qtype)
+}
+
+/// Names of the local network that `is_special_use_domain` leaves to a forwarder,
+/// which may know them (RFC 6303, RFC 7793, RFC 8375). The parent serves the DS
+/// of a zone, so a DS question is matched by the parent's name.
+fn is_local_network_name(qname: &str, qtype: QueryType) -> bool {
+    const ZONES: [&str; 6] = [
+        "d.f.ip6.arpa",
+        "8.e.f.ip6.arpa",
+        "9.e.f.ip6.arpa",
+        "a.e.f.ip6.arpa",
+        "b.e.f.ip6.arpa",
+        "home.arpa",
+    ];
+    let owner = match qtype {
+        QueryType::DS => qname.split_once('.').map_or("", |(_, parent)| parent),
+        _ => qname,
+    };
+    let at_or_below = |zone: &&str| {
+        owner
+            .strip_suffix(zone)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    };
+    in_second_octets(owner, "100", 64..=127) || ZONES.iter().any(at_or_below)
+}
+
+fn in_second_octets(qname: &str, first: &str, seconds: std::ops::RangeInclusive<u8>) -> bool {
+    let rest = qname
+        .strip_suffix(".in-addr.arpa")
+        .and_then(|r| r.strip_suffix(first));
+    let second = rest.and_then(|r| r.strip_suffix('.')?.rsplit('.').next()?.parse().ok());
+    second.is_some_and(|octet| seconds.contains(&octet))
 }
 
 fn is_resolver_arpa(qname: &str) -> bool {
@@ -1577,6 +1616,59 @@ mod tests {
             resolve_in_test(&ctx, "153.188.168.192.in-addr.arpa", QueryType::PTR).await;
         assert_eq!(path, QueryPath::Local);
         assert_eq!(resp.header.rescode, ResultCode::NXDOMAIN);
+    }
+
+    /// The shared range that Tailscale uses, ULA and link-local addresses and
+    /// `home.arpa`. A forwarder may know them. The root servers and an ODoH target
+    /// do not, so there they stay home, also when the cache is warmed or refreshed.
+    #[tokio::test]
+    async fn only_a_forwarder_is_asked_for_names_of_the_local_network() {
+        let _guard = crate::recursive::UDP_STATE_LOCK.lock().unwrap();
+        crate::recursive::reset_udp_state();
+        let mut ctx = crate::testutil::test_ctx().await;
+        ctx.upstream_mode = UpstreamMode::Recursive;
+        let (root, asked) = crate::testutil::counting_blackhole_upstream().await;
+        ctx.root_hints = vec![root];
+        let ctx = Arc::new(ctx);
+        for (name, qtype) in [
+            ("4.3.100.100.in-addr.arpa", QueryType::PTR),
+            ("4.3.20.172.in-addr.arpa", QueryType::PTR),
+            ("1.d.f.ip6.arpa", QueryType::PTR),
+            ("1.8.e.f.ip6.arpa", QueryType::PTR),
+            ("nas.home.arpa", QueryType::A),
+            ("home.arpa", QueryType::NS),
+            ("d.f.ip6.arpa", QueryType::NS),
+            ("8.e.f.ip6.arpa", QueryType::NS),
+            ("64.100.in-addr.arpa", QueryType::NS),
+            ("nas.home.arpa", QueryType::DS),
+        ] {
+            let (resp, path) = resolve_in_test(&ctx, name, qtype).await;
+            let got = (resp.header.rescode, path);
+            assert_eq!(got, (ResultCode::NXDOMAIN, QueryPath::Local), "{name}");
+            assert!(refresh_entry(&ctx, name, qtype).await.is_ok(), "{name}");
+        }
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let (_, path) = resolve_in_test(&ctx, "home.arpa", QueryType::DS).await;
+        assert_ne!(
+            path,
+            QueryPath::Local,
+            "the DS of a zone is served by its parent"
+        );
+
+        for (mode, want) in [
+            (UpstreamMode::Forward, QueryPath::Upstream),
+            (UpstreamMode::Odoh, QueryPath::Local),
+        ] {
+            let reply = crate::testutil::noerror_response(vec![]);
+            let upstream = crate::testutil::mock_upstream(reply).await;
+            let mut ctx = crate::testutil::test_ctx().await;
+            ctx.upstream_mode = mode;
+            *ctx.upstream_pool.lock().unwrap() =
+                UpstreamPool::new(vec![Upstream::Udp(upstream)], vec![]);
+            let name = "4.3.100.100.in-addr.arpa";
+            let (_, path) = resolve_in_test(&Arc::new(ctx), name, QueryType::PTR).await;
+            assert_eq!(path, want, "{}", mode.as_str());
+        }
     }
 
     #[tokio::test]
