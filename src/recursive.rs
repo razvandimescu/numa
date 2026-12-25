@@ -26,8 +26,7 @@ const MAX_CNAME_DEPTH: u8 = 8;
 pub(crate) const MAX_TOTAL_QUERIES: usize = 48;
 const MAX_NS_FETCH: usize = 10;
 const NS_QUERY_TIMEOUT: Duration = Duration::from_millis(400);
-/// One more pair of tries for a zone whose servers all timed out: a far server can
-/// need more than `NS_QUERY_TIMEOUT`, and two NS names can share one address.
+/// Longer than `NS_QUERY_TIMEOUT`, since a far server can need more than that.
 const RETRY_TIMEOUT: Duration = Duration::from_millis(800);
 const MIN_HEAD_START: Duration = Duration::from_millis(50);
 const UDP_FAIL_THRESHOLD: u32 = 3;
