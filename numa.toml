@@ -164,6 +164,7 @@ api_port = 5380
 # The last good copy of each remote list is kept under <data_dir>/blocklists so
 # a restart while the upstream is down still blocks. It never expires: age is
 # reported in the dashboard, but an old list always beats no list.
+# A remote list can be up to 64 MiB, uncompressed.
 # Every entry blocks the domain and all its subdomains, whatever the list
 # format — hosts lines, bare domains, adblock syntax, remote or local.
 # lists = [
