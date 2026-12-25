@@ -7,10 +7,13 @@
 # 0.0.0.0:53). Verifies:
 #   - process exits with code 1
 #   - stderr contains the advisory ("cannot bind to")
-#   - stderr contains both fix suggestions ("numa install", "bind_addr")
+#   - the advisory says how to find the holder instead of guessing
+#     systemd-resolved (issue #299)
+#   - it still offers the spare-port alternative and the recipe link
 #
 # This is the end-to-end test for the fix in:
-#   src/main.rs — AddrInUse match arm → eprint advisory + process::exit(1)
+#   src/system_dns.rs — try_port53_advisory()
+#   src/serve.rs      — bind_udp_listeners() → eprint advisory + exit(1)
 #
 # No systemd-resolved needed — the conflict is simulated by a Python
 # UDP socket held open before numa starts.
@@ -116,16 +119,28 @@ else
     fail "advisory printed to stderr" "stderr did not contain 'cannot bind to'"
 fi
 
-if echo "$OUTPUT" | grep -q "numa install"; then
-    pass "advisory offers 'sudo numa install'"
+if echo "$OUTPUT" | grep -qF "ss -lnup 'sport = :53'"; then
+    pass "advisory says how to find the holder"
 else
-    fail "advisory offers 'sudo numa install'" "not found in output"
+    fail "advisory says how to find the holder" "ss command not found in output"
+fi
+
+if echo "$OUTPUT" | grep -q "typically systemd-resolved"; then
+    fail "advisory does not guess the holder" "output still guesses systemd-resolved"
+else
+    pass "advisory does not guess the holder"
 fi
 
 if echo "$OUTPUT" | grep -q "bind_addr"; then
     pass "advisory offers non-privileged port alternative"
 else
     fail "advisory offers non-privileged port alternative" "'bind_addr' not found in output"
+fi
+
+if echo "$OUTPUT" | grep -q "recipes/port-53.md"; then
+    pass "advisory links the port-53 recipe"
+else
+    fail "advisory links the port-53 recipe" "recipe URL not found in output"
 fi
 
 echo
