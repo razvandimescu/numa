@@ -845,7 +845,9 @@ async fn query_server(
             tcp_with_srtt(&query, server, srtt, start).await
         }
         Ok(resp) => {
-            UDP_FAILURES.store(0, Ordering::Release);
+            if server.is_ipv4() {
+                UDP_FAILURES.store(0, Ordering::Release);
+            }
             srtt.write().unwrap().record_rtt(
                 server.ip(),
                 UpstreamTransport::Udp,
@@ -2329,6 +2331,34 @@ mod tests {
             0,
             "an IPv6 failure says nothing about UDP over IPv4"
         );
+    }
+
+    #[tokio::test]
+    async fn only_an_ipv4_reply_clears_the_udp_failure_count() {
+        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        for (bind, want) in [("127.0.0.1:0", 0), ("[::1]:0", 2)] {
+            let Ok(sock) = tokio::net::UdpSocket::bind(bind).await else {
+                eprintln!("skipping: {bind} not available");
+                continue;
+            };
+            let server = sock.local_addr().unwrap();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let (n, src) = sock.recv_from(&mut buf).await.unwrap();
+                buf[2] |= 0x80;
+                sock.send_to(&buf[..n], src).await.unwrap();
+            });
+            reset_udp_state();
+            UDP_FAILURES.store(2, Ordering::Release);
+            let srtt = RwLock::new(SrttCache::new(true));
+
+            send_query("a.test", QueryType::A, server, &srtt, &AtomicUsize::new(0))
+                .await
+                .unwrap();
+
+            assert_eq!(UDP_FAILURES.load(Ordering::Acquire), want, "{server}");
+        }
+        reset_udp_state();
     }
 
     const LOOPBACK: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
