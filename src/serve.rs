@@ -933,7 +933,10 @@ async fn load_blocklists(ctx: &Arc<ServerCtx>, block: &[String], allow: &[String
     let sources = crate::blocklist::dedup_sources(&[block, allow].concat());
     let resolver = Arc::new(PipelineResolver(Arc::clone(ctx)));
     let downloaded = download_blocklists(&sources, Some(resolver)).await;
-    apply_downloads(ctx, block, allow, &downloaded)
+    let (ctx, block, allow) = (Arc::clone(ctx), block.to_vec(), allow.to_vec());
+    tokio::task::spawn_blocking(move || apply_downloads(&ctx, &block, &allow, &downloaded))
+        .await
+        .unwrap_or(false)
 }
 
 /// What the sources of one kind parsed to on this refresh.
@@ -1290,6 +1293,35 @@ mod tests {
         load_blocklists(&ctx, std::slice::from_ref(&source), &[]).await;
         let _ = std::fs::remove_file(&source);
         assert_eq!(ctx.blocklist.read().unwrap().domains_loaded(), 2);
+    }
+
+    /// A machine with one core has one async worker, so a list applied on it
+    /// stops every query.
+    #[tokio::test]
+    async fn queries_run_while_a_list_is_applied() {
+        let ctx = ctx_blocking(&[]).await;
+        let source = temp_list("applied_aside", "a.com\n");
+        let (locked, wait_locked) = std::sync::mpsc::channel();
+        let (query_ran, wait_query) = std::sync::mpsc::channel();
+        let reader = Arc::clone(&ctx);
+        let holder = std::thread::spawn(move || {
+            let _held = reader.blocklist.read().unwrap();
+            locked.send(()).unwrap();
+            wait_query.recv_timeout(Duration::from_secs(2)).is_ok()
+        });
+        wait_locked.recv().unwrap();
+
+        tokio::join!(
+            load_blocklists(&ctx, std::slice::from_ref(&source), &[]),
+            async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = query_ran.send(());
+            }
+        );
+
+        let _ = std::fs::remove_file(&source);
+        assert!(holder.join().unwrap(), "the list held up the async worker");
+        assert!(ctx.blocklist.read().unwrap().is_blocked("a.com"));
     }
 
     /// List hosts resolve through the configured upstream, not plain DNS to the
