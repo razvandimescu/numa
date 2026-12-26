@@ -41,6 +41,16 @@ api_port = 5380
 #
 # max_concurrent_resolutions = 512   # default
 
+# ── PROXY protocol v2 on plain DNS ─────────────────────────────────
+# Preserve the real client IP behind dnsdist. Covers UDP and TCP on
+# every [server] bind_addr. With a non-empty `from`, queries from other
+# addresses or without the header are dropped, so clients can't use the
+# same port directly. See recipes/dnsdist-front.md.
+#
+# [server.proxy_protocol]
+# from = ["127.0.0.1/32"]  # trusted front-ends
+# header_timeout_ms = 5000 # kill stalled-header connections (TCP)
+
 # ── Upstream ───────────────────────────────────────────────────────
 # Where numa sends the queries it can't answer itself. Uncomment one
 # [upstream] block: forward (the default), recursive, odoh or auto.
@@ -216,7 +226,7 @@ port = 80
 tls_port = 443
 tld = "numa"
 # authoritative = true  # false when tld is a real domain: other names under it resolve as usual
-# bind_addr = "127.0.0.1"  # default; set to "0.0.0.0" for LAN access to .numa services
+# bind_addr = "127.0.0.1"  # default, IPv4 without a port; set to "0.0.0.0" for LAN access to .numa services
 # trusted_proxies = ["192.168.1.5"]  # keep X-Forwarded-For, X-Real-Ip and Forwarded from these IPs/CIDRs (loopback always kept)
                                      # list only proxies that overwrite what their clients send, not a whole
                                      # Docker or LAN subnet: every address in it can forge the client address
@@ -228,10 +238,11 @@ tld = "numa"
 # cert_path = "/etc/letsencrypt/live/example.com/fullchain.pem"
 # key_path  = "/etc/letsencrypt/live/example.com/privkey.pem"
 
-# ── PROXY protocol v2 ──────────────────────────────────────────────
-# Preserve the real client IP behind an L4 front-end (dnsdist,
-# HAProxy, AWS NLB). Non-empty `from` is required-mode: connections
-# outside the allowlist, or missing the header, are dropped.
+# ── PROXY protocol v2 on HTTPS ─────────────────────────────────────
+# For `tls_port` (.numa services and DoH), plain DNS has its own
+# [server.proxy_protocol] above. Preserve the real client IP behind an
+# L4 front-end (HAProxy, AWS NLB). Non-empty `from` is required-mode:
+# connections outside the allowlist, or missing the header, are dropped.
 #
 # [proxy.proxy_protocol]
 # from = ["10.0.0.0/8", "127.0.0.1"]  # trusted L4 front-ends

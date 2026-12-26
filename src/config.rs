@@ -847,6 +847,17 @@ fn default_dot_bind_addr() -> String {
     "0.0.0.0".to_string()
 }
 
+pub fn bind_ip<T>(key: &str, value: &str, fallback: T) -> T
+where
+    T: std::str::FromStr + std::fmt::Display,
+    T::Err: std::fmt::Display,
+{
+    value.parse().unwrap_or_else(|e| {
+        log::warn!("{key} {value:?}: {e}, using {fallback} (the port is a separate setting)");
+        fallback
+    })
+}
+
 /// Configuration for the mobile API — a persistent HTTP listener that
 /// serves a read-only subset of routes (`/health`, `/ca.pem`,
 /// `/mobileconfig`, `/ca.mobileconfig`) on a LAN-reachable port, for

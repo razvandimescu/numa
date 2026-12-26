@@ -433,11 +433,11 @@ fn spawn_background_services(
         });
     }
 
-    let proxy_bind: std::net::Ipv4Addr = config
-        .proxy
-        .bind_addr
-        .parse()
-        .unwrap_or(std::net::Ipv4Addr::LOCALHOST);
+    let proxy_bind = crate::config::bind_ip(
+        "[proxy] bind_addr",
+        &config.proxy.bind_addr,
+        std::net::Ipv4Addr::LOCALHOST,
+    );
 
     if config.proxy.enabled {
         let proxy_ctx = Arc::clone(ctx);
