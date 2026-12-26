@@ -34,6 +34,7 @@ odoh-rs = "1.0.5"
 psl = "2"
 base64 = "0.23"
 # sys_rng re-exports the rand_core odoh-rs (via hpke) bounds on; keep the majors in step.
+indexmap = "2"
 getrandom = { version = "0.4", features = ["sys_rng"] }
 rustls-pemfile = "2.2.0"
 qrcode = { version = "0.15", default-features = false, features = ["svg"] }

@@ -4,16 +4,15 @@
 //! Windows service dispatcher (`windows_service` module) can drive the
 //! same startup/serve loop.
 
-use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use log::{debug, error, info, warn};
+use log::{error, info, warn};
 
 use crate::blocklist::{
-    download_blocklists, parse_blocklist_counted, source_defect, BlocklistStore, SourceKind,
-    SourceResult,
+    download_blocklists, parse_blocklist_counted, source_defect, BlocklistStore, DomainSet,
+    SourceKind, SourceResult,
 };
 use crate::blocklist_cache::BlocklistCache;
 use crate::bootstrap_resolver::BootstrapResolver;
@@ -149,9 +148,9 @@ pub async fn run(load: ConfigLoad) -> crate::Result<()> {
         crate::proxy::TrustedProxies::from_entries(&config.proxy.trusted_proxies)?;
     let allow_from = crate::acl::AllowFromAcl::from_entries(&config.server.allow_from)
         .map_err(|e| format!("invalid [server].allow_from: {e}"))?;
-    if allow_from.is_enabled() {
+    if !config.server.allow_from.is_empty() {
         info!(
-            "client-IP allow_from enabled with {} entries (loopback always allowed)",
+            "allow_from: {} entries replace the private-network default (loopback always allowed)",
             config.server.allow_from.len()
         );
     }
@@ -511,7 +510,7 @@ async fn udp_serve_loop(
         };
         if !ctx.allow_from.admits(src_addr.ip(), local_command) {
             // Silent drop: no reply means no amplification, no fingerprint.
-            debug!("UDP: dropping {} — not in allow_from", src_addr);
+            crate::acl::log_refused("UDP", src_addr.ip());
             continue;
         }
         // Response goes to the kernel UDP peer (e.g. dnsdist), not the
@@ -882,7 +881,7 @@ async fn network_watch_loop(ctx: Arc<ServerCtx>) {
 }
 
 /// Extends the larger set with the smaller, so the bigger table is never rehashed.
-fn merge_into(acc: &mut HashSet<String>, mut set: HashSet<String>) {
+fn merge_into(acc: &mut DomainSet, mut set: DomainSet) {
     if acc.len() < set.len() {
         std::mem::swap(acc, &mut set);
     }
@@ -894,7 +893,7 @@ fn live_domains(
     fetched: &Result<String, String>,
     cache: &BlocklistCache,
     kind: SourceKind,
-) -> Result<HashSet<String>, String> {
+) -> Result<DomainSet, String> {
     let text = fetched.as_ref().map_err(Clone::clone)?;
     let parsed = parse_blocklist_counted(text, kind);
     if let Some(why) = source_defect(source, &parsed) {
@@ -939,7 +938,7 @@ async fn load_blocklists(ctx: &Arc<ServerCtx>, block: &[String], allow: &[String
 
 /// What the sources of one kind parsed to on this refresh.
 struct ParsedSources {
-    domains: HashSet<String>,
+    domains: DomainSet,
     outcomes: Vec<(String, SourceResult)>,
     failed: usize,
     stale: usize,
@@ -961,7 +960,7 @@ fn parse_sources(
     kind: SourceKind,
 ) -> ParsedSources {
     let mut parsed = ParsedSources {
-        domains: HashSet::new(),
+        domains: DomainSet::default(),
         outcomes: Vec::with_capacity(sources.len()),
         failed: 0,
         stale: 0,
@@ -1129,6 +1128,7 @@ async fn bind_api(addr: SocketAddr, retry: Duration) -> tokio::net::TcpListener 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blocklist::{hash_name, parse_blocklist};
 
     #[test]
     fn warm_names_take_the_form_of_names_in_queries() {
@@ -1171,22 +1171,25 @@ mod tests {
 
     #[test]
     fn merge_into_keeps_the_larger_table_in_either_order() {
-        let small: HashSet<String> = ["a.com", "shared.com"].map(String::from).into();
-        let large_ptr = |s: &HashSet<String>| s.get("d0.com").unwrap() as *const String;
+        let small = parse_blocklist("a.com\nads*.com\ncdn*.com");
+        let names: String = (0..1_000).map(|i| format!("d{i}.com\n")).collect();
+        let large_ptr = |s: &DomainSet| s.hashes.get(&hash_name("d0.com")).unwrap() as *const u64;
 
         for large_first in [false, true] {
-            let large: HashSet<String> = (0..1_000).map(|i| format!("d{i}.com")).collect();
+            let large = parse_blocklist(&(names.clone() + "cdn*.com"));
             let kept = large_ptr(&large);
             let (first, second) = if large_first {
                 (large, small.clone())
             } else {
                 (small.clone(), large)
             };
-            let mut acc = HashSet::new();
+            let mut acc = DomainSet::default();
             merge_into(&mut acc, first);
             merge_into(&mut acc, second);
-            assert_eq!(acc.len(), 1_002);
-            assert!(acc.contains("a.com") && acc.contains("d999.com"));
+            assert_eq!(acc.len(), 1_003);
+            for name in ["a.com", "d999.com", "ads1.com", "cdn1.com"] {
+                assert!(acc.find(name).is_some(), "{name}");
+            }
             assert_eq!(large_ptr(&acc), kept, "large set was rehashed, not kept");
         }
     }
@@ -1236,7 +1239,7 @@ mod tests {
         ctx.blocklist
             .write()
             .unwrap()
-            .swap_domains(domains.iter().map(|d| d.to_string()).collect());
+            .swap_domains(parse_blocklist(&domains.join("\n")));
         Arc::new(ctx)
     }
 
@@ -1357,7 +1360,7 @@ mod tests {
         ctx.blocklist
             .write()
             .unwrap()
-            .swap_allow_domains(["go.example.com".to_string()].into());
+            .swap_allow_domains(parse_blocklist("go.example.com"));
         let (block, allow) = (temp_path("block_ok"), temp_path("allow_gone"));
         apply_downloads(
             &ctx,

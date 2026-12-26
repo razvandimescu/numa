@@ -11,7 +11,7 @@ use std::net::IpAddr;
 use serde::Deserialize;
 
 use crate::acl::CidrMatcher;
-use crate::blocklist::{parse_blocklist, BlocklistStore};
+use crate::blocklist::{parse_blocklist, parse_blocklist_counted, BlocklistStore, SourceKind};
 
 #[derive(Deserialize, Clone, Debug, Default)]
 pub struct ClientPolicyConfig {
@@ -56,21 +56,18 @@ impl ClientPolicySet {
             }
             // Reuse the global blocklist parser so per-client and global lists can't drift.
             let blocks = parse_blocklist(&cfg.block.join("\n"));
-            let allows = parse_blocklist(&cfg.allow.join("\n"));
+            let allows = parse_blocklist_counted(&cfg.allow.join("\n"), SourceKind::Allow).domains;
             if blocks.is_empty() && allows.is_empty() && cfg.filter_aaaa.is_none() {
                 return Err(format!(
                     "{ctx}: must specify at least one valid domain in `block`/`allow`, or set `filter_aaaa`"
                 ));
             }
-            let mut allow = crate::domain_list::PersistedDomainList::unpersisted();
-            for a in &allows {
-                allow.insert_from_config(a);
-            }
             let mut store = BlocklistStore::new(
-                allow,
+                crate::domain_list::PersistedDomainList::unpersisted(),
                 crate::domain_list::PersistedDomainList::unpersisted(),
             );
             store.swap_domains(blocks);
+            store.swap_allow_domains(allows);
             rules.push(ClientPolicy {
                 nets: CidrMatcher::from_entries(&cfg.from, &cfg.exclude, &format!("{ctx}.from"))?,
                 store,
@@ -205,6 +202,23 @@ mod tests {
                 ("10.0.0.5", "sub.tracker.com", Block),
                 ("10.0.0.5", "tiktok.com", Block),
                 ("10.0.0.5", "ads.net", Block),
+            ],
+        );
+    }
+
+    #[test]
+    fn allow_takes_adblock_exceptions() {
+        let set = policy(&[cfg(
+            &["10.0.0.0/8"],
+            &["example.com"],
+            &["@@||t*.example.com^", "@@||cdn.example.com^"],
+        )]);
+        check(
+            &set,
+            &[
+                ("10.0.0.5", "t1.example.com", Allow),
+                ("10.0.0.5", "cdn.example.com", Allow),
+                ("10.0.0.5", "ads.example.com", Block),
             ],
         );
     }
