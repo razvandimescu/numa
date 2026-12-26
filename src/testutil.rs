@@ -375,8 +375,6 @@ pub fn self_signed_tls() -> (rustls::ServerConfig, CertificateDer<'static>) {
     use rcgen::{CertificateParams, DnType, KeyPair};
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let key_pair = KeyPair::generate().unwrap();
     let mut params = CertificateParams::default();
     params
@@ -391,7 +389,7 @@ pub fn self_signed_tls() -> (rustls::ServerConfig, CertificateDer<'static>) {
     let cert_der = CertificateDer::from(cert.der().to_vec());
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
 
-    let server_config = rustls::ServerConfig::builder()
+    let server_config = crate::tls::server_builder()
         .with_no_client_auth()
         .with_single_cert(vec![cert_der.clone()], key_der)
         .unwrap();
@@ -405,7 +403,7 @@ pub fn tls_client(
 ) -> Arc<rustls::ClientConfig> {
     let mut root_store = rustls::RootCertStore::empty();
     root_store.add(cert_der.clone()).unwrap();
-    let mut config = rustls::ClientConfig::builder()
+    let mut config = crate::tls::client_builder()
         .with_root_certificates(root_store)
         .with_no_client_auth();
     config.alpn_protocols = alpn;

@@ -228,14 +228,14 @@ pub fn build_https_client_with_resolver(
     builder.build().unwrap_or_default()
 }
 
-/// The single place Numa configures reqwest TLS. Installs the ring
+/// The single place Numa configures reqwest TLS. Installs Numa's
 /// `CryptoProvider` (reqwest 0.13's `rustls-no-provider` ships none, so a
-/// `Client` built without it panics; ring not aws-lc-rs keeps the armv6
-/// cross-build) and pins validation to the bundled Mozilla roots, skipping
+/// `Client` built without it panics) and pins validation
+/// to the bundled Mozilla roots, skipping
 /// reqwest's default system-cert verifier (absent in the nix sandbox, a
 /// liability for the static Pi binary; also restores Numa's 0.12 behaviour).
 pub(crate) fn numa_tls_builder() -> reqwest::ClientBuilder {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::tls::crypto_provider().install_default();
     let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS
         .iter()
         .filter_map(|der| reqwest::Certificate::from_der(der).ok());
@@ -270,10 +270,9 @@ fn https_client_builder(pool_max_idle_per_host: usize) -> reqwest::ClientBuilder
 }
 
 fn build_dot_connector() -> Result<tokio_rustls::TlsConnector> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let mut root_store = rustls::RootCertStore::empty();
     root_store.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
-    let config = rustls::ClientConfig::builder()
+    let config = crate::tls::client_builder()
         .with_root_certificates(root_store)
         .with_no_client_auth();
     Ok(tokio_rustls::TlsConnector::from(std::sync::Arc::new(
@@ -1170,6 +1169,15 @@ mod tests {
     use crate::question::QueryType;
     use crate::record::DnsRecord;
     use crate::testutil::to_wire;
+
+    #[test]
+    fn tls_offers_post_quantum_first_and_no_p384() {
+        use rustls::NamedGroup::{secp256r1, X25519, X25519MLKEM768};
+        let _ = numa_tls_builder();
+        let provider = rustls::crypto::CryptoProvider::get_default().unwrap();
+        let groups: Vec<_> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(groups, [X25519MLKEM768, X25519, secp256r1]);
+    }
 
     #[tokio::test]
     async fn odoh_clients_do_not_follow_a_redirect() {
