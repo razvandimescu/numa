@@ -1037,6 +1037,9 @@ mod tests {
     }
 }
 
+/// The largest public list found in December 2026 is 26 MB.
+const MAX_LIST_BYTES: usize = 64 * 1024 * 1024;
+
 const RETRY_DELAYS_SECS: &[u64] = &[2, 10, 30];
 
 pub async fn download_blocklists(
@@ -1170,7 +1173,16 @@ async fn fetch_once(client: &reqwest::Client, url: &str) -> Result<String, Fetch
         .map_err(FetchError::new)?
         .error_for_status()
         .map_err(FetchError::new)?;
-    resp.text().await.map_err(FetchError::new)
+    let body = crate::forward::read_capped(resp, MAX_LIST_BYTES)
+        .await
+        .map_err(|e| match e.downcast::<reqwest::Error>() {
+            Ok(e) => FetchError::new(*e),
+            Err(_) => FetchError {
+                short: "too large".to_string(),
+                detail: format!("larger than {MAX_LIST_BYTES} bytes"),
+            },
+        })?;
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 #[cfg(test)]
@@ -1312,6 +1324,23 @@ mod retry_tests {
             "HTTP 403",
             "403 body must not be taken as a blocklist"
         );
+    }
+
+    #[tokio::test]
+    async fn a_list_that_is_too_large_or_stalls_says_so() {
+        for (len, timeout_ms, short) in [
+            (MAX_LIST_BYTES + 1, 10_000, "too large"),
+            (1, 100, "timeout"),
+        ] {
+            let body = move || async move { crate::testutil::body_then_stall(len) };
+            let addr = crate::testutil::serve(axum::Router::new().fallback(body)).await;
+            let client = crate::forward::numa_tls_builder()
+                .timeout(Duration::from_millis(timeout_ms))
+                .build()
+                .unwrap();
+            let error = fetch_once(&client, &format!("http://{addr}/")).await.err();
+            assert_eq!(error.unwrap().short, short);
+        }
     }
 
     /// CI canary. Fetches the URL actually compiled into the binary and parses
