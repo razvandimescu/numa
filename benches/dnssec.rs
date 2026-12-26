@@ -1,6 +1,8 @@
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{
+    EcdsaKeyPair, Ed25519KeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING,
+};
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use ring::rand::SystemRandom;
-use ring::signature::{EcdsaKeyPair, Ed25519KeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 
 use numa::dnssec;
 use numa::question::QueryType;
@@ -128,9 +130,7 @@ fn bench_verify_signature(c: &mut Criterion) {
     let rsa_key = real_rsa_key();
     let rsa_sig = unhex(RSA_SIG_HEX);
 
-    let ec_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
-    let ec = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, ec_pkcs8.as_ref(), &rng)
-        .unwrap();
+    let ec = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
     let ecdsa_key = ec.public_key().as_ref()[1..].to_vec();
     let ecdsa_sig = ec.sign(&rng, &data).unwrap().as_ref().to_vec();
 
@@ -194,7 +194,7 @@ fn bench_ds_verification(c: &mut Criterion) {
     let mut input = Vec::new();
     input.extend(&owner_wire);
     input.extend(&dnskey_rdata);
-    let digest = ring::digest::digest(&ring::digest::SHA256, &input);
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &input);
 
     let ds = DnsRecord::DS {
         domain: "example.com".into(),
