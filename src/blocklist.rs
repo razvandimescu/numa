@@ -33,16 +33,19 @@ pub struct DomainSet {
 }
 
 impl DomainSet {
-    fn insert(&mut self, name: String) {
-        if self.hashes.insert(hash_name(&name)) && name.contains('*') {
-            let longest = words(&name).max_by_key(|word| (!name.ends_with(word), word.len()));
+    fn insert(&mut self, name: &str) {
+        if self.hashes.insert(hash_name(name)) && name.contains('*') {
+            let longest = words(name).max_by_key(|word| (!name.ends_with(word), word.len()));
             let word = hash_name(longest.unwrap_or(""));
-            self.patterns.entry(word).or_default().push(name);
+            self.patterns
+                .entry(word)
+                .or_default()
+                .push(name.to_string());
         }
     }
 
     pub(crate) fn extend(&mut self, other: Self) {
-        for name in other.patterns.into_values().flatten() {
+        for name in other.patterns.values().flatten() {
             self.insert(name);
         }
         self.hashes.extend(other.hashes);
@@ -78,8 +81,13 @@ impl DomainSet {
     }
 
     fn heap_bytes(&self) -> usize {
-        let patterns = self.patterns.values().flatten().map(String::capacity);
-        self.hashes.capacity() * (std::mem::size_of::<u64>() + 1) + patterns.sum::<usize>()
+        let patterns = self.patterns.values().map(|names| {
+            let text: usize = names.iter().map(String::capacity).sum();
+            names.capacity() * std::mem::size_of::<String>() + text
+        });
+        self.hashes.capacity() * (std::mem::size_of::<u64>() + 1)
+            + self.patterns.capacity() * (std::mem::size_of::<(u64, Vec<String>)>() + 1)
+            + patterns.sum::<usize>()
     }
 }
 
@@ -614,7 +622,11 @@ pub(crate) fn set_heap_bytes(set: &HashSet<String>) -> usize {
 }
 
 fn insert_if_valid(set: &mut DomainSet, raw: &str) -> bool {
-    let d = normalize(raw.trim_start_matches("*."));
+    let mut d = normalize(raw);
+    while d.contains("**") {
+        d = d.replace("**", "*");
+    }
+    let d = d.trim_start_matches("*.");
     let valid = d.contains('.') && d != "localhost.localdomain" && d.len() < 254;
     if valid {
         set.insert(d);
@@ -907,13 +919,15 @@ mod tests {
     }
 
     #[test]
-    fn a_long_name_takes_no_more_memory_than_a_short_one() {
+    fn only_a_pattern_takes_memory_for_its_text() {
         let heap_bytes = |name| {
             let mut store = empty_store();
             store.swap_domains(parse_blocklist(name));
             store.heap_bytes()
         };
         assert_eq!(heap_bytes("a.com"), heap_bytes("much-longer.example.com"));
+        let kept_as_text = heap_bytes("a*.com") - heap_bytes("a.com");
+        assert!(kept_as_text >= "a*.com".len() + std::mem::size_of::<(u64, Vec<String>, String)>());
     }
 
     fn empty_store() -> BlocklistStore {
@@ -975,8 +989,15 @@ mod tests {
 
     #[test]
     fn a_star_label_in_front_means_the_same_in_every_format() {
-        assert!(parse_blocklist("*.com\n||*.com^\n||*.*^\n0.0.0.0 *.com").is_empty());
-        for entry in ["*.example.com", "||*.example.com^", "0.0.0.0 *.example.com"] {
+        for entry in ["*.com", "*.*", "**.com", "**.*", "*.**.com"] {
+            let list = format!("{entry}\n||{entry}^\n0.0.0.0 {entry}");
+            assert!(parse_blocklist(&list).is_empty(), "{entry}");
+        }
+        for entry in [
+            "*.example.com",
+            "||**.example.com^",
+            "0.0.0.0 *.example.com",
+        ] {
             let list = parse_blocklist(entry);
             assert_eq!(list.find("a.example.com"), Some("example.com"), "{entry}");
         }
@@ -984,7 +1005,7 @@ mod tests {
 
     #[test]
     fn an_entry_longer_than_any_name_is_dropped() {
-        assert!(parse_blocklist(&format!("||{}.com^", "*".repeat(250))).is_empty());
+        assert!(parse_blocklist(&format!("||{}.com^", "a*".repeat(125))).is_empty());
     }
 
     #[test]
