@@ -1171,13 +1171,12 @@ mod tests {
 
     #[test]
     fn merge_into_keeps_the_larger_table_in_either_order() {
-        let small = parse_blocklist("a.com\nshared.com");
-        let large_ptr = |s: &DomainSet| s.get(&hash_name("d0.com")).unwrap() as *const u64;
+        let small = parse_blocklist("a.com\nads*.com\ncdn*.com");
+        let names: String = (0..1_000).map(|i| format!("d{i}.com\n")).collect();
+        let large_ptr = |s: &DomainSet| s.hashes.get(&hash_name("d0.com")).unwrap() as *const u64;
 
         for large_first in [false, true] {
-            let large: DomainSet = (0..1_000)
-                .map(|i| hash_name(&format!("d{i}.com")))
-                .collect();
+            let large = parse_blocklist(&(names.clone() + "cdn*.com"));
             let kept = large_ptr(&large);
             let (first, second) = if large_first {
                 (large, small.clone())
@@ -1187,8 +1186,10 @@ mod tests {
             let mut acc = DomainSet::default();
             merge_into(&mut acc, first);
             merge_into(&mut acc, second);
-            assert_eq!(acc.len(), 1_002);
-            assert!(acc.contains(&hash_name("a.com")) && acc.contains(&hash_name("d999.com")));
+            assert_eq!(acc.len(), 1_003);
+            for name in ["a.com", "d999.com", "ads1.com", "cdn1.com"] {
+                assert!(acc.find(name).is_some(), "{name}");
+            }
             assert_eq!(large_ptr(&acc), kept, "large set was rehashed, not kept");
         }
     }

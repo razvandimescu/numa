@@ -169,6 +169,7 @@ api_port = 5380
 # A remote list can be up to 64 MiB, uncompressed.
 # Every entry blocks the domain and all its subdomains, whatever the list
 # format — hosts lines, bare domains, adblock syntax, remote or local.
+# A `*` inside an entry matches any characters (`ads*.example.com`).
 # lists = [
 #     "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/pro-onlydomains.txt",
 #     "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/nsfw-onlydomains.txt",  # adult-content (opt-in)

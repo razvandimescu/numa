@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, BuildHasherDefault, Hasher, RandomState};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -24,7 +24,72 @@ impl Hasher for AlreadyHashed {
 }
 
 /// The names on a list, kept as hashes because the names take four times the memory.
-pub type DomainSet = HashSet<u64, BuildHasherDefault<AlreadyHashed>>;
+/// A name with a `*` is also kept as text, under the hash of its longest word, so
+/// that a query is compared with few of them. The top-level domain comes last.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DomainSet {
+    pub(crate) hashes: HashSet<u64, BuildHasherDefault<AlreadyHashed>>,
+    patterns: HashMap<u64, Vec<String>, BuildHasherDefault<AlreadyHashed>>,
+}
+
+impl DomainSet {
+    fn insert(&mut self, name: &str) {
+        if self.hashes.insert(hash_name(name)) && name.contains('*') {
+            let longest = words(name).max_by_key(|word| (!name.ends_with(word), word.len()));
+            let word = hash_name(longest.unwrap_or(""));
+            self.patterns
+                .entry(word)
+                .or_default()
+                .push(name.to_string());
+        }
+    }
+
+    pub(crate) fn extend(&mut self, other: Self) {
+        for name in other.patterns.values().flatten() {
+            self.insert(name);
+        }
+        self.hashes.extend(other.hashes);
+    }
+
+    pub fn len(&self) -> usize {
+        self.hashes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.hashes.is_empty()
+    }
+
+    pub(crate) fn find<'a>(&'a self, domain: &'a str) -> Option<&'a str> {
+        if self.is_empty() {
+            return None;
+        }
+        name_and_parents(domain)
+            .find(|d| self.hashes.contains(&hash_name(d)))
+            .or_else(|| self.find_pattern(domain))
+    }
+
+    fn find_pattern(&self, domain: &str) -> Option<&str> {
+        if self.patterns.is_empty() {
+            return None;
+        }
+        words(domain)
+            .chain([""])
+            .filter_map(|word| self.patterns.get(&hash_name(word)))
+            .flatten()
+            .find(|pattern| name_and_parents(domain).any(|name| glob_matches(pattern, name)))
+            .map(String::as_str)
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let patterns = self.patterns.values().map(|names| {
+            let text: usize = names.iter().map(String::capacity).sum();
+            names.capacity() * std::mem::size_of::<String>() + text
+        });
+        self.hashes.capacity() * (std::mem::size_of::<u64>() + 1)
+            + self.patterns.capacity() * (std::mem::size_of::<(u64, Vec<String>)>() + 1)
+            + patterns.sum::<usize>()
+    }
+}
 
 pub(crate) fn hash_name(domain: &str) -> u64 {
     HASH_KEY.hash_one(domain)
@@ -180,8 +245,7 @@ impl BlocklistStore {
         // Allow lookups only after a hit: most queries are not blocked. An
         // allowlist source is someone else's list, so it can't undo a manual block.
         let blocked = self.manual.find_normalized(&domain).is_some()
-            || (find_hashed(&domain, &self.domains).is_some()
-                && find_hashed(&domain, &self.allow_domains).is_none());
+            || (self.domains.find(&domain).is_some() && self.allow_domains.find(&domain).is_none());
         blocked && self.allowlist.find_normalized(&domain).is_none()
     }
 
@@ -200,12 +264,12 @@ impl BlocklistStore {
             return BlockCheckResult::blocked(matched, "manually blocked");
         }
 
-        if let Some(matched) = find_hashed(&domain, &self.allow_domains) {
+        if let Some(matched) = self.allow_domains.find(&domain) {
             let reason = match_reason(matched, &domain, "allowlist source");
             return BlockCheckResult::allowed(matched, reason);
         }
 
-        if let Some(matched) = find_hashed(&domain, &self.domains) {
+        if let Some(matched) = self.domains.find(&domain) {
             return BlockCheckResult::blocked(matched, match_reason(matched, &domain, "blocklist"));
         }
 
@@ -362,7 +426,8 @@ impl BlocklistStore {
     }
 
     pub fn heap_bytes(&self) -> usize {
-        (self.domains.capacity() + self.allow_domains.capacity()) * (std::mem::size_of::<u64>() + 1)
+        self.domains.heap_bytes()
+            + self.allow_domains.heap_bytes()
             + self.allowlist.heap_bytes()
             + self.manual.heap_bytes()
     }
@@ -406,6 +471,8 @@ impl BlocklistStore {
 fn match_reason(matched: &str, domain: &str, list: &str) -> String {
     let how = if matched == domain {
         "exact match"
+    } else if matched.contains('*') {
+        "pattern"
     } else {
         "parent domain"
     };
@@ -474,9 +541,12 @@ pub(crate) fn parse_blocklist_counted(text: &str, kind: SourceKind) -> ParsedLis
             Some(rule) => rule,
             None => line,
         };
-        let d = rule.trim_start_matches("*.").trim_start_matches("||");
+        let d = rule.trim_start_matches("||");
         let d = d.split('$').next().unwrap_or(d); // strip adblock $options
-        parsed_lines += usize::from(insert_if_valid(&mut domains, d.trim_end_matches('^')));
+        parsed_lines += usize::from(insert_if_valid(
+            &mut domains,
+            d.trim_end_matches(['^', '|']),
+        ));
     }
     ParsedList {
         domains,
@@ -520,23 +590,30 @@ pub(crate) fn normalize(domain: &str) -> String {
 /// never `evilexample.com`. `domain` must already be normalized. Shared by the
 /// blocklist and rebind allowlist.
 pub(crate) fn find_in_set<'a>(domain: &'a str, set: &HashSet<String>) -> Option<&'a str> {
-    find_suffix(domain, set, |d| set.contains(d))
-}
-
-fn find_hashed<'a>(domain: &'a str, set: &DomainSet) -> Option<&'a str> {
-    find_suffix(domain, set, |d| set.contains(&hash_name(d)))
-}
-
-fn find_suffix<'a, T, S>(
-    domain: &'a str,
-    set: &HashSet<T, S>,
-    contains: impl Fn(&str) -> bool,
-) -> Option<&'a str> {
     // Most of these sets are empty; don't walk the labels for nothing.
     if set.is_empty() {
         return None;
     }
-    std::iter::successors(Some(domain), |d| Some(d.split_once('.')?.1)).find(|d| contains(d))
+    name_and_parents(domain).find(|d| set.contains(*d))
+}
+
+fn name_and_parents(domain: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(domain), |d| Some(d.split_once('.')?.1))
+}
+
+/// The parts of a name that a `*` next to them can't extend.
+fn words(name: &str) -> impl Iterator<Item = &str> {
+    name.split(|c: char| !c.is_ascii_alphanumeric() && c != '*')
+        .filter(|word| word.len() > 1 && !word.contains('*'))
+}
+
+fn glob_matches(pattern: &str, name: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().and_then(|first| name.strip_prefix(first));
+    first
+        .and_then(|rest| rest.strip_suffix(parts.next_back()?))
+        .and_then(|rest| parts.try_fold(rest, |rest, part| Some(rest.split_once(part)?.1)))
+        .is_some()
 }
 
 pub(crate) fn set_heap_bytes(set: &HashSet<String>) -> usize {
@@ -545,11 +622,14 @@ pub(crate) fn set_heap_bytes(set: &HashSet<String>) -> usize {
 }
 
 fn insert_if_valid(set: &mut DomainSet, raw: &str) -> bool {
-    let d = normalize(raw);
-    let valid =
-        !d.is_empty() && d.contains('.') && d != "localhost" && d != "localhost.localdomain";
+    let mut d = normalize(raw);
+    while d.contains("**") {
+        d = d.replace("**", "*");
+    }
+    let d = d.trim_start_matches("*.");
+    let valid = d.contains('.') && d != "localhost.localdomain" && d.len() < 254;
     if valid {
-        set.insert(hash_name(&d));
+        set.insert(d);
     }
     valid
 }
@@ -696,31 +776,31 @@ mod tests {
             .collect();
         let domains = parse_blocklist(&text);
         assert_eq!(domains.len(), 1_000);
-        assert!(domains.capacity() < 2_000, "{}", domains.capacity());
+        assert!(domains.hashes.capacity() < 2_000);
     }
 
     #[test]
     fn parses_multi_alias_hosts_line() {
         let domains = parse_blocklist("0.0.0.0 a.com b.com c.com\n");
         assert_eq!(domains.len(), 3);
-        assert!(domains.contains(&hash_name("a.com")));
-        assert!(domains.contains(&hash_name("b.com")));
-        assert!(domains.contains(&hash_name("c.com")));
+        assert!(domains.find("a.com").is_some());
+        assert!(domains.find("b.com").is_some());
+        assert!(domains.find("c.com").is_some());
     }
 
     #[test]
     fn parses_hosts_inline_comment() {
         let domains = parse_blocklist("0.0.0.0 a.com b.com  # trailing note\n");
         assert_eq!(domains.len(), 2);
-        assert!(domains.contains(&hash_name("a.com")));
-        assert!(domains.contains(&hash_name("b.com")));
+        assert!(domains.find("a.com").is_some());
+        assert!(domains.find("b.com").is_some());
     }
 
     #[test]
     fn excludes_localhost_aliases_in_hosts_line() {
         let domains = parse_blocklist("127.0.0.1 localhost localhost.localdomain my.local.dev\n");
         assert_eq!(domains.len(), 1);
-        assert!(domains.contains(&hash_name("my.local.dev")));
+        assert!(domains.find("my.local.dev").is_some());
     }
 
     #[test]
@@ -839,13 +919,15 @@ mod tests {
     }
 
     #[test]
-    fn a_long_name_takes_no_more_memory_than_a_short_one() {
+    fn only_a_pattern_takes_memory_for_its_text() {
         let heap_bytes = |name| {
             let mut store = empty_store();
             store.swap_domains(parse_blocklist(name));
             store.heap_bytes()
         };
         assert_eq!(heap_bytes("a.com"), heap_bytes("much-longer.example.com"));
+        let kept_as_text = heap_bytes("a*.com") - heap_bytes("a.com");
+        assert!(kept_as_text >= "a*.com".len() + std::mem::size_of::<(u64, Vec<String>, String)>());
     }
 
     fn empty_store() -> BlocklistStore {
@@ -864,6 +946,66 @@ mod tests {
         let check = store.check("www.go.example.com");
         assert!(!check.blocked);
         assert_eq!(check.reason, "parent domain in allowlist source");
+    }
+
+    #[test]
+    fn star_in_a_list_entry_matches_any_characters() {
+        let list = "||t*.example.com^\n||*cdn.example.com^\n||go.example.*^|\n||x*-*.example.com^\n||cdn*.example*^\n";
+        let mut blocking = empty_store();
+        blocking.swap_domains(parse_blocklist(list));
+        let mut allowing = store_with(&["example.com", "example.org"], &[]);
+        allowing.swap_allow_domains(parse_blocklist(list));
+        for (domain, listed) in [
+            ("ti.example.com", true),
+            ("www.ts.example.com", true),
+            ("cdn.example.com", true),
+            ("img-cdn.example.com", true),
+            ("go.example.org", true),
+            ("x1-2.example.com", true),
+            ("cdn2.example.org", true),
+            ("x1.example.com", false),
+            ("ads.example.com", false),
+            ("example.com", false),
+        ] {
+            assert_eq!(blocking.is_blocked(domain), listed, "{domain}");
+            assert_eq!(blocking.check(domain).blocked, listed, "{domain}");
+            assert_eq!(allowing.is_blocked(domain), !listed, "{domain}");
+            assert_eq!(allowing.check(domain).blocked, !listed, "{domain}");
+        }
+        let check = blocking.check("ti.example.com");
+        assert_eq!(check.matched_rule.as_deref(), Some("t*.example.com"));
+        assert_eq!(check.reason, "pattern in blocklist");
+    }
+
+    #[test]
+    fn a_pattern_is_filed_under_the_top_level_domain_only_as_a_last_resort() {
+        let filed_under = |pattern, word| {
+            let list = parse_blocklist(pattern);
+            list.patterns.contains_key(&hash_name(word))
+        };
+        assert!(filed_under("ads*.fc2.com", "fc2"));
+        assert!(filed_under("ads*.com", "com"));
+    }
+
+    #[test]
+    fn a_star_label_in_front_means_the_same_in_every_format() {
+        for entry in ["*.com", "*.*", "**.com", "**.*", "*.**.com"] {
+            let list = format!("{entry}\n||{entry}^\n0.0.0.0 {entry}");
+            assert!(parse_blocklist(&list).is_empty(), "{entry}");
+        }
+        for entry in [
+            "*.example.com",
+            "||**.example.com^",
+            "0.0.0.0 *.example.com",
+        ] {
+            let list = parse_blocklist(entry);
+            assert_eq!(list.find("a.example.com"), Some("example.com"), "{entry}");
+        }
+    }
+
+    #[test]
+    fn an_entry_longer_than_any_name_is_dropped() {
+        assert!(parse_blocklist(&format!("||{}.com^", "a*".repeat(125))).is_empty());
     }
 
     #[test]
@@ -1288,8 +1430,8 @@ mod retry_tests {
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].0, url);
         let domains = parse_blocklist(result[0].1.as_ref().unwrap());
-        assert!(domains.contains(&hash_name("a.com")));
-        assert!(domains.contains(&hash_name("b.com")));
+        assert!(domains.find("a.com").is_some());
+        assert!(domains.find("b.com").is_some());
     }
 
     #[tokio::test]
