@@ -57,7 +57,7 @@ pub async fn run() -> crate::Result<()> {
     swapped.map_err(|e| format!("{} was not changed: {e}", exe.display()))?;
 
     let Err(why) = restart_until(&server, |version| version == latest) else {
-        eprintln!("  Updated: {running} → {latest}\n");
+        eprintln!("  Updated: {running} → {latest}\n  What changed: {RELEASES}/tag/v{latest}\n");
         return Ok(());
     };
     let undo = std::fs::rename(&old, &exe)
