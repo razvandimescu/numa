@@ -1,5 +1,8 @@
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::time::{Duration, Instant};
+
+use indexmap::IndexMap;
 
 use crate::buffer::BytePacketBuffer;
 use crate::packet::DnsPacket;
@@ -51,6 +54,8 @@ struct CacheEntry {
     dnssec_status: DnssecStatus,
 }
 
+const EVICTION_SAMPLES: usize = 10;
+
 const STALE_WINDOW: Duration = Duration::from_secs(3600);
 
 /// RFC 9520 §3.2 bands a cached resolution failure at 1s..5min.
@@ -87,7 +92,7 @@ enum Key {
 
 /// DNS cache with serve-stale (RFC 8767). Stores raw wire bytes.
 pub struct DnsCache {
-    entries: HashMap<String, HashMap<Key, CacheEntry>>,
+    entries: IndexMap<String, HashMap<Key, CacheEntry>>,
     entry_count: usize,
     max_entries: usize,
     min_ttl: u32,
@@ -97,7 +102,7 @@ pub struct DnsCache {
 impl DnsCache {
     pub fn new(max_entries: usize, min_ttl: u32, max_ttl: u32) -> Self {
         DnsCache {
-            entries: HashMap::new(),
+            entries: IndexMap::new(),
             entry_count: 0,
             max_entries,
             min_ttl,
@@ -341,7 +346,7 @@ impl DnsCache {
 
     pub fn remove(&mut self, domain: &str) {
         let domain_lower = domain.to_lowercase();
-        if let Some(type_map) = self.entries.remove(&domain_lower) {
+        if let Some(type_map) = self.entries.swap_remove(&domain_lower) {
             self.entry_count -= type_map.len();
         }
     }
@@ -364,20 +369,24 @@ impl DnsCache {
         result
     }
 
-    /// Drops what expired and what expires soonest, at least a tenth at once:
-    /// the scan reads every entry, so it must not run on each insert.
+    /// Drops the entry that expires soonest among a few random names, because a
+    /// scan of the whole cache would hold up every lookup.
     fn make_room(&mut self) {
-        let now = Instant::now();
-        let time_left = |entry: &CacheEntry| entry.ttl.saturating_sub(now - entry.inserted_at);
-        let entries = self.entries.values().flat_map(HashMap::values);
-        let mut times: Vec<Duration> = entries.map(time_left).collect();
-        let tenth = times.len() / 10;
-        let cutoff = *times.select_nth_unstable(tenth).1;
-        self.entries.retain(|_, type_map| {
-            type_map.retain(|_, entry| time_left(entry) > cutoff);
-            !type_map.is_empty()
-        });
-        self.entry_count = self.entries.values().map(HashMap::len).sum();
+        let random = RandomState::new();
+        let names = (0..EVICTION_SAMPLES).map(|i| random.hash_one(i) as usize % self.entries.len());
+        let soonest = names
+            .flat_map(|at| {
+                self.entries[at]
+                    .iter()
+                    .map(move |(key, entry)| (at, *key, entry))
+            })
+            .min_by_key(|(_, _, entry)| entry.ttl.saturating_sub(entry.inserted_at.elapsed()));
+        let Some((at, key, _)) = soonest else { return };
+        self.entries[at].remove(&key);
+        if self.entries[at].is_empty() {
+            self.entries.swap_remove_index(at);
+        }
+        self.entry_count -= 1;
     }
 
     /// Backdate an entry so expiry paths can be exercised without sleeping.
@@ -442,38 +451,47 @@ mod tests {
         assert!(matches!(walk.answers[..], [DnsRecord::A { addr, .. }] if addr == fresh));
     }
 
-    /// `n0` expires first.
-    fn insert_numbered(cache: &mut DnsCache, i: u32) {
-        let name = format!("n{i}");
-        let answer = crate::testutil::a_record_response(&name, Ipv4Addr::LOCALHOST, 100 + i);
-        cache.insert(&name, QueryType::A, &answer);
+    fn insert_with_ttl(cache: &mut DnsCache, name: &str, qtype: QueryType, ttl: u32) {
+        let answer = crate::testutil::a_record_response(name, Ipv4Addr::LOCALHOST, ttl);
+        cache.insert(name, qtype, &answer);
     }
 
     #[test]
-    fn a_full_cache_drops_a_tenth_at_once() {
-        let mut cache = DnsCache::new(100, 1, 3600);
-        (0..=100).for_each(|i| insert_numbered(&mut cache, i));
-        assert_eq!(cache.len(), 90);
-        assert!(cache.lookup("n10", QueryType::A).is_none());
-        assert!(cache.lookup("n11", QueryType::A).is_some());
-    }
-
-    #[test]
-    fn a_full_cache_drops_every_expired_entry() {
-        let mut cache = DnsCache::new(100, 1, 3600);
-        (0..100).for_each(|i| insert_numbered(&mut cache, i));
-        for i in 0..30 {
-            cache.age_entry(&format!("n{i}"), QueryType::A, Duration::from_secs(200));
+    fn an_insert_into_a_full_cache_drops_one_entry_and_mostly_an_expired_one() {
+        let mut cache = DnsCache::new(1000, 1, 3600);
+        for i in 0..500 {
+            let expired = format!("expired{i}");
+            insert_with_ttl(&mut cache, &expired, QueryType::A, 10);
+            cache.age_entry(&expired, QueryType::A, Duration::from_secs(20));
+            insert_with_ttl(&mut cache, &format!("live{i}"), QueryType::A, 3600);
         }
-        insert_numbered(&mut cache, 100);
-        assert_eq!(cache.len(), 71);
+        for i in 0..200 {
+            insert_with_ttl(&mut cache, &format!("new{i}"), QueryType::A, 3600);
+        }
+        assert_eq!(cache.len(), 1000);
+        assert!(
+            cache.list().len() > 680,
+            "{} of 700 left",
+            cache.list().len()
+        );
+    }
+
+    #[test]
+    fn a_full_cache_keeps_the_other_types_of_a_name() {
+        let mut cache = DnsCache::new(2, 1, 3600);
+        insert_with_ttl(&mut cache, "name", QueryType::AAAA, 3600);
+        insert_with_ttl(&mut cache, "name", QueryType::A, 10);
+        insert_with_ttl(&mut cache, "new", QueryType::A, 10);
+        assert_eq!((cache.len(), cache.list().len()), (2, 2));
+        assert!(cache.lookup("name", QueryType::AAAA).is_some());
     }
 
     #[test]
     fn a_cache_of_size_zero_takes_inserts() {
         let mut cache = DnsCache::new(0, 1, 3600);
-        (0..3).for_each(|i| insert_numbered(&mut cache, i));
-        assert_eq!(cache.len(), 1);
+        insert_with_ttl(&mut cache, "a", QueryType::A, 10);
+        insert_with_ttl(&mut cache, "b", QueryType::A, 10);
+        assert_eq!((cache.len(), cache.list().len()), (1, 1));
     }
 
     #[test]
