@@ -107,7 +107,7 @@ pub struct ServerConfig {
     /// `from` (default) disables the feature; non-empty puts the TCP
     /// listener in PROXY-required mode.
     #[serde(default)]
-    pub proxy_protocol: ProxyProtocolConfig,
+    pub proxy_protocol: ServerProxyProtocolConfig,
     /// CIDR allowlist applied at every DNS surface. Empty =
     /// `acl::DEFAULT_ALLOW_FROM`. Loopback is always allowed.
     #[serde(default)]
@@ -150,7 +150,7 @@ impl Default for ServerConfig {
             api_bind_addr: default_api_bind_addr(),
             data_dir: None,
             filter_aaaa: false,
-            proxy_protocol: ProxyProtocolConfig::default(),
+            proxy_protocol: ServerProxyProtocolConfig::default(),
             allow_from: Vec::new(),
             max_concurrent_resolutions: DEFAULT_MAX_CONCURRENT_RESOLUTIONS,
             api_token: None,
@@ -734,6 +734,51 @@ impl Default for ProxyProtocolConfig {
             from: Vec::new(),
             header_timeout_ms: default_pp_header_timeout_ms(),
         }
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct ServerProxyProtocolConfig {
+    #[serde(default)]
+    pub from: Vec<String>,
+    #[serde(default = "default_pp_header_timeout_ms")]
+    pub header_timeout_ms: u64,
+    #[serde(default)]
+    pub exceptions: Vec<SocketAddr>,
+}
+
+impl ServerConfig {
+    pub fn listeners(&self) -> Result<Vec<(String, ProxyProtocolConfig)>> {
+        let pp = &self.proxy_protocol;
+        let bound = crate::health::parse_listeners(&self.bind_addr);
+        if let Some(e) = pp.exceptions.iter().find(|e| !bound.contains(e)) {
+            return Err(format!(
+                "[server.proxy_protocol] exceptions: {e} is not in [server] bind_addr"
+            )
+            .into());
+        }
+        let wildcard = |addr: &SocketAddr| addr.ip().to_canonical().is_unspecified();
+        for plain in &pp.exceptions {
+            if let Some(other) = bound.iter().find(|other| {
+                other.port() == plain.port()
+                    && !pp.exceptions.contains(other)
+                    && (wildcard(other) || wildcard(plain))
+            }) {
+                return Err(format!(
+                    "[server.proxy_protocol] exceptions: {plain} and {other} overlap, use different ports"
+                )
+                .into());
+            }
+        }
+        let listener = |bind: &String| {
+            let plain = bind.parse().is_ok_and(|addr| pp.exceptions.contains(&addr));
+            let listener_pp = ProxyProtocolConfig {
+                from: if plain { Vec::new() } else { pp.from.clone() },
+                header_timeout_ms: pp.header_timeout_ms,
+            };
+            (bind.clone(), listener_pp)
+        };
+        Ok(self.bind_addr.iter().map(listener).collect())
     }
 }
 
@@ -1393,6 +1438,52 @@ key_path = "/etc/numa/proxy/key.pem"
     fn filter_aaaa_parses_from_server_section() {
         let config: Config = toml::from_str("[server]\nfilter_aaaa = true").unwrap();
         assert!(config.server.filter_aaaa);
+    }
+
+    fn listeners_that_need_a_header(exceptions: &str) -> Result<Vec<bool>> {
+        need_a_header(r#"["10.0.0.1:53", "10.0.0.1:538", "[::1]:53"]"#, exceptions)
+    }
+
+    fn need_a_header(bind_addr: &str, exceptions: &str) -> Result<Vec<bool>> {
+        let config: Config = toml::from_str(&format!(
+            "[server]\nbind_addr = {bind_addr}\n\
+             [server.proxy_protocol]\nfrom = [\"10.0.0.9/32\"]\nexceptions = {exceptions}"
+        ))?;
+        let listeners = config.server.listeners()?;
+        Ok(listeners.iter().map(|l| !l.1.from.is_empty()).collect())
+    }
+
+    #[test]
+    fn proxy_protocol_exceptions_keep_only_the_listed_listeners_plain() {
+        let headers = listeners_that_need_a_header(r#"["10.0.0.1:53", "[0:0::1]:53"]"#);
+        assert_eq!(headers.unwrap(), [false, true, false]);
+    }
+
+    /// The kernel can hand a connection for one of these to the other.
+    #[test]
+    fn proxy_protocol_exceptions_refuse_an_overlapping_wildcard() {
+        for (plain, other) in [
+            ("[::]:53", "0.0.0.0:53"),
+            ("0.0.0.0:53", "10.0.0.1:53"),
+            ("10.0.0.1:53", "[::]:53"),
+            ("[::ffff:0.0.0.0]:53", "[::]:53"),
+        ] {
+            let bound = format!("[{plain:?}, {other:?}]");
+            let err = need_a_header(&bound, &format!("[{plain:?}]")).unwrap_err();
+            assert!(err.to_string().contains(other), "{err}");
+            assert_eq!(need_a_header(&bound, &bound).unwrap(), [false, false]);
+        }
+        let other_port = r#"["0.0.0.0:53", "0.0.0.0:538"]"#;
+        let headers = need_a_header(other_port, r#"["0.0.0.0:53"]"#);
+        assert_eq!(headers.unwrap(), [false, true]);
+    }
+
+    #[test]
+    fn proxy_protocol_exceptions_must_name_a_bound_listener() {
+        for wrong in ["10.0.0.1", "10.0.0.1:5353"] {
+            let err = listeners_that_need_a_header(&format!("[{wrong:?}]")).unwrap_err();
+            assert!(err.to_string().contains(wrong), "{err}");
+        }
     }
 
     #[test]

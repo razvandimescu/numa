@@ -50,6 +50,7 @@ api_port = 5380
 # [server.proxy_protocol]
 # from = ["127.0.0.1/32"]  # trusted front-ends
 # header_timeout_ms = 5000 # kill stalled-header connections (TCP)
+# exceptions = ["192.168.1.2:53"]  # bind_addr entries that stay plain DNS
 
 # ── Upstream ───────────────────────────────────────────────────────
 # Where numa sends the queries it can't answer itself. Uncomment one

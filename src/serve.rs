@@ -183,6 +183,7 @@ pub async fn run(load: ConfigLoad) -> crate::Result<()> {
     )
     .map_err(|e| format!("invalid [server] rebind config: {e}"))?;
 
+    let listeners = config.server.listeners()?;
     let sockets = bind_udp_listeners(&config.server.bind_addr).await?;
 
     let ctx = Arc::new(ServerCtx {
@@ -267,14 +268,10 @@ pub async fn run(load: ConfigLoad) -> crate::Result<()> {
 
     // UDP DNS listener — shares `[server.proxy_protocol]` with TCP, which
     // already logged any parse error. Silently disable on Err.
-    let udp_pp = crate::pp2::PpConfig::from_config(&config.server.proxy_protocol)
-        .ok()
-        .flatten();
-
     let mut handles = Vec::with_capacity(sockets.len());
-    for socket in sockets {
+    for (socket, (_, pp)) in sockets.into_iter().zip(listeners) {
         let ctx = Arc::clone(&ctx);
-        let pp = udp_pp.clone();
+        let pp = crate::pp2::PpConfig::from_config(&pp).ok().flatten();
         handles.push(tokio::spawn(async move {
             udp_serve_loop(&ctx, socket, pp.as_ref()).await
         }));
@@ -479,10 +476,8 @@ fn spawn_background_services(
         });
     }
 
-    for tcp_bind in &config.server.bind_addr {
+    for (tcp_bind, tcp_pp) in config.server.listeners()? {
         let tcp_ctx = Arc::clone(ctx);
-        let tcp_bind = tcp_bind.clone();
-        let tcp_pp = config.server.proxy_protocol.clone();
         tokio::spawn(async move {
             crate::tcp::start_tcp(tcp_ctx, &tcp_bind, &tcp_pp).await;
         });
