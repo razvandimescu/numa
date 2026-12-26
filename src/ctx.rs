@@ -1903,8 +1903,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let mut domains = std::collections::HashSet::new();
-        domains.insert("ads.tracker.test".to_string());
+        let domains = crate::blocklist::parse_blocklist("ads.tracker.test");
         ctx.blocklist.write().unwrap().swap_domains(domains);
         let ctx = Arc::new(ctx);
 
@@ -2622,8 +2621,7 @@ mod tests {
         let upstream_addr = crate::testutil::mock_upstream(upstream_resp).await;
 
         let mut ctx = crate::testutil::test_ctx().await;
-        let mut domains = std::collections::HashSet::new();
-        domains.insert("ads.example.com".to_string());
+        let domains = crate::blocklist::parse_blocklist("ads.example.com");
         ctx.blocklist.write().unwrap().swap_domains(domains);
         ctx.client_policy = ctx_with_policy(&["192.168.1.50"], &[], &["ads.example.com"]);
         ctx.forwarding_rules = vec![ForwardingRule::new(
@@ -2651,8 +2649,7 @@ mod tests {
         // local stub resolver — loopback is always passthrough. Global
         // blocklist still applies.
         let mut ctx = crate::testutil::test_ctx().await;
-        let mut domains = std::collections::HashSet::new();
-        domains.insert("ads.tracker.test".to_string());
+        let domains = crate::blocklist::parse_blocklist("ads.tracker.test");
         ctx.blocklist.write().unwrap().swap_domains(domains);
         ctx.client_policy = ctx_with_policy(&["127.0.0.0/8"], &["unrelated.test"], &[]);
         let ctx = Arc::new(ctx);
@@ -2671,7 +2668,7 @@ mod tests {
         ctx.blocklist
             .write()
             .unwrap()
-            .swap_domains(["ads.example.com".to_string()].into());
+            .swap_domains(crate::blocklist::parse_blocklist("ads.example.com"));
         ctx.blocking_exclude = crate::acl::CidrMatcher::from_entries(
             &["192.168.1.0/24".to_string(), "127.0.0.1".to_string()],
             &[],
@@ -2779,8 +2776,7 @@ mod tests {
     #[tokio::test]
     async fn pipeline_blocklist_sinkhole() {
         let ctx = crate::testutil::test_ctx().await;
-        let mut domains = std::collections::HashSet::new();
-        domains.insert("ads.tracker.test".to_string());
+        let domains = crate::blocklist::parse_blocklist("ads.tracker.test");
         ctx.blocklist.write().unwrap().swap_domains(domains);
         let ctx = Arc::new(ctx);
 
@@ -2816,8 +2812,7 @@ mod tests {
     #[tokio::test]
     async fn pipeline_blocklist_nodata_for_non_address_qtype() {
         let ctx = crate::testutil::test_ctx().await;
-        let mut domains = std::collections::HashSet::new();
-        domains.insert("ads.tracker.test".to_string());
+        let domains = crate::blocklist::parse_blocklist("ads.tracker.test");
         ctx.blocklist.write().unwrap().swap_domains(domains);
         let ctx = Arc::new(ctx);
 
@@ -3731,7 +3726,7 @@ mod tests {
         ctx.blocklist
             .write()
             .unwrap()
-            .swap_domains(HashSet::from(["ads.test".to_string()]));
+            .swap_domains(crate::blocklist::parse_blocklist("ads.test"));
         ctx.filter_aaaa = true;
         let ctx = Arc::new(ctx);
 

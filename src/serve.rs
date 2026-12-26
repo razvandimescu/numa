@@ -4,7 +4,6 @@
 //! Windows service dispatcher (`windows_service` module) can drive the
 //! same startup/serve loop.
 
-use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -12,8 +11,8 @@ use std::time::Duration;
 use log::{error, info, warn};
 
 use crate::blocklist::{
-    download_blocklists, parse_blocklist_counted, source_defect, BlocklistStore, SourceKind,
-    SourceResult,
+    download_blocklists, parse_blocklist_counted, source_defect, BlocklistStore, DomainSet,
+    SourceKind, SourceResult,
 };
 use crate::blocklist_cache::BlocklistCache;
 use crate::bootstrap_resolver::BootstrapResolver;
@@ -882,7 +881,7 @@ async fn network_watch_loop(ctx: Arc<ServerCtx>) {
 }
 
 /// Extends the larger set with the smaller, so the bigger table is never rehashed.
-fn merge_into(acc: &mut HashSet<String>, mut set: HashSet<String>) {
+fn merge_into(acc: &mut DomainSet, mut set: DomainSet) {
     if acc.len() < set.len() {
         std::mem::swap(acc, &mut set);
     }
@@ -894,7 +893,7 @@ fn live_domains(
     fetched: &Result<String, String>,
     cache: &BlocklistCache,
     kind: SourceKind,
-) -> Result<HashSet<String>, String> {
+) -> Result<DomainSet, String> {
     let text = fetched.as_ref().map_err(Clone::clone)?;
     let parsed = parse_blocklist_counted(text, kind);
     if let Some(why) = source_defect(source, &parsed) {
@@ -939,7 +938,7 @@ async fn load_blocklists(ctx: &Arc<ServerCtx>, block: &[String], allow: &[String
 
 /// What the sources of one kind parsed to on this refresh.
 struct ParsedSources {
-    domains: HashSet<String>,
+    domains: DomainSet,
     outcomes: Vec<(String, SourceResult)>,
     failed: usize,
     stale: usize,
@@ -961,7 +960,7 @@ fn parse_sources(
     kind: SourceKind,
 ) -> ParsedSources {
     let mut parsed = ParsedSources {
-        domains: HashSet::new(),
+        domains: DomainSet::default(),
         outcomes: Vec::with_capacity(sources.len()),
         failed: 0,
         stale: 0,
@@ -1129,6 +1128,7 @@ async fn bind_api(addr: SocketAddr, retry: Duration) -> tokio::net::TcpListener 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blocklist::{hash_name, parse_blocklist};
 
     #[test]
     fn warm_names_take_the_form_of_names_in_queries() {
@@ -1171,22 +1171,24 @@ mod tests {
 
     #[test]
     fn merge_into_keeps_the_larger_table_in_either_order() {
-        let small: HashSet<String> = ["a.com", "shared.com"].map(String::from).into();
-        let large_ptr = |s: &HashSet<String>| s.get("d0.com").unwrap() as *const String;
+        let small = parse_blocklist("a.com\nshared.com");
+        let large_ptr = |s: &DomainSet| s.get(&hash_name("d0.com")).unwrap() as *const u64;
 
         for large_first in [false, true] {
-            let large: HashSet<String> = (0..1_000).map(|i| format!("d{i}.com")).collect();
+            let large: DomainSet = (0..1_000)
+                .map(|i| hash_name(&format!("d{i}.com")))
+                .collect();
             let kept = large_ptr(&large);
             let (first, second) = if large_first {
                 (large, small.clone())
             } else {
                 (small.clone(), large)
             };
-            let mut acc = HashSet::new();
+            let mut acc = DomainSet::default();
             merge_into(&mut acc, first);
             merge_into(&mut acc, second);
             assert_eq!(acc.len(), 1_002);
-            assert!(acc.contains("a.com") && acc.contains("d999.com"));
+            assert!(acc.contains(&hash_name("a.com")) && acc.contains(&hash_name("d999.com")));
             assert_eq!(large_ptr(&acc), kept, "large set was rehashed, not kept");
         }
     }
@@ -1236,7 +1238,7 @@ mod tests {
         ctx.blocklist
             .write()
             .unwrap()
-            .swap_domains(domains.iter().map(|d| d.to_string()).collect());
+            .swap_domains(parse_blocklist(&domains.join("\n")));
         Arc::new(ctx)
     }
 
@@ -1357,7 +1359,7 @@ mod tests {
         ctx.blocklist
             .write()
             .unwrap()
-            .swap_allow_domains(["go.example.com".to_string()].into());
+            .swap_allow_domains(parse_blocklist("go.example.com"));
         let (block, allow) = (temp_path("block_ok"), temp_path("allow_gone"));
         apply_downloads(
             &ctx,

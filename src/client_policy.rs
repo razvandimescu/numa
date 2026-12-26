@@ -62,15 +62,12 @@ impl ClientPolicySet {
                     "{ctx}: must specify at least one valid domain in `block`/`allow`, or set `filter_aaaa`"
                 ));
             }
-            let mut allow = crate::domain_list::PersistedDomainList::unpersisted();
-            for a in &allows {
-                allow.insert_from_config(a);
-            }
             let mut store = BlocklistStore::new(
-                allow,
+                crate::domain_list::PersistedDomainList::unpersisted(),
                 crate::domain_list::PersistedDomainList::unpersisted(),
             );
             store.swap_domains(blocks);
+            store.swap_allow_domains(allows);
             rules.push(ClientPolicy {
                 nets: CidrMatcher::from_entries(&cfg.from, &cfg.exclude, &format!("{ctx}.from"))?,
                 store,
