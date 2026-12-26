@@ -52,6 +52,7 @@ pub async fn test_ctx() -> ServerCtx {
         proxy_tld: "numa".to_string(),
         proxy_tld_suffix: ".numa".to_string(),
         proxy_authoritative: true,
+        trusted_proxies: Default::default(),
         lan_enabled: false,
         config_path: "/tmp/test-numa.toml".to_string(),
         config_found: false,
@@ -73,7 +74,7 @@ pub async fn test_ctx() -> ServerCtx {
         mobile_enabled: false,
         mobile_port: 8765,
         filter_aaaa: false,
-        allow_from: crate::acl::AllowFromAcl::default(),
+        allow_from: crate::acl::AllowFromAcl::from_entries(&[]).unwrap(),
         client_policy: crate::client_policy::ClientPolicySet::default(),
         blocking_exclude: crate::acl::CidrMatcher::default(),
         rebind: std::sync::RwLock::new(
@@ -102,6 +103,20 @@ pub fn cname_record(domain: &str, host: &str, ttl: u32) -> DnsRecord {
         domain: domain.to_string(),
         host: host.to_string(),
         ttl,
+    }
+}
+
+pub fn soa_record(zone: &str) -> DnsRecord {
+    DnsRecord::SOA {
+        domain: zone.into(),
+        mname: format!("ns.{zone}"),
+        rname: format!("hostmaster.{zone}"),
+        serial: 1,
+        refresh: 7200,
+        retry: 3600,
+        expire: 1209600,
+        minimum: 3600,
+        ttl: 3600,
     }
 }
 
@@ -149,6 +164,29 @@ pub fn to_wire(pkt: &DnsPacket) -> Vec<u8> {
 /// answer does not fit) and patching the query ID. Returns the socket address.
 pub async fn mock_upstream(response: DnsPacket) -> SocketAddr {
     spawn_stub(to_wire(&response), true, None).await
+}
+
+pub async fn rcode_server(rcode: ResultCode) -> SocketAddr {
+    mock_upstream(DnsPacket::response_from(&DnsPacket::new(), rcode)).await
+}
+
+/// The address that the recursive resolver routes back to this mock.
+pub fn mock_ip(server: SocketAddr) -> Ipv4Addr {
+    let [hi, lo] = server.port().to_be_bytes();
+    Ipv4Addr::new(198, 18, hi, lo)
+}
+
+pub fn referral(zone: &str, ns: &[(&str, Option<Ipv4Addr>)]) -> DnsPacket {
+    let mut resp = noerror_response(vec![]);
+    for &(host, glue) in ns {
+        resp.authorities.push(DnsRecord::NS {
+            domain: zone.into(),
+            host: host.into(),
+            ttl: 300,
+        });
+        resp.resources.extend(glue.map(|a| a_record(host, a, 300)));
+    }
+    resp
 }
 
 /// Like `mock_upstream` but sends raw wire bytes verbatim — for intentionally

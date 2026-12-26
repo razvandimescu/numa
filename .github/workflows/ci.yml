@@ -135,11 +135,11 @@ jobs:
         run: cargo build --release
         env:
           NUMA_BUILD_VERSION: 0.0.1
-      - name: bind 127.0.0.1 if the runner's resolver holds 127.0.0.100:53
+      - name: bypass the runner's resolver if it holds 127.0.0.100:53
         run: |
           if ss -Hlnu 'src 127.0.0.100 and sport = :53' | grep .; then
             sudo mkdir -p /var/lib/numa
-            printf '[server]\nbind_addr = "127.0.0.1:53"\n' | sudo tee /var/lib/numa/numa.toml
+            printf '[server]\nbind_addr = "127.0.0.1:53"\n[upstream]\naddress = "8.8.8.8"\n' | sudo tee /var/lib/numa/numa.toml
           fi
       - name: install / verify / re-install / update / uninstall
         run: |

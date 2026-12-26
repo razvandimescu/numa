@@ -54,7 +54,7 @@ tar -xf numa-windows-x86_64.zip
 
 </details>
 
-`numa install` registers a system service, makes Numa your system DNS, serves `.numa` names on local ports 80 and 443 and adds a local CA to the system trust store. Open http://numa.numa to check it. Other devices on your network can also query Numa; set `[server] allow_from` to limit who can. `sudo numa uninstall` restores your previous DNS. Upgrades, login, removing every trace and running Numa as your only resolver: [system DNS guide](recipes/system-dns.md).
+`numa install` registers a system service, makes Numa your system DNS, serves `.numa` names on local ports 80 and 443 and adds a local CA to the system trust store. Open http://numa.numa to check it. Devices on your private network or tailnet can also query Numa; set `[server] allow_from` to change who can. `sudo numa uninstall` restores your previous DNS. Upgrades, login, removing every trace and running Numa as your only resolver: [system DNS guide](recipes/system-dns.md).
 
 ## Local services
 

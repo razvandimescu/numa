@@ -108,7 +108,8 @@ pub struct ServerConfig {
     /// listener in PROXY-required mode.
     #[serde(default)]
     pub proxy_protocol: ProxyProtocolConfig,
-    /// CIDR allowlist applied at every DNS surface. Empty = disabled.
+    /// CIDR allowlist applied at every DNS surface. Empty =
+    /// `acl::DEFAULT_ALLOW_FROM`. Loopback is always allowed.
     #[serde(default)]
     pub allow_from: Vec<String>,
     /// Ceiling on cache-miss resolutions running at once, shared by every
@@ -679,6 +680,8 @@ pub struct ProxyConfig {
     #[serde(default = "default_proxy_bind_addr")]
     pub bind_addr: String,
     #[serde(default)]
+    pub trusted_proxies: Vec<String>,
+    #[serde(default)]
     pub cert_path: Option<PathBuf>,
     #[serde(default)]
     pub key_path: Option<PathBuf>,
@@ -695,6 +698,7 @@ impl Default for ProxyConfig {
             tld: default_proxy_tld(),
             authoritative: default_true(),
             bind_addr: default_proxy_bind_addr(),
+            trusted_proxies: Vec::new(),
             cert_path: None,
             key_path: None,
             proxy_protocol: ProxyProtocolConfig::default(),
