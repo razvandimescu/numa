@@ -1,14 +1,39 @@
 use std::collections::HashSet;
+use std::hash::{BuildHasher, BuildHasherDefault, Hasher, RandomState};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use log::{info, warn};
 
 use crate::domain_list::PersistedDomainList;
 
+/// Random, so that nobody can pick a name whose hash is on a list.
+static HASH_KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+
+#[derive(Default)]
+pub struct AlreadyHashed(u64);
+
+impl Hasher for AlreadyHashed {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, hash: &[u8]) {
+        self.0 = u64::from_ne_bytes(hash.try_into().unwrap());
+    }
+}
+
+/// The names on a list, kept as hashes because the names take four times the memory.
+pub type DomainSet = HashSet<u64, BuildHasherDefault<AlreadyHashed>>;
+
+pub(crate) fn hash_name(domain: &str) -> u64 {
+    HASH_KEY.hash_one(domain)
+}
+
 #[derive(Debug)]
 pub struct BlocklistStore {
-    domains: HashSet<String>,
-    allow_domains: HashSet<String>, // from allowlist sources; replaced each refresh
+    domains: DomainSet,
+    allow_domains: DomainSet, // from allowlist sources; replaced each refresh
     allowlist: PersistedDomainList,
     manual: PersistedDomainList, // UI/API-blocked domains; survives list refresh
     enabled: bool,
@@ -136,8 +161,8 @@ impl BlocklistStore {
     /// the orchestrator owns that wiring.
     pub fn new(allowlist: PersistedDomainList, manual: PersistedDomainList) -> Self {
         BlocklistStore {
-            domains: HashSet::new(),
-            allow_domains: HashSet::new(),
+            domains: DomainSet::default(),
+            allow_domains: DomainSet::default(),
             allowlist,
             manual,
             enabled: true,
@@ -155,8 +180,8 @@ impl BlocklistStore {
         // Allow lookups only after a hit: most queries are not blocked. An
         // allowlist source is someone else's list, so it can't undo a manual block.
         let blocked = self.manual.find_normalized(&domain).is_some()
-            || (find_in_set(&domain, &self.domains).is_some()
-                && find_in_set(&domain, &self.allow_domains).is_none());
+            || (find_hashed(&domain, &self.domains).is_some()
+                && find_hashed(&domain, &self.allow_domains).is_none());
         blocked && self.allowlist.find_normalized(&domain).is_none()
     }
 
@@ -175,12 +200,12 @@ impl BlocklistStore {
             return BlockCheckResult::blocked(matched, "manually blocked");
         }
 
-        if let Some(matched) = find_in_set(&domain, &self.allow_domains) {
+        if let Some(matched) = find_hashed(&domain, &self.allow_domains) {
             let reason = match_reason(matched, &domain, "allowlist source");
             return BlockCheckResult::allowed(matched, reason);
         }
 
-        if let Some(matched) = find_in_set(&domain, &self.domains) {
+        if let Some(matched) = find_hashed(&domain, &self.domains) {
             return BlockCheckResult::blocked(matched, match_reason(matched, &domain, "blocklist"));
         }
 
@@ -189,12 +214,12 @@ impl BlocklistStore {
 
     /// Atomically swap in a new domain set. Build the set outside the lock,
     /// then call this to swap — keeps lock hold time sub-microsecond.
-    pub fn swap_domains(&mut self, domains: HashSet<String>) {
+    pub fn swap_domains(&mut self, domains: DomainSet) {
         self.domains = domains;
         self.last_refresh = Some(Instant::now());
     }
 
-    pub fn swap_allow_domains(&mut self, domains: HashSet<String>) {
+    pub fn swap_allow_domains(&mut self, domains: DomainSet) {
         self.allow_domains = domains;
     }
 
@@ -337,8 +362,7 @@ impl BlocklistStore {
     }
 
     pub fn heap_bytes(&self) -> usize {
-        set_heap_bytes(&self.domains)
-            + set_heap_bytes(&self.allow_domains)
+        (self.domains.capacity() + self.allow_domains.capacity()) * (std::mem::size_of::<u64>() + 1)
             + self.allowlist.heap_bytes()
             + self.manual.heap_bytes()
     }
@@ -400,13 +424,13 @@ pub fn dedup_sources(lists: &[String]) -> Vec<String> {
 }
 
 pub struct ParsedList {
-    pub domains: HashSet<String>,
+    pub domains: DomainSet,
     entry_lines: usize,
     parsed_lines: usize,
 }
 
 /// Parse a blocklist text file into a set of domains.
-pub fn parse_blocklist(text: &str) -> HashSet<String> {
+pub fn parse_blocklist(text: &str) -> DomainSet {
     parse_blocklist_counted(text, SourceKind::Block).domains
 }
 
@@ -415,7 +439,7 @@ pub fn parse_blocklist(text: &str) -> HashSet<String> {
 /// could drift. Lines are judged for validity, not novelty: a dual-stack hosts
 /// file names every domain on both a `0.0.0.0` and a `::` line, and both count.
 pub(crate) fn parse_blocklist_counted(text: &str, kind: SourceKind) -> ParsedList {
-    let mut domains = HashSet::new();
+    let mut domains = DomainSet::default();
     let mut entry_lines = 0;
     let mut parsed_lines = 0;
     for line in text.lines() {
@@ -496,21 +520,23 @@ pub(crate) fn normalize(domain: &str) -> String {
 /// never `evilexample.com`. `domain` must already be normalized. Shared by the
 /// blocklist and rebind allowlist.
 pub(crate) fn find_in_set<'a>(domain: &'a str, set: &HashSet<String>) -> Option<&'a str> {
+    find_suffix(domain, set, |d| set.contains(d))
+}
+
+fn find_hashed<'a>(domain: &'a str, set: &DomainSet) -> Option<&'a str> {
+    find_suffix(domain, set, |d| set.contains(&hash_name(d)))
+}
+
+fn find_suffix<'a, T, S>(
+    domain: &'a str,
+    set: &HashSet<T, S>,
+    contains: impl Fn(&str) -> bool,
+) -> Option<&'a str> {
     // Most of these sets are empty; don't walk the labels for nothing.
     if set.is_empty() {
         return None;
     }
-    if set.contains(domain) {
-        return Some(domain);
-    }
-    let mut d = domain;
-    while let Some(dot) = d.find('.') {
-        d = &d[dot + 1..];
-        if set.contains(d) {
-            return Some(d);
-        }
-    }
-    None
+    std::iter::successors(Some(domain), |d| Some(d.split_once('.')?.1)).find(|d| contains(d))
 }
 
 pub(crate) fn set_heap_bytes(set: &HashSet<String>) -> usize {
@@ -518,12 +544,12 @@ pub(crate) fn set_heap_bytes(set: &HashSet<String>) -> usize {
     set.capacity() * per_slot_overhead + set.iter().map(|d| d.capacity()).sum::<usize>()
 }
 
-fn insert_if_valid(set: &mut HashSet<String>, raw: &str) -> bool {
+fn insert_if_valid(set: &mut DomainSet, raw: &str) -> bool {
     let d = normalize(raw);
     let valid =
         !d.is_empty() && d.contains('.') && d != "localhost" && d != "localhost.localdomain";
     if valid {
-        set.insert(d);
+        set.insert(hash_name(&d));
     }
     valid
 }
@@ -537,7 +563,7 @@ mod tests {
             PersistedDomainList::unpersisted(),
             PersistedDomainList::unpersisted(),
         );
-        store.swap_domains(domains.iter().map(|s| s.to_string()).collect());
+        store.swap_domains(parse_blocklist(&domains.join("\n")));
         for d in allowlist {
             store.add_to_allowlist(d);
         }
@@ -599,14 +625,7 @@ mod tests {
         let mut allow = PersistedDomainList::unpersisted();
         allow.insert_from_config("safe.example.com");
         let mut store = BlocklistStore::new(allow, PersistedDomainList::unpersisted());
-        store.swap_domains(
-            [
-                "safe.example.com".to_string(),
-                "ads.example.com".to_string(),
-            ]
-            .into_iter()
-            .collect(),
-        );
+        store.swap_domains(parse_blocklist("safe.example.com\nads.example.com"));
         assert!(!store.remove_from_allowlist("safe.example.com"));
         assert!(!store.is_blocked("safe.example.com"));
         // Runtime entries stay removable.
@@ -626,7 +645,7 @@ mod tests {
         // Allowlist wins over a manual block, same as over list blocks.
         assert!(!store.is_blocked("safe.example.com"));
         // List refresh replaces `domains` wholesale; manual entries survive.
-        store.swap_domains(HashSet::new());
+        store.swap_domains(DomainSet::default());
         assert!(store.is_blocked("bad.example.com"));
         assert_eq!(store.check("bad.example.com").reason, "manually blocked");
         assert!(store.remove_from_blocklist("bad.example.com"));
@@ -684,24 +703,24 @@ mod tests {
     fn parses_multi_alias_hosts_line() {
         let domains = parse_blocklist("0.0.0.0 a.com b.com c.com\n");
         assert_eq!(domains.len(), 3);
-        assert!(domains.contains("a.com"));
-        assert!(domains.contains("b.com"));
-        assert!(domains.contains("c.com"));
+        assert!(domains.contains(&hash_name("a.com")));
+        assert!(domains.contains(&hash_name("b.com")));
+        assert!(domains.contains(&hash_name("c.com")));
     }
 
     #[test]
     fn parses_hosts_inline_comment() {
         let domains = parse_blocklist("0.0.0.0 a.com b.com  # trailing note\n");
         assert_eq!(domains.len(), 2);
-        assert!(domains.contains("a.com"));
-        assert!(domains.contains("b.com"));
+        assert!(domains.contains(&hash_name("a.com")));
+        assert!(domains.contains(&hash_name("b.com")));
     }
 
     #[test]
     fn excludes_localhost_aliases_in_hosts_line() {
         let domains = parse_blocklist("127.0.0.1 localhost localhost.localdomain my.local.dev\n");
         assert_eq!(domains.len(), 1);
-        assert!(domains.contains("my.local.dev"));
+        assert!(domains.contains(&hash_name("my.local.dev")));
     }
 
     #[test]
@@ -815,12 +834,18 @@ mod tests {
             PersistedDomainList::unpersisted(),
         );
         let empty = store.heap_bytes();
-        let domains: HashSet<String> = ["example.com", "example.org", "test.net"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        store.swap_domains(domains);
+        store.swap_domains(parse_blocklist("example.com\nexample.org\ntest.net"));
         assert!(store.heap_bytes() > empty);
+    }
+
+    #[test]
+    fn a_long_name_takes_no_more_memory_than_a_short_one() {
+        let heap_bytes = |name| {
+            let mut store = empty_store();
+            store.swap_domains(parse_blocklist(name));
+            store.heap_bytes()
+        };
+        assert_eq!(heap_bytes("a.com"), heap_bytes("much-longer.example.com"));
     }
 
     fn empty_store() -> BlocklistStore {
@@ -833,7 +858,7 @@ mod tests {
     #[test]
     fn allow_source_unblocks_child_of_blocked_parent() {
         let mut store = store_with(&["example.com"], &[]);
-        store.swap_allow_domains(["go.example.com".to_string()].into());
+        store.swap_allow_domains(parse_blocklist("go.example.com"));
         assert!(!store.is_blocked("www.go.example.com"));
         assert!(store.is_blocked("ads.example.com"));
         let check = store.check("www.go.example.com");
@@ -845,7 +870,7 @@ mod tests {
     fn manual_block_beats_allow_source() {
         let mut store = empty_store();
         store.add_to_blocklist("tracker.example.com");
-        store.swap_allow_domains(["example.com".to_string()].into());
+        store.swap_allow_domains(parse_blocklist("example.com"));
         assert!(
             store.is_blocked("tracker.example.com"),
             "a list someone else keeps must not undo a local block"
@@ -860,12 +885,12 @@ mod tests {
     fn only_allow_lists_keep_adblock_exceptions() {
         let text = "@@||go.example.com^\n||ads.example.com^\n";
         let blocks = parse_blocklist_counted(text, SourceKind::Block);
-        assert_eq!(blocks.domains, HashSet::from(["ads.example.com".into()]));
+        assert_eq!(blocks.domains, parse_blocklist("ads.example.com"));
         assert_eq!(blocks.parsed_lines, 2, "a dropped exception still parsed");
         let allows = parse_blocklist_counted(text, SourceKind::Allow);
         assert_eq!(
             allows.domains,
-            HashSet::from(["go.example.com".into(), "ads.example.com".into()])
+            parse_blocklist("go.example.com\nads.example.com")
         );
     }
 
@@ -888,7 +913,7 @@ mod tests {
     #[test]
     fn allow_swap_alone_is_not_a_refresh() {
         let mut store = empty_store();
-        store.swap_allow_domains(["go.example.com".to_string()].into());
+        store.swap_allow_domains(parse_blocklist("go.example.com"));
         assert_eq!(store.stats().last_refresh_secs_ago, None);
     }
 
@@ -916,7 +941,7 @@ mod tests {
             "sources that loaded and parsed to nothing are an emptied list"
         );
 
-        store.swap_domains(["ads.example.com".to_string()].into_iter().collect());
+        store.swap_domains(parse_blocklist("ads.example.com"));
         store.record_outcomes(&[(b.to_string(), SourceResult::Failed("HTTP 404".to_string()))]);
         assert_eq!(
             store.health(),
@@ -924,7 +949,7 @@ mod tests {
             "one source down, still blocking"
         );
 
-        store.swap_domains(HashSet::new());
+        store.swap_domains(DomainSet::default());
         assert_eq!(store.health(), "failed", "nothing left to block with");
     }
 
@@ -985,7 +1010,7 @@ mod tests {
         let mut store = empty_store();
         let a = "https://a.example/l.txt";
         store.set_sources(&[a.to_string()]);
-        store.swap_domains(["ads.example.com".to_string()].into_iter().collect());
+        store.swap_domains(parse_blocklist("ads.example.com"));
         store.record_outcomes(&[(
             a.to_string(),
             SourceResult::Cached {
@@ -1007,7 +1032,7 @@ mod tests {
         let mut store = empty_store();
         let (a, b) = ("https://a.example/l.txt", "https://b.example/l.txt");
         store.set_sources(&[a.to_string(), b.to_string()]);
-        store.swap_domains(["ads.example.com".to_string()].into_iter().collect());
+        store.swap_domains(parse_blocklist("ads.example.com"));
         store.record_outcomes(&[
             (
                 a.to_string(),
@@ -1263,8 +1288,8 @@ mod retry_tests {
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].0, url);
         let domains = parse_blocklist(result[0].1.as_ref().unwrap());
-        assert!(domains.contains("a.com"));
-        assert!(domains.contains("b.com"));
+        assert!(domains.contains(&hash_name("a.com")));
+        assert!(domains.contains(&hash_name("b.com")));
     }
 
     #[tokio::test]
