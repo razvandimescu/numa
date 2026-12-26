@@ -1623,8 +1623,7 @@ mod tests {
     /// do not, so there they stay home, also when the cache is warmed or refreshed.
     #[tokio::test]
     async fn only_a_forwarder_is_asked_for_names_of_the_local_network() {
-        let _guard = crate::recursive::UDP_STATE_LOCK.lock().unwrap();
-        crate::recursive::reset_udp_state();
+        let _guard = crate::recursive::lock_udp_state();
         let mut ctx = crate::testutil::test_ctx().await;
         ctx.upstream_mode = UpstreamMode::Recursive;
         let (root, asked) = crate::testutil::counting_blackhole_upstream().await;
@@ -3088,8 +3087,7 @@ mod tests {
 
     #[tokio::test]
     async fn validation_drops_answers_off_the_cname_chain() {
-        let _guard = crate::recursive::UDP_STATE_LOCK.lock().unwrap();
-        crate::recursive::reset_udp_state();
+        let _guard = crate::recursive::lock_udp_state();
         let mut answer =
             crate::testutil::a_record_response("chain", Ipv4Addr::new(10, 0, 0, 1), 300);
         let junk = crate::testutil::a_record("junk", Ipv4Addr::new(10, 0, 0, 2), 300);
@@ -3106,8 +3104,7 @@ mod tests {
     /// The TTL of a cached name has run out and its server no longer answers.
     #[tokio::test]
     async fn a_failed_refresh_is_not_repeated_for_the_next_client() {
-        let _guard = crate::recursive::UDP_STATE_LOCK.lock().unwrap();
-        crate::recursive::reset_udp_state();
+        let _guard = crate::recursive::lock_udp_state();
         let (root, asked) = crate::testutil::counting_blackhole_upstream().await;
         let mut ctx = crate::testutil::test_ctx().await;
         ctx.upstream_mode = UpstreamMode::Recursive;
@@ -3198,8 +3195,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_recursion_is_not_answered_from_the_referral_it_followed() {
         use crate::testutil::{mock_ip, mock_upstream, rcode_server, referral};
-        let _guard = crate::recursive::UDP_STATE_LOCK.lock().unwrap();
-        crate::recursive::reset_udp_state();
+        let _guard = crate::recursive::lock_udp_state();
         let lame = mock_ip(rcode_server(ResultCode::REFUSED).await);
         let root = mock_upstream(referral("zone", &[("ns.zone", Some(lame))])).await;
         for (name, qtype) in [("zone", QueryType::NS), ("ns.zone", QueryType::A)] {
@@ -3215,8 +3211,7 @@ mod tests {
     #[tokio::test]
     async fn a_walk_through_a_zone_leaves_no_answer_for_a_client() {
         use crate::testutil::{mock_ip, mock_upstream, rcode_server, referral};
-        let _guard = crate::recursive::UDP_STATE_LOCK.lock().unwrap();
-        crate::recursive::reset_udp_state();
+        let _guard = crate::recursive::lock_udp_state();
         let good = mock_ip(rcode_server(ResultCode::NOERROR).await);
         let root = mock_upstream(referral("zone", &[("ns.zone", Some(good))])).await;
         let ctx = Arc::new(strict_recursive_ctx(root).await);
@@ -3234,8 +3229,7 @@ mod tests {
 
     #[tokio::test]
     async fn coalesced_followers_get_the_validated_answer() {
-        let _guard = crate::recursive::UDP_STATE_LOCK.lock().unwrap();
-        crate::recursive::reset_udp_state();
+        let _guard = crate::recursive::lock_udp_state();
         let authority = bogus_authority(Duration::from_millis(100)).await;
         let ctx = Arc::new(strict_recursive_ctx(authority).await);
 
@@ -3261,8 +3255,7 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_entry_lets_nodata_replace_a_removed_record() {
-        let _guard = crate::recursive::UDP_STATE_LOCK.lock().unwrap();
-        crate::recursive::reset_udp_state();
+        let _guard = crate::recursive::lock_udp_state();
         let mut nodata = DnsPacket::response_from(
             &DnsPacket::query(0, "gone", QueryType::A),
             ResultCode::NOERROR,
@@ -3305,8 +3298,7 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_entry_resolves_again_and_validates() {
-        let _guard = crate::recursive::UDP_STATE_LOCK.lock().unwrap();
-        crate::recursive::reset_udp_state();
+        let _guard = crate::recursive::lock_udp_state();
         let authority = bogus_authority(Duration::ZERO).await;
         let ctx = Arc::new(strict_recursive_ctx(authority).await);
         let earlier = crate::testutil::a_record_response("bogus", Ipv4Addr::new(10, 0, 0, 1), 300);

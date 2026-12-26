@@ -1030,7 +1030,12 @@ pub fn parse_root_hints(hints: &[String]) -> Vec<SocketAddr> {
 /// Tests that mutate the global UDP_DISABLED / UDP_FAILURES flags, or need UDP
 /// to reach a mock nameserver, must hold this lock under `cargo test` parallelism.
 #[cfg(test)]
-pub(crate) static UDP_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) fn lock_udp_state() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let guard = LOCK.lock().unwrap_or_else(|failed| failed.into_inner());
+    reset_udp_state();
+    guard
+}
 
 #[cfg(test)]
 mod tests {
@@ -1149,7 +1154,7 @@ mod tests {
 
     #[tokio::test]
     async fn tcp_retry_after_truncation_is_charged() {
-        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        let _guard = lock_udp_state();
         UDP_DISABLED.store(false, Ordering::Release);
         let mut truncated = DnsPacket::new();
         truncated.header.response = true;
@@ -1599,7 +1604,7 @@ mod tests {
     /// Verifies: when UDP is disabled, TCP-first resolves.
     #[tokio::test]
     async fn tcp_fallback_resolves_when_udp_blocked() {
-        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        let _guard = lock_udp_state();
         UDP_DISABLED.store(true, Ordering::Relaxed);
         UDP_FAILURES.store(0, Ordering::Release);
 
@@ -1639,9 +1644,10 @@ mod tests {
     }
 
     /// Spawn a UDP-only DNS server on localhost, the shape of a root server or
-    /// rbldnsd. The handler receives each query and returns a response packet.
-    async fn spawn_udp_dns_server(
-        handler: impl Fn(&DnsPacket) -> DnsPacket + Send + Sync + 'static,
+    /// rbldnsd. The handler receives each query and returns a response packet,
+    /// or `None` to stay silent.
+    async fn spawn_udp_dns_server<R: Into<Option<DnsPacket>>>(
+        handler: impl Fn(&DnsPacket) -> R + Send + Sync + 'static,
     ) -> SocketAddr {
         let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = sock.local_addr().unwrap();
@@ -1658,8 +1664,11 @@ mod tests {
                 else {
                     continue;
                 };
+                let Some(mut reply) = handler(&query).into() else {
+                    continue;
+                };
                 let mut out = BytePacketBuffer::new();
-                if handler(&query).write(&mut out).is_ok() {
+                if reply.write(&mut out).is_ok() {
                     let _ = sock.send_to(out.filled(), src).await;
                 }
             }
@@ -1669,8 +1678,7 @@ mod tests {
 
     #[tokio::test]
     async fn send_query_drops_the_servers_ad_bit() {
-        let _guard = UDP_STATE_LOCK.lock().unwrap();
-        reset_udp_state();
+        let _guard = lock_udp_state();
         let server = spawn_udp_dns_server(|query| {
             let mut resp = DnsPacket::response_from(query, ResultCode::NOERROR);
             resp.header.authed_data = true;
@@ -1713,8 +1721,7 @@ mod tests {
     /// A public alias of a name that only the local network knows.
     #[tokio::test]
     async fn a_cname_to_a_local_name_ends_the_walk() {
-        let _guard = UDP_STATE_LOCK.lock().unwrap();
-        reset_udp_state();
+        let _guard = lock_udp_state();
         let alias = noerror_response(vec![cname_record("alias", "nas.home.arpa", 300)]);
         let root = mock_upstream(alias).await;
         let cache = RwLock::new(DnsCache::new(100, 60, 86400));
@@ -1726,8 +1733,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_failing_or_slow_nameserver_hands_the_query_to_the_next_one() {
-        let _guard = UDP_STATE_LOCK.lock().unwrap();
-        reset_udp_state();
+        let _guard = lock_udp_state();
         let good = spawn_udp_dns_server(|q| {
             tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(20)));
             DnsPacket::response_from(q, NOERROR)
@@ -1764,11 +1770,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_zone_whose_servers_all_time_out_gets_one_slower_retry() {
-        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        let _guard = lock_udp_state();
         let answers = rcode_server(NXDOMAIN).await;
-        let slow = spawn_udp_dns_server(|q| {
-            tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(500)));
-            DnsPacket::response_from(q, NXDOMAIN)
+        let asked = AtomicUsize::new(0);
+        let slow = spawn_udp_dns_server(move |q| {
+            let is_retry = asked.fetch_add(1, Ordering::Relaxed) % 2 == 1;
+            is_retry.then(|| {
+                tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(500)));
+                DnsPacket::response_from(q, NXDOMAIN)
+            })
         })
         .await;
         let (silent, also_silent) = (blackhole_upstream(), blackhole_upstream());
@@ -1814,8 +1824,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_retry_asks_one_pair_at_once_and_keeps_tcp_first() {
-        let _guard = UDP_STATE_LOCK.lock().unwrap();
-        reset_udp_state();
+        let _guard = lock_udp_state();
         UDP_DISABLED.store(true, Ordering::Release);
         let listeners: Vec<_> = (0..3)
             .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
@@ -1838,8 +1847,7 @@ mod tests {
     /// The root also serves `arpa`, so it puts that NS set in the answer.
     #[tokio::test]
     async fn ns_names_are_resolved_one_by_one_until_a_server_answers() {
-        let _guard = UDP_STATE_LOCK.lock().unwrap();
-        reset_udp_state();
+        let _guard = lock_udp_state();
         let lame = mock_ip(rcode_server(REFUSED).await);
         let good = mock_ip(rcode_server(NOERROR).await);
         let ok = Some(NOERROR);
@@ -1861,8 +1869,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_cached_ns_set_leads_only_to_servers_that_can_answer_for_the_zone() {
-        let _guard = UDP_STATE_LOCK.lock().unwrap();
-        reset_udp_state();
+        let _guard = lock_udp_state();
         let lame = mock_ip(rcode_server(REFUSED).await);
         let good = mock_ip(rcode_server(NOERROR).await);
         let out_of_zone = referral("victim", &[("c.zone", Some(good))]);
@@ -1908,8 +1915,7 @@ mod tests {
     /// servers in each other, so without glue the names lead round in circles.
     #[tokio::test]
     async fn a_referral_that_lacks_glue_is_the_second_choice() {
-        let _guard = UDP_STATE_LOCK.lock().unwrap();
-        reset_udp_state();
+        let _guard = lock_udp_state();
         let good = Some(mock_ip(rcode_server(NOERROR).await));
         let lame = Some(mock_ip(rcode_server(REFUSED).await));
         let internal = Some(Ipv4Addr::LOCALHOST);
@@ -1955,8 +1961,7 @@ mod tests {
     /// SOA, here from a server of both `zone` and `sub.zone`.
     #[tokio::test]
     async fn a_reply_with_an_soa_is_no_referral() {
-        let _guard = UDP_STATE_LOCK.lock().unwrap();
-        reset_udp_state();
+        let _guard = lock_udp_state();
         let lame = Some(mock_ip(rcode_server(REFUSED).await));
         let mut nodata = referral("sub.zone", &[("ns.sub.zone", lame)]);
         nodata.authorities.push(soa_record("sub.zone"));
@@ -1970,8 +1975,7 @@ mod tests {
     /// A server that failed for its own name can still serve this zone.
     #[tokio::test]
     async fn a_cached_address_makes_up_for_missing_glue() {
-        let _guard = UDP_STATE_LOCK.lock().unwrap();
-        reset_udp_state();
+        let _guard = lock_udp_state();
         let good = mock_ip(rcode_server(NOERROR).await);
         for glue in [None, Some(Ipv4Addr::LOCALHOST)] {
             let reply = referral("zone", &[("ns.zone", glue)]);
@@ -1992,8 +1996,7 @@ mod tests {
     /// as a hoster does once the zone is deleted.
     #[tokio::test]
     async fn a_nameserver_name_that_failed_is_asked_for_once() {
-        let _guard = UDP_STATE_LOCK.lock().unwrap();
-        reset_udp_state();
+        let _guard = lock_udp_state();
         let lame = mock_ip(rcode_server(REFUSED).await);
         let root = mock_upstream_by_qname(vec![
             (
@@ -2027,8 +2030,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_nxdomain_for_the_tld_answers_for_the_name_below_it() {
-        let _guard = UDP_STATE_LOCK.lock().unwrap();
-        reset_udp_state();
+        let _guard = lock_udp_state();
         for (rcode, want) in [(NXDOMAIN, Some(NXDOMAIN)), (NOERROR, None)] {
             let root = rcode_server(rcode).await;
             let cache = RwLock::new(DnsCache::new(100, 60, 86400));
@@ -2090,8 +2092,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_recursive_walks_past_the_cache_and_leaves_it_alone() {
-        let _guard = UDP_STATE_LOCK.lock().unwrap();
-        reset_udp_state();
+        let _guard = lock_udp_state();
         let a_record = |addr| DnsRecord::A {
             domain: "fresh".into(),
             addr,
@@ -2139,8 +2140,7 @@ mod tests {
     // CNAME: chasing on would trade the answer for the target's error.
     #[tokio::test]
     async fn rrsig_query_at_an_alias_is_not_chased() {
-        let _guard = UDP_STATE_LOCK.lock().unwrap();
-        reset_udp_state();
+        let _guard = lock_udp_state();
         let server = spawn_udp_dns_server(|query| {
             if query.questions.first().map(|q| q.name.as_str()) != Some("alias") {
                 return DnsPacket::response_from(query, ResultCode::SERVFAIL);
@@ -2181,8 +2181,7 @@ mod tests {
     // target.
     #[tokio::test]
     async fn cname_chase_leaves_the_target_out_of_the_cache() {
-        let _guard = UDP_STATE_LOCK.lock().unwrap();
-        reset_udp_state();
+        let _guard = lock_udp_state();
         let server = spawn_udp_dns_server(|query| {
             let mut resp = DnsPacket::response_from(query, ResultCode::NOERROR);
             match query.questions.first().map(|q| q.name.as_str()) {
@@ -2238,8 +2237,7 @@ mod tests {
     /// The glue for `ns.zone` is no answer, not even at the end of an alias.
     #[tokio::test]
     async fn an_alias_of_a_nameserver_gets_the_address_from_its_zone() {
-        let _guard = UDP_STATE_LOCK.lock().unwrap();
-        reset_udp_state();
+        let _guard = lock_udp_state();
         let own = Ipv4Addr::new(192, 0, 2, 9);
         let alias = noerror_response(vec![cname_record("alias.zone", "ns.zone", 300)]);
         let auth = mock_upstream_by_qname(vec![
@@ -2267,8 +2265,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_walk_uses_the_address_a_client_got_for_a_nameserver() {
-        let _guard = UDP_STATE_LOCK.lock().unwrap();
-        reset_udp_state();
+        let _guard = lock_udp_state();
         let good = mock_ip(rcode_server(NOERROR).await);
         let cache = RwLock::new(DnsCache::new(100, 60, 86400));
         cache_ns_set("zone", &[("ns.other", None)], &cache);
@@ -2285,8 +2282,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_alias_fails_while_the_failure_of_its_target_is_cached() {
-        let _guard = UDP_STATE_LOCK.lock().unwrap();
-        reset_udp_state();
+        let _guard = lock_udp_state();
         let alias = cname_record("alias", "target", 300);
         let server = mock_upstream(noerror_response(vec![alias])).await;
         let cache = RwLock::new(DnsCache::new(100, 60, 86400));
@@ -2300,8 +2296,7 @@ mod tests {
 
     #[tokio::test]
     async fn cname_chase_takes_the_authority_of_a_denied_target_only() {
-        let _guard = UDP_STATE_LOCK.lock().unwrap();
-        reset_udp_state();
+        let _guard = lock_udp_state();
         let nsec = |owner: &str| DnsRecord::NSEC {
             domain: owner.into(),
             next_domain: format!("z.{owner}"),
@@ -2351,8 +2346,7 @@ mod tests {
     /// SERVFAIL from then on.
     #[tokio::test]
     async fn priming_over_udp_leaves_the_tcp_first_latch_off() {
-        let _guard = UDP_STATE_LOCK.lock().unwrap();
-        reset_udp_state();
+        let _guard = lock_udp_state();
 
         // A root answers NS questions with a referral: NS in the authority section.
         let root = spawn_udp_dns_server(|query| {
@@ -2419,7 +2413,7 @@ mod tests {
 
     #[tokio::test]
     async fn tcp_fallback_handles_nxdomain() {
-        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        let _guard = lock_udp_state();
         UDP_DISABLED.store(true, Ordering::Relaxed);
         UDP_FAILURES.store(0, Ordering::Release);
 
@@ -2453,7 +2447,7 @@ mod tests {
 
     #[tokio::test]
     async fn udp_auto_disable_resets() {
-        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        let _guard = lock_udp_state();
         UDP_DISABLED.store(true, Ordering::Release);
         UDP_FAILURES.store(5, Ordering::Relaxed);
 
@@ -2481,8 +2475,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_third_udp_failure_retries_over_tcp_without_switching() {
-        let _guard = UDP_STATE_LOCK.lock().unwrap();
-        reset_udp_state();
+        let _guard = lock_udp_state();
         UDP_FAILURES.store(UDP_FAIL_THRESHOLD - 1, Ordering::Release);
         let tcp_only = spawn_tcp_dns_server(LOOPBACK, |query| {
             DnsPacket::response_from(query, ResultCode::NOERROR)
@@ -2495,7 +2488,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_root_decides_whether_udp_is_blocked() {
-        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        let _guard = lock_udp_state();
         let answering =
             spawn_udp_dns_server(|query| DnsPacket::response_from(query, ResultCode::NOERROR))
                 .await;
@@ -2514,8 +2507,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_truncated_reply_during_the_root_check_cancels_the_switch_for_good() {
-        let _guard = UDP_STATE_LOCK.lock().unwrap();
-        reset_udp_state();
+        let _guard = lock_udp_state();
         UDP_FAILURES.store(UDP_FAIL_THRESHOLD, Ordering::Release);
         let truncating = spawn_udp_dns_server(|query| {
             let mut resp = DnsPacket::response_from(query, ResultCode::NOERROR);
@@ -2539,8 +2531,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_dead_ipv6_nameserver_drops_below_an_unknown_one() {
-        let _guard = UDP_STATE_LOCK.lock().unwrap();
-        reset_udp_state();
+        let _guard = lock_udp_state();
         let dead_v6 = match std::net::UdpSocket::bind("[::1]:0") {
             Ok(sock) => sock.local_addr().unwrap(),
             Err(e) => {
@@ -2565,7 +2556,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_an_ipv4_reply_clears_the_udp_failure_count() {
-        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        let _guard = lock_udp_state();
         for (bind, want) in [("127.0.0.1:0", 0), ("[::1]:0", 2)] {
             let Ok(sock) = tokio::net::UdpSocket::bind(bind).await else {
                 eprintln!("skipping: {bind} not available");
@@ -2592,7 +2583,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_ipv6_nameserver_silent_over_udp_is_asked_over_tcp() {
-        let _guard = UDP_STATE_LOCK.lock().unwrap();
+        let _guard = lock_udp_state();
         let Ok(silent_udp) = std::net::UdpSocket::bind("[::1]:0") else {
             eprintln!("skipping: IPv6 loopback not available");
             return;
