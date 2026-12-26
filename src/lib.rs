@@ -46,6 +46,8 @@ pub mod system_dns;
 pub mod tcp;
 pub mod tls;
 pub mod udp_listener;
+#[cfg(target_os = "linux")]
+pub mod update;
 pub mod wire;
 
 #[cfg(windows)]
