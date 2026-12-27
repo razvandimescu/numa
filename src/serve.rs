@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use log::{error, info, warn};
+use tokio::runtime::{Builder, Handle};
 
 use crate::blocklist::{
     download_blocklists, parse_blocklist_counted, source_defect, BlocklistStore, DomainSet,
@@ -923,20 +924,28 @@ async fn load_blocklists_purging(ctx: &Arc<ServerCtx>, block: &[String], allow: 
     let loaded = load_blocklists(ctx, block, allow).await;
     #[cfg(target_env = "musl")]
     unsafe {
-        libmimalloc_sys::mi_collect(true);
         libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, delay);
     }
     loaded
 }
 
+/// Runs off the async workers: a machine with one core has only one for all queries.
 async fn load_blocklists(ctx: &Arc<ServerCtx>, block: &[String], allow: &[String]) -> bool {
     let sources = crate::blocklist::dedup_sources(&[block, allow].concat());
-    let resolver = Arc::new(PipelineResolver(Arc::clone(ctx)));
-    let downloaded = download_blocklists(&sources, Some(resolver)).await;
+    let resolver = Arc::new(PipelineResolver(Arc::clone(ctx), Handle::current()));
     let (ctx, block, allow) = (Arc::clone(ctx), block.to_vec(), allow.to_vec());
-    tokio::task::spawn_blocking(move || apply_downloads(&ctx, &block, &allow, &downloaded))
-        .await
-        .unwrap_or(false)
+    let (done, loaded) = tokio::sync::oneshot::channel();
+    let _ = std::thread::Builder::new().spawn(move || {
+        let runtime = Builder::new_current_thread().enable_all().build();
+        let downloads = download_blocklists(&sources, Some(resolver));
+        let loaded = apply_downloads(&ctx, &block, &allow, &runtime.unwrap().block_on(downloads));
+        #[cfg(target_env = "musl")]
+        unsafe {
+            libmimalloc_sys::mi_collect(true)
+        };
+        let _ = done.send(loaded);
+    });
+    loaded.await.unwrap_or(false)
 }
 
 /// What the sources of one kind parsed to on this refresh.
@@ -1295,33 +1304,28 @@ mod tests {
         assert_eq!(ctx.blocklist.read().unwrap().domains_loaded(), 2);
     }
 
-    /// A machine with one core has one async worker, so a list applied on it
-    /// stops every query.
-    #[tokio::test]
-    async fn queries_run_while_a_list_is_applied() {
-        let ctx = ctx_blocking(&[]).await;
-        let source = temp_list("applied_aside", "a.com\n");
-        let (locked, wait_locked) = std::sync::mpsc::channel();
-        let (query_ran, wait_query) = std::sync::mpsc::channel();
-        let reader = Arc::clone(&ctx);
-        let holder = std::thread::spawn(move || {
-            let _held = reader.blocklist.read().unwrap();
-            locked.send(()).unwrap();
-            wait_query.recv_timeout(Duration::from_secs(2)).is_ok()
+    #[test]
+    fn a_list_loads_without_the_main_runtime() {
+        use std::io::{Read, Write};
+
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let sources = [format!("http://{}/list.txt", server.local_addr().unwrap())];
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let ctx = runtime.block_on(ctx_blocking(&[]));
+        let load = load_blocklists(&ctx, &sources, &[]);
+        let _ = runtime.block_on(async { tokio::time::timeout(Duration::ZERO, load).await });
+        drop(runtime);
+
+        std::thread::spawn(move || {
+            let (mut client, _) = server.accept().unwrap();
+            let _ = client.read(&mut [0; 2048]);
+            let _ = client.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\na.com\n");
         });
-        wait_locked.recv().unwrap();
-
-        tokio::join!(
-            load_blocklists(&ctx, std::slice::from_ref(&source), &[]),
-            async {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                let _ = query_ran.send(());
-            }
-        );
-
-        let _ = std::fs::remove_file(&source);
-        assert!(holder.join().unwrap(), "the list held up the async worker");
-        assert!(ctx.blocklist.read().unwrap().is_blocked("a.com"));
+        let loaded = (0..500).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            ctx.blocklist.read().unwrap().is_blocked("a.com")
+        });
+        assert!(loaded, "the load needs the main runtime");
     }
 
     /// List hosts resolve through the configured upstream, not plain DNS to the
