@@ -12,8 +12,8 @@ use log::{error, info, warn};
 use tokio::runtime::{Builder, Handle};
 
 use crate::blocklist::{
-    download_blocklists, parse_blocklist_counted, source_defect, BlocklistStore, DomainSet,
-    SourceKind, SourceResult,
+    download_blocklists, parse_blocklist_counted, BlocklistStore, DomainSet, Fetched, SourceKind,
+    SourceResult,
 };
 use crate::blocklist_cache::BlocklistCache;
 use crate::bootstrap_resolver::BootstrapResolver;
@@ -889,23 +889,6 @@ fn merge_into(acc: &mut DomainSet, mut set: DomainSet) {
     acc.extend(set);
 }
 
-fn live_domains(
-    source: &str,
-    fetched: &Result<String, String>,
-    cache: &BlocklistCache,
-    kind: SourceKind,
-) -> Result<DomainSet, String> {
-    let text = fetched.as_ref().map_err(Clone::clone)?;
-    let parsed = parse_blocklist_counted(text, kind);
-    if let Some(why) = source_defect(source, &parsed) {
-        error!("list source failed: {source} — {why}");
-        return Err("not a domain list".to_string());
-    }
-    info!("list: {} domains from {source}", parsed.domains.len());
-    cache.store(source, text);
-    Ok(parsed.domains)
-}
-
 // Index in the v2 and v3 headers of the pinned libmimalloc-sys 0.1.49, which does not export it.
 #[cfg(target_env = "musl")]
 const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
@@ -931,14 +914,15 @@ async fn load_blocklists_purging(ctx: &Arc<ServerCtx>, block: &[String], allow: 
 
 /// Runs off the async workers: a machine with one core has only one for all queries.
 async fn load_blocklists(ctx: &Arc<ServerCtx>, block: &[String], allow: &[String]) -> bool {
-    let sources = crate::blocklist::dedup_sources(&[block, allow].concat());
     let resolver = Arc::new(PipelineResolver(Arc::clone(ctx), Handle::current()));
     let (ctx, block, allow) = (Arc::clone(ctx), block.to_vec(), allow.to_vec());
     let (done, loaded) = tokio::sync::oneshot::channel();
     let _ = std::thread::Builder::new().spawn(move || {
         let runtime = Builder::new_current_thread().enable_all().build();
-        let downloads = download_blocklists(&sources, Some(resolver));
-        let loaded = apply_downloads(&ctx, &block, &allow, &runtime.unwrap().block_on(downloads));
+        let cache = BlocklistCache::new(&ctx.data_dir);
+        let downloads = download_blocklists(&block, &allow, &cache, Some(resolver));
+        let mut downloaded = runtime.unwrap().block_on(downloads);
+        let loaded = apply_downloads(&ctx, &block, &allow, &mut downloaded);
         #[cfg(target_env = "musl")]
         unsafe {
             libmimalloc_sys::mi_collect(true)
@@ -967,7 +951,7 @@ impl ParsedSources {
 
 fn parse_sources(
     sources: &[String],
-    downloaded: &[(String, Result<String, String>)],
+    downloaded: &mut [(String, Fetched)],
     cache: &BlocklistCache,
     kind: SourceKind,
 ) -> ParsedSources {
@@ -977,10 +961,12 @@ fn parse_sources(
         failed: 0,
         stale: 0,
     };
-    for (source, fetched) in downloaded.iter().filter(|(s, _)| sources.contains(s)) {
-        let result = match live_domains(source, fetched, cache, kind) {
-            Ok(domains) => {
-                merge_into(&mut parsed.domains, domains);
+    for (source, fetched) in downloaded.iter_mut().filter(|(s, _)| sources.contains(s)) {
+        let result = match fetched {
+            Ok(parses) => {
+                for (_, list) in parses.iter_mut().filter(|(k, _)| *k == kind) {
+                    merge_into(&mut parsed.domains, std::mem::take(&mut list.domains));
+                }
                 SourceResult::Loaded
             }
             // A stale list still blocks; nothing at all does not. The cached copy
@@ -991,13 +977,13 @@ fn parse_sources(
                     let domains = parse_blocklist_counted(&cached.text, kind).domains;
                     merge_into(&mut parsed.domains, domains);
                     SourceResult::Cached {
-                        error,
+                        error: error.clone(),
                         fetched_unix: cached.fetched_unix,
                     }
                 }
                 None => {
                     parsed.failed += 1;
-                    SourceResult::Failed(error)
+                    SourceResult::Failed(error.clone())
                 }
             },
         };
@@ -1012,7 +998,7 @@ fn apply_downloads(
     ctx: &ServerCtx,
     block: &[String],
     allow: &[String],
-    downloaded: &[(String, Result<String, String>)],
+    downloaded: &mut [(String, Fetched)],
 ) -> bool {
     // Parse outside the lock to avoid blocking DNS queries during parse (~100ms)
     let cache = BlocklistCache::new(&ctx.data_dir);
@@ -1362,11 +1348,49 @@ mod tests {
         );
     }
 
-    fn fetched(source: &str, body: &str) -> (String, Result<String, String>) {
-        (source.to_string(), Ok(body.to_string()))
+    #[tokio::test]
+    async fn only_a_domain_list_replaces_the_copy_on_disk() {
+        for (body, copy) in [
+            ("a.com\r\nb.com", "a.com\r\nb.com"),
+            ("<html>\n<p>sorry\n</html>\n", "old.com\n"),
+        ] {
+            let mut ctx = crate::testutil::test_ctx().await;
+            ctx.data_dir = std::path::PathBuf::from(temp_path("copy_dir"));
+            let (cache, ctx) = (BlocklistCache::new(&ctx.data_dir), Arc::new(ctx));
+            let list = axum::Router::new().fallback(move || async move { body });
+            let source = format!("http://{}/", crate::testutil::serve(list).await);
+            cache.store(&source, "old.com\n");
+
+            load_blocklists(&ctx, std::slice::from_ref(&source), &[]).await;
+
+            assert_eq!(cache.load(&source).unwrap().text, copy);
+            let blocked = |name| ctx.blocklist.read().unwrap().is_blocked(name);
+            assert_eq!(blocked("b.com"), body == copy);
+            assert_eq!(blocked("old.com"), body != copy);
+            let _ = std::fs::remove_dir_all(&ctx.data_dir);
+        }
     }
 
-    fn unfetched(source: &str) -> (String, Result<String, String>) {
+    #[tokio::test]
+    async fn a_source_of_both_kinds_unblocks_only_as_an_allow_list() {
+        let ctx = ctx_blocking(&[]).await;
+        let source = [temp_list("both", "example.com\n@@||go.example.com^\n")];
+        load_blocklists(&ctx, &source, &source).await;
+        let _ = std::fs::remove_file(&source[0]);
+        let store = ctx.blocklist.read().unwrap();
+        assert_eq!(
+            (store.domains_loaded(), store.allow_domains_loaded()),
+            (1, 2)
+        );
+    }
+
+    fn fetched(source: &str, body: &str) -> (String, Fetched) {
+        let parses = [SourceKind::Block, SourceKind::Allow]
+            .map(|kind| (kind, parse_blocklist_counted(body, kind)));
+        (source.to_string(), Ok(parses.into()))
+    }
+
+    fn unfetched(source: &str) -> (String, Fetched) {
         (source.to_string(), Err("unreadable".to_string()))
     }
 
@@ -1378,7 +1402,7 @@ mod tests {
             &ctx,
             std::slice::from_ref(&block),
             std::slice::from_ref(&allow),
-            &[
+            &mut [
                 fetched(&block, "example.com\n"),
                 fetched(&allow, "go.example.com\n@@||other.example.com^\n"),
             ],
@@ -1402,7 +1426,7 @@ mod tests {
             &ctx,
             std::slice::from_ref(&block),
             std::slice::from_ref(&allow),
-            &[fetched(&block, "example.com\n"), unfetched(&allow)],
+            &mut [fetched(&block, "example.com\n"), unfetched(&allow)],
         );
         assert!(!ctx.blocklist.read().unwrap().is_blocked("go.example.com"));
     }
@@ -1419,7 +1443,7 @@ mod tests {
             &ctx,
             std::slice::from_ref(&block),
             std::slice::from_ref(&allow),
-            &[fetched(&block, "example.com\n"), unfetched(&allow)],
+            &mut [fetched(&block, "example.com\n"), unfetched(&allow)],
         );
         assert!(!ctx.blocklist.read().unwrap().is_blocked("go.example.com"));
         assert!(BlocklistCache::new(&ctx.data_dir).load(&allow).is_some());
@@ -1436,7 +1460,7 @@ mod tests {
             &ctx,
             std::slice::from_ref(&block),
             std::slice::from_ref(&allow),
-            &[fetched(&block, "example.com\n"), unfetched(&allow)],
+            &mut [fetched(&block, "example.com\n"), unfetched(&allow)],
         );
         assert!(loaded, "blocking is healthy, so wait a full cycle");
     }
