@@ -1,12 +1,15 @@
+{
+    # Logging clients defeats the point of an oblivious relay. Caddy also logs
+    # failed requests, with the client address inside the error text, where no
+    # filter reaches it. Aggregate counters are at /health on the relay itself.
+    log default {
+        exclude http.log http.handlers
+    }
+}
+
 odoh-relay.example.com {
     # Unknown and trailing-slash paths reach the relay too, so its 404 can
     # name the endpoint. Caddy's own 404 has an empty body, a dead end for
     # anyone debugging a client config (issue #365).
     reverse_proxy numa-relay:8443
-
-    # Per-request access logs defeat the point of an oblivious relay.
-    # Aggregate counters are exposed at /health on the relay itself.
-    log {
-        output discard
-    }
 }

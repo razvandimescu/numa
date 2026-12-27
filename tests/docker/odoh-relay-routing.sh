@@ -11,6 +11,9 @@
 # Hermetic: the forward leg points at a host that cannot resolve, so a 502
 # proves the request reached the relay without needing a live ODoH target.
 #
+# The last check stops the relay: Caddy must not log the client of a request
+# that fails.
+#
 # Usage:
 #   tests/docker/odoh-relay-routing.sh
 #   NUMA_BIN=./target/release/numa tests/docker/odoh-relay-routing.sh
@@ -97,9 +100,21 @@ check POST "/nope"             404 "numa ODoH relay: POST /relay"
 check POST "/relay"            400 "targethost"
 check GET  "/health"           200 "forwarded_ok"
 
-if [ "$FAILED" -eq 0 ]; then
-    echo "${GREEN}✓${RESET} every path is answered by the relay, with a body that names the cause"
+echo "── logging ─────────────────────────────────────────────────────────"
+kill "$RELAY_PID"
+wait "$RELAY_PID" 2>/dev/null || true
+RELAY_PID=""
+check POST "/relay${FORWARD}"  502 ""
+if docker logs "$CONTAINER" 2>&1 | grep -q '"remote_ip"'; then
+    printf '  %s✗%s Caddy logged the address of a client\n' "$RED" "$RESET"
+    FAILED=1
 else
-    echo "${RED}✗${RESET} routing regressions above"
+    printf '  %s✓%s a failed request leaves no client address in the Caddy log\n' "$GREEN" "$RESET"
+fi
+
+if [ "$FAILED" -eq 0 ]; then
+    echo "${GREEN}✓${RESET} every path is answered by the relay and no client is logged"
+else
+    echo "${RED}✗${RESET} regressions above"
 fi
 exit "$FAILED"
