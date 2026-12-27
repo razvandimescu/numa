@@ -1382,10 +1382,10 @@ function renderOverrides(entries) {
   el.innerHTML = entries.map(e => `
     <div class="override-item">
       <div class="override-item-header">
-        <span class="override-domain" style="cursor:pointer" onclick="editOverride('${e.domain}','${e.target}',${e.ttl || 60},${e.remaining_secs || 300})" title="${t('overrides.edit_title')}">${e.domain}</span>
-        <button class="btn-delete" onclick="deleteOverride('${e.domain}')" title="${t('overrides.remove_title')}">&times;</button>
+        <span class="override-domain" style="cursor:pointer" data-domain="${h(e.domain)}" data-target="${h(e.target)}" data-ttl="${e.ttl || 60}" data-duration="${e.remaining_secs || 300}" onclick="editOverride(this.dataset)" title="${t('overrides.edit_title')}">${h(e.domain)}</span>
+        <button class="btn-delete" data-domain="${h(e.domain)}" onclick="deleteOverride(this.dataset.domain)" title="${t('overrides.remove_title')}">&times;</button>
       </div>
-      <div class="override-target">${e.record_type} &rarr; ${e.target}</div>
+      <div class="override-target">${e.record_type} &rarr; ${h(e.target)}</div>
       <div class="override-ttl">${e.remaining_secs != null ? formatRemaining(e.remaining_secs) : t('overrides.permanent')}</div>
     </div>
   `).join('');
@@ -1428,7 +1428,7 @@ async function deleteOverride(domain) {
   } catch (err) { /* next refresh will update */ }
 }
 
-function editOverride(domain, target, ttl, duration) {
+function editOverride({ domain, target, ttl, duration }) {
   document.getElementById('ovDomain').value = domain;
   document.getElementById('ovTarget').value = target;
   document.getElementById('ovTTL').value = ttl;
@@ -1873,7 +1873,7 @@ function renderServices(entries) {
         `<span style="display:inline-block;min-width:60px;">${h(r.path)}</span> ` +
         `&rarr; :${parseInt(r.port)||0}` +
         (r.strip ? ` <span style="opacity:0.6;">(strip)</span>` : '') +
-        (e.name === 'numa' ? '' : ` <button class="btn-delete" onclick="deleteRoute('${h(e.name)}','${h(r.path)}')" title="${t('services.remove_route_title')}" style="font-size:0.65rem;padding:0 0.25rem;min-width:auto;opacity:0.5;">&times;</button>`) +
+        (e.name === 'numa' ? '' : ` <button class="btn-delete" data-name="${h(e.name)}" data-path="${h(r.path)}" onclick="deleteRoute(this.dataset.name, this.dataset.path)" title="${t('services.remove_route_title')}" style="font-size:0.65rem;padding:0 0.25rem;min-width:auto;opacity:0.5;">&times;</button>`) +
       `</div>`
     ).join('');
     const deletable = e.source !== 'config' && e.name !== 'numa';
@@ -1885,9 +1885,9 @@ function renderServices(entries) {
         <div class="service-name"><a href="${h(e.url)}" target="_blank">${name}.${h(proxyTld)}</a>${lanBadge}</div>
         <div class="service-port">${h(e.target_host || 'localhost')}:${parseInt(e.target_port)||0} &rarr; ${t('services.proxied')}</div>
         ${routeLines}
-        ${e.name === 'numa' ? '' : `<div style="margin-top:0.3rem;"><button onclick="toggleRouteForm('${name}')" style="font-size:0.7rem;padding:0.1rem 0.4rem;background:var(--emerald);color:var(--bg);border:none;border-radius:4px;cursor:pointer;">${t('services.add_route')}</button><div id="routeForm-${name}" style="display:none;margin-top:0.3rem;"><div style="display:flex;gap:0.3rem;align-items:center;"><input type="text" id="routePath-${name}" placeholder="${t('services.route_path_ph')}" style="flex:2;padding:0.25rem 0.4rem;font-size:0.75rem;"><input type="number" id="routePort-${name}" value="${parseInt(e.target_port)||0}" min="1" max="65535" style="flex:1;padding:0.25rem 0.4rem;font-size:0.75rem;"><label style="font-size:0.7rem;color:var(--text-dim);display:flex;align-items:center;gap:0.2rem;"><input type="checkbox" id="routeStrip-${name}">${t('services.strip')}</label><button onclick="addRoute('${name}')" style="font-size:0.7rem;padding:0.2rem 0.5rem;background:var(--emerald);color:var(--bg);border:none;border-radius:4px;cursor:pointer;">${t('services.route_add')}</button></div><div class="override-error" id="routeError-${name}" style="display:none;font-size:0.7rem;"></div></div></div>`}
+        ${e.name === 'numa' ? '' : `<div style="margin-top:0.3rem;"><button data-name="${name}" onclick="toggleRouteForm(this.dataset.name)" style="font-size:0.7rem;padding:0.1rem 0.4rem;background:var(--emerald);color:var(--bg);border:none;border-radius:4px;cursor:pointer;">${t('services.add_route')}</button><div id="routeForm-${name}" style="display:none;margin-top:0.3rem;"><div style="display:flex;gap:0.3rem;align-items:center;"><input type="text" id="routePath-${name}" placeholder="${t('services.route_path_ph')}" style="flex:2;padding:0.25rem 0.4rem;font-size:0.75rem;"><input type="number" id="routePort-${name}" value="${parseInt(e.target_port)||0}" min="1" max="65535" style="flex:1;padding:0.25rem 0.4rem;font-size:0.75rem;"><label style="font-size:0.7rem;color:var(--text-dim);display:flex;align-items:center;gap:0.2rem;"><input type="checkbox" id="routeStrip-${name}">${t('services.strip')}</label><button data-name="${name}" onclick="addRoute(this.dataset.name)" style="font-size:0.7rem;padding:0.2rem 0.5rem;background:var(--emerald);color:var(--bg);border:none;border-radius:4px;cursor:pointer;">${t('services.route_add')}</button></div><div class="override-error" id="routeError-${name}" style="display:none;font-size:0.7rem;"></div></div></div>`}
       </div>
-      ${deletable ? `<button class="btn-delete" onclick="deleteService('${name}')" title="${t('services.remove_title')}">&times;</button>` : ''}
+      ${deletable ? `<button class="btn-delete" data-name="${name}" onclick="deleteService(this.dataset.name)" title="${t('services.remove_title')}">&times;</button>` : ''}
     </div>
   `}).join('');
 }

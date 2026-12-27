@@ -1514,6 +1514,22 @@ mod tests {
         assert!(String::from_utf8_lossy(&body).contains("Numa"));
     }
 
+    #[test]
+    fn dashboard_rows_pass_values_as_data() {
+        let mut raw: Vec<&str> = DASHBOARD_HTML
+            .split("onclick=\"")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .filter(|handler| handler.contains("${"))
+            .collect();
+        raw.extend(
+            ["${e.domain}", "${e.target}"]
+                .into_iter()
+                .filter(|value| DASHBOARD_HTML.contains(value)),
+        );
+        assert!(raw.is_empty(), "{raw:#?}");
+    }
+
     #[tokio::test]
     async fn serves_english_locale_and_404s_unknown() {
         let app = router(test_ctx().await);
