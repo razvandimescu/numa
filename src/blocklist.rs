@@ -1,11 +1,17 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, BuildHasherDefault, Hasher, RandomState};
+use std::io::Write;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use log::{info, warn};
+use futures::io::{AllowStdIo, AsyncBufRead, AsyncBufReadExt};
+use futures::TryStreamExt;
+use http_body_util::{BodyDataStream, Limited};
+use log::{error, info, warn};
 
+use crate::blocklist_cache::BlocklistCache;
 use crate::domain_list::PersistedDomainList;
+use crate::persist::AtomicFile;
 
 /// Random, so that nobody can pick a name whose hash is on a list.
 static HASH_KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
@@ -490,6 +496,7 @@ pub fn dedup_sources(lists: &[String]) -> Vec<String> {
         .collect()
 }
 
+#[derive(Default)]
 pub struct ParsedList {
     pub domains: DomainSet,
     entry_lines: usize,
@@ -501,29 +508,32 @@ pub fn parse_blocklist(text: &str) -> DomainSet {
     parse_blocklist_counted(text, SourceKind::Block).domains
 }
 
+pub(crate) fn parse_blocklist_counted(text: &str, kind: SourceKind) -> ParsedList {
+    let mut list = ParsedList::default();
+    parse_into(&mut list, text, kind);
+    list
+}
+
 /// One walk that also counts how many entry lines yielded a domain, so
 /// `source_defect` never re-derives that from a second pass with a filter that
 /// could drift. Lines are judged for validity, not novelty: a dual-stack hosts
 /// file names every domain on both a `0.0.0.0` and a `::` line, and both count.
-pub(crate) fn parse_blocklist_counted(text: &str, kind: SourceKind) -> ParsedList {
-    let mut domains = DomainSet::default();
-    let mut entry_lines = 0;
-    let mut parsed_lines = 0;
+fn parse_into(list: &mut ParsedList, text: &str, kind: SourceKind) {
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
             continue;
         }
-        entry_lines += 1;
+        list.entry_lines += 1;
 
         if line.starts_with("0.0.0.0") || line.starts_with("127.0.0.1") || line.starts_with("::") {
             // BSD hosts(5): an IP followed by N aliases; '#' starts an inline comment.
             let payload = line.split('#').next().unwrap_or(line);
             let mut any = false;
             for alias in payload.split_whitespace().skip(1) {
-                any |= insert_if_valid(&mut domains, alias);
+                any |= insert_if_valid(&mut list.domains, alias);
             }
-            parsed_lines += usize::from(any);
+            list.parsed_lines += usize::from(any);
             continue;
         }
 
@@ -535,7 +545,7 @@ pub(crate) fn parse_blocklist_counted(text: &str, kind: SourceKind) -> ParsedLis
         // block list drops it and an allow list keeps it like any other entry.
         let rule = match line.strip_prefix("@@") {
             Some(_) if kind == SourceKind::Block => {
-                parsed_lines += 1;
+                list.parsed_lines += 1;
                 continue;
             }
             Some(rule) => rule,
@@ -543,15 +553,10 @@ pub(crate) fn parse_blocklist_counted(text: &str, kind: SourceKind) -> ParsedLis
         };
         let d = rule.trim_start_matches("||");
         let d = d.split('$').next().unwrap_or(d); // strip adblock $options
-        parsed_lines += usize::from(insert_if_valid(
-            &mut domains,
+        list.parsed_lines += usize::from(insert_if_valid(
+            &mut list.domains,
             d.trim_end_matches(['^', '|']),
         ));
-    }
-    ParsedList {
-        domains,
-        entry_lines,
-        parsed_lines,
     }
 }
 
@@ -1207,54 +1212,95 @@ mod tests {
 /// The largest public list found in December 2026 is 26 MB.
 const MAX_LIST_BYTES: usize = 64 * 1024 * 1024;
 
+/// Covers the parsing too, which takes a slow core about 15 s per million domains.
+const LIST_TIMEOUT: Duration = Duration::from_secs(300);
+
 const RETRY_DELAYS_SECS: &[u64] = &[2, 10, 30];
 
-pub async fn download_blocklists(
-    lists: &[String],
+/// One parse of a source for each kind it is listed as, or why it has none.
+pub(crate) type Fetched = Result<Vec<(SourceKind, ParsedList)>, String>;
+
+/// Parses each source while it arrives, because its text is many times larger
+/// than the domains on it.
+pub(crate) async fn download_blocklists(
+    block: &[String],
+    allow: &[String],
+    cache: &BlocklistCache,
     resolver: Option<std::sync::Arc<crate::ctx::PipelineResolver>>,
-) -> Vec<(String, Result<String, String>)> {
+) -> Vec<(String, Fetched)> {
     let mut builder = crate::forward::numa_tls_builder()
-        .timeout(Duration::from_secs(30))
+        .read_timeout(Duration::from_secs(30))
+        .timeout(LIST_TIMEOUT)
         .gzip(true);
     if let Some(r) = resolver {
         builder = builder.dns_resolver(r);
     }
     let client = builder.build().unwrap_or_default();
 
-    let fetches = lists.iter().map(|source| {
+    let sources = dedup_sources(&[block, allow].concat());
+    let fetches = sources.iter().map(|source| {
         let client = &client;
         async move {
-            let text = if let Some(path) = local_path(source) {
-                match tokio::fs::read_to_string(&path).await {
-                    Ok(t) => {
-                        info!("loaded local list: {} ({} bytes)", source, t.len());
-                        Ok(t)
-                    }
-                    Err(e) => {
-                        warn!(
-                            "list {} unreadable: {} — skipping",
-                            source,
-                            crate::format_error_chain(&e)
-                        );
-                        Err("unreadable".to_string())
-                    }
-                }
-            } else {
-                match fetch_with_retry(client, source).await {
-                    Ok(t) => {
-                        info!("downloaded list: {} ({} bytes)", source, t.len());
-                        Ok(t)
-                    }
-                    Err(e) => Err(e),
-                }
+            let kinds: Vec<_> = [(SourceKind::Block, block), (SourceKind::Allow, allow)]
+                .into_iter()
+                .filter_map(|(kind, listed)| listed.contains(source).then_some(kind))
+                .collect();
+            let fetched = match local_path(source) {
+                Some(path) => read_local(source, &path, &kinds).await,
+                None => fetch_with_retry(client, source, &kinds, cache, RETRY_DELAYS_SECS).await,
             };
-            (source.clone(), text)
+            (source.clone(), fetched)
         }
     });
-    futures::future::join_all(fetches)
-        .await
-        .into_iter()
-        .collect()
+    futures::future::join_all(fetches).await
+}
+
+async fn read_list(
+    source: &str,
+    text: impl AsyncBufRead,
+    kinds: &[SourceKind],
+    mut copy: Option<std::io::Result<AtomicFile>>,
+) -> std::io::Result<Fetched> {
+    let mut text = std::pin::pin!(text);
+    let mut parses: Vec<_> = kinds.iter().map(|k| (*k, ParsedList::default())).collect();
+    let mut line = Vec::new();
+    while text.read_until(b'\n', &mut line).await? > 0 {
+        let entry = String::from_utf8_lossy(&line);
+        for (kind, list) in &mut parses {
+            parse_into(list, &entry, *kind);
+        }
+        if let Some(Ok(open)) = &mut copy {
+            if let Err(e) = open.file.write_all(entry.as_bytes()) {
+                copy = Some(Err(e));
+            }
+        }
+        line.clear();
+    }
+    for (_, parsed) in &parses {
+        if let Some(why) = source_defect(source, parsed) {
+            error!("list source failed: {source} — {why}");
+            return Ok(Err("not a domain list".to_string()));
+        }
+        info!("list: {} domains from {source}", parsed.domains.len());
+    }
+    if let Some(Err(e)) = copy.map(|copy| copy.and_then(AtomicFile::commit)) {
+        warn!("no copy of {source}: {e}");
+    }
+    Ok(Ok(parses))
+}
+
+async fn read_local(source: &str, path: &std::path::Path, kinds: &[SourceKind]) -> Fetched {
+    let read = match std::fs::File::open(path) {
+        Ok(file) => {
+            let text = AllowStdIo::new(std::io::BufReader::new(file));
+            read_list(source, text, kinds, None).await
+        }
+        Err(e) => Err(e),
+    };
+    read.unwrap_or_else(|e| {
+        warn!("list {source} unreadable: {e} — skipping");
+        Err("unreadable".to_string())
+    })
 }
 
 /// The rule `lists` uses, shared with `allowlist`, which holds domains too.
@@ -1272,20 +1318,18 @@ fn local_path(source: &str) -> Option<std::path::PathBuf> {
     None
 }
 
-async fn fetch_with_retry(client: &reqwest::Client, url: &str) -> Result<String, String> {
-    fetch_with_retry_delays(client, url, RETRY_DELAYS_SECS).await
-}
-
-async fn fetch_with_retry_delays(
+async fn fetch_with_retry(
     client: &reqwest::Client,
     url: &str,
+    kinds: &[SourceKind],
+    cache: &BlocklistCache,
     delays: &[u64],
-) -> Result<String, String> {
+) -> Fetched {
     let total = delays.len() + 1;
     let mut last = "fetch failed".to_string();
     for attempt in 1..=total {
-        match fetch_once(client, url).await {
-            Ok(text) => return Ok(text),
+        match fetch_once(client, url, kinds, cache).await {
+            Ok(fetched) => return fetched,
             Err(e) if attempt < total => {
                 let delay = delays[attempt - 1];
                 warn!(
@@ -1332,7 +1376,12 @@ impl FetchError {
     }
 }
 
-async fn fetch_once(client: &reqwest::Client, url: &str) -> Result<String, FetchError> {
+async fn fetch_once(
+    client: &reqwest::Client,
+    url: &str,
+    kinds: &[SourceKind],
+    cache: &BlocklistCache,
+) -> Result<Fetched, FetchError> {
     let resp = client
         .get(url)
         .send()
@@ -1340,16 +1389,18 @@ async fn fetch_once(client: &reqwest::Client, url: &str) -> Result<String, Fetch
         .map_err(FetchError::new)?
         .error_for_status()
         .map_err(FetchError::new)?;
-    let body = crate::forward::read_capped(resp, MAX_LIST_BYTES)
-        .await
-        .map_err(|e| match e.downcast::<reqwest::Error>() {
-            Ok(e) => FetchError::new(*e),
-            Err(_) => FetchError {
-                short: "too large".to_string(),
-                detail: format!("larger than {MAX_LIST_BYTES} bytes"),
-            },
-        })?;
-    Ok(String::from_utf8_lossy(&body).into_owned())
+    let body = Limited::new(reqwest::Body::from(resp), MAX_LIST_BYTES);
+    let text = BodyDataStream::new(body)
+        .map_err(std::io::Error::other)
+        .into_async_read();
+    let read = read_list(url, text, kinds, Some(cache.create(url))).await;
+    read.map_err(|e| match e.downcast::<reqwest::Error>() {
+        Ok(e) => FetchError::new(e),
+        Err(_) => FetchError {
+            short: "too large".to_string(),
+            detail: format!("larger than {MAX_LIST_BYTES} bytes"),
+        },
+    })
 }
 
 #[cfg(test)]
@@ -1393,6 +1444,29 @@ mod retry_tests {
         addr
     }
 
+    fn cache_that_refuses_copies() -> BlocklistCache {
+        BlocklistCache::new(std::path::Path::new("Cargo.toml"))
+    }
+
+    async fn fetch(addr: SocketAddr, delays: &[u64]) -> Result<DomainSet, String> {
+        let (client, cache) = (
+            crate::forward::default_client(),
+            cache_that_refuses_copies(),
+        );
+        let (url, kinds) = (format!("http://{addr}/"), [SourceKind::Block]);
+        let fetched = fetch_with_retry(&client, &url, &kinds, &cache, delays).await;
+        fetched.map(|mut parses| parses.remove(0).1.domains)
+    }
+
+    async fn download(source: &str) -> Result<DomainSet, String> {
+        let cache = cache_that_refuses_copies();
+        let mut result = download_blocklists(&[source.to_string()], &[], &cache, None).await;
+        assert_eq!(result.len(), 1);
+        let (listed, fetched) = result.remove(0);
+        assert_eq!(listed, source);
+        fetched.map(|mut parses| parses.remove(0).1.domains)
+    }
+
     fn zero_delays() -> Vec<u64> {
         vec![0; RETRY_DELAYS_SECS.len()]
     }
@@ -1402,10 +1476,8 @@ mod retry_tests {
         let body = "ads.example.com\ntracker.example.net\n";
         let delays = zero_delays();
         let addr = flaky_http_server(delays.len(), "200 OK", body).await;
-        let client = crate::forward::default_client();
-        let url = format!("http://{addr}/");
-        let result = fetch_with_retry_delays(&client, &url, &delays).await;
-        assert_eq!(result.as_deref(), Ok(body));
+        let result = fetch(addr, &delays).await;
+        assert_eq!(result.unwrap().len(), 2);
     }
 
     fn unique_temp_path(prefix: &str) -> std::path::PathBuf {
@@ -1424,12 +1496,9 @@ mod retry_tests {
             .unwrap();
 
         let url = format!("file://{}", path.display());
-        let result = download_blocklists(std::slice::from_ref(&url), None).await;
+        let domains = download(&url).await.unwrap();
         let _ = tokio::fs::remove_file(&path).await;
 
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].0, url);
-        let domains = parse_blocklist(result[0].1.as_ref().unwrap());
         assert!(domains.find("a.com").is_some());
         assert!(domains.find("b.com").is_some());
     }
@@ -1439,13 +1508,10 @@ mod retry_tests {
         let path = unique_temp_path("numa_blocklist_bare");
         tokio::fs::write(&path, "ads.example.com\n").await.unwrap();
 
-        let source = path.display().to_string();
-        let result = download_blocklists(std::slice::from_ref(&source), None).await;
+        let domains = download(&path.display().to_string()).await.unwrap();
         let _ = tokio::fs::remove_file(&path).await;
 
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].0, source);
-        assert!(result[0].1.as_ref().unwrap().contains("ads.example.com"));
+        assert!(domains.find("ads.example.com").is_some());
     }
 
     /// A missing file is reported as a failed source, not dropped: dropping it
@@ -1457,20 +1523,28 @@ mod retry_tests {
             "file:///does/not/exist/{}",
             path.file_name().unwrap().to_string_lossy()
         );
-        let result = download_blocklists(std::slice::from_ref(&url), None).await;
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].0, url);
-        assert_eq!(result[0].1.as_ref().unwrap_err(), "unreadable");
+        assert_eq!(download(&url).await.unwrap_err(), "unreadable");
+    }
+
+    #[tokio::test]
+    async fn a_disk_that_fails_halfway_does_not_cost_the_list() {
+        let dir = unique_temp_path("numa_broken_copy");
+        let mut copy = AtomicFile::create(&dir.join("list.txt")).unwrap();
+        let read_only = std::fs::File::open("Cargo.toml").unwrap();
+        copy.file = std::io::BufWriter::with_capacity(0, read_only);
+
+        let text = b"a.com\nb.com\n".as_slice();
+        let read = read_list("list", text, &[SourceKind::Block], Some(Ok(copy))).await;
+
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(read.unwrap().unwrap()[0].1.domains.len(), 2);
     }
 
     #[tokio::test]
     async fn retry_gives_up_when_all_attempts_fail() {
         let delays = zero_delays();
         let addr = flaky_http_server(delays.len() + 2, "200 OK", "unreachable").await;
-        let client = crate::forward::default_client();
-        let url = format!("http://{addr}/");
-        let result = fetch_with_retry_delays(&client, &url, &delays).await;
-        assert!(result.is_err());
+        assert!(fetch(addr, &delays).await.is_err());
     }
 
     /// The issue #336 outage: jsDelivr answered 403 with a plain-text error
@@ -1483,11 +1557,8 @@ mod retry_tests {
             "Package size exceeded the configured limit of 150 MB.",
         )
         .await;
-        let client = crate::forward::default_client();
-        let url = format!("http://{addr}/");
-        let result = fetch_with_retry_delays(&client, &url, &[0]).await;
         assert_eq!(
-            result.unwrap_err(),
+            fetch(addr, &[0]).await.unwrap_err(),
             "HTTP 403",
             "403 body must not be taken as a blocklist"
         );
@@ -1502,11 +1573,12 @@ mod retry_tests {
             let body = move || async move { crate::testutil::body_then_stall(len) };
             let addr = crate::testutil::serve(axum::Router::new().fallback(body)).await;
             let client = crate::forward::numa_tls_builder()
-                .timeout(Duration::from_millis(timeout_ms))
+                .read_timeout(Duration::from_millis(timeout_ms))
                 .build()
                 .unwrap();
-            let error = fetch_once(&client, &format!("http://{addr}/")).await.err();
-            assert_eq!(error.unwrap().short, short);
+            let cache = cache_that_refuses_copies();
+            let read = fetch_once(&client, &format!("http://{addr}/"), &[], &cache).await;
+            assert_eq!(read.err().unwrap().short, short);
         }
     }
 
@@ -1516,16 +1588,10 @@ mod retry_tests {
     #[tokio::test]
     #[ignore = "network"]
     async fn shipped_default_blocklist_still_loads() {
-        let lists = crate::config::default_blocklists();
-        let downloaded = download_blocklists(&lists, None).await;
-        assert_eq!(downloaded.len(), lists.len());
-        for (source, result) in &downloaded {
-            // Every source now comes back whether it loaded or not, so the
-            // count above proves nothing on its own — this is the real check.
-            let text = result
-                .as_ref()
+        for source in &crate::config::default_blocklists() {
+            let domains = download(source)
+                .await
                 .unwrap_or_else(|e| panic!("default blocklist {source} failed: {e}"));
-            let domains = parse_blocklist(text);
             assert!(
                 domains.len() > 100_000,
                 "default blocklist {source} parsed only {} domains",
