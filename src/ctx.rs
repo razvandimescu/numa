@@ -704,12 +704,13 @@ async fn resolve_internal(
 
 /// For downloads that are not upstreams (blocklists): their names need no
 /// bootstrap, and plain DNS would bypass an encrypted upstream (issue #507).
-pub struct PipelineResolver(pub Arc<ServerCtx>);
+/// The handle is the runtime that owns the shared upstream connections.
+pub struct PipelineResolver(pub Arc<ServerCtx>, pub tokio::runtime::Handle);
 
 impl Resolve for PipelineResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let ctx = Arc::clone(&self.0);
-        Box::pin(async move {
+        let lookup = self.1.spawn(async move {
             let host = name.as_str();
             let (a, aaaa) = tokio::try_join!(
                 resolve_internal(&ctx, host, QueryType::A),
@@ -723,7 +724,8 @@ impl Resolve for PipelineResolver {
                 return Err(format!("no address for {host} ({rcode})").into());
             }
             Ok(Box::new(addrs.into_iter()) as Addrs)
-        })
+        });
+        Box::pin(async move { lookup.await? })
     }
 }
 
@@ -1668,6 +1670,18 @@ mod tests {
             let (_, path) = resolve_in_test(&Arc::new(ctx), name, QueryType::PTR).await;
             assert_eq!(path, want, "{}", mode.as_str());
         }
+    }
+
+    #[test]
+    fn a_list_host_lookup_runs_on_the_given_runtime() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ctx = Arc::new(runtime.block_on(crate::testutil::test_ctx()));
+        let resolver = PipelineResolver(ctx, runtime.handle().clone());
+        drop(resolver.resolve("lists.test".parse().unwrap()));
+        assert_eq!(runtime.metrics().num_alive_tasks(), 1);
     }
 
     #[tokio::test]
