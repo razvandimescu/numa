@@ -1,5 +1,5 @@
-use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasher, BuildHasherDefault, Hasher, RandomState};
+use std::collections::HashSet;
+use std::hash::{BuildHasher, RandomState};
 use std::io::Write;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -17,44 +17,66 @@ use crate::persist::AtomicFile;
 static HASH_KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 
 #[derive(Default)]
-pub struct AlreadyHashed(u64);
+pub(crate) struct Names {
+    hashes: Vec<u64>,
+    patterns: Vec<(u64, String)>,
+}
 
-impl Hasher for AlreadyHashed {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, hash: &[u8]) {
-        self.0 = u64::from_ne_bytes(hash.try_into().unwrap());
+impl Names {
+    fn push(&mut self, name: &str) {
+        self.hashes.push(hash_name(name));
+        if name.contains('*') {
+            let longest = words(name).max_by_key(|word| (!name.ends_with(word), word.len()));
+            let word = hash_name(longest.unwrap_or(""));
+            self.patterns.push((word, name.to_string()));
+        }
     }
 }
 
-/// The names on a list, kept as hashes because the names take four times the memory.
+/// The names on all lists, kept as hashes because the names take four times the memory.
+/// The hashes are sorted, because a hash table takes twice the memory. `index` holds
+/// where the hashes with the same top bits start, 8 to 16 of them on average.
 /// A name with a `*` is also kept as text, under the hash of its longest word, so
 /// that a query is compared with few of them. The top-level domain comes last.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct DomainSet {
-    pub(crate) hashes: HashSet<u64, BuildHasherDefault<AlreadyHashed>>,
-    patterns: HashMap<u64, Vec<String>, BuildHasherDefault<AlreadyHashed>>,
+    hashes: Vec<u64>,
+    index: Vec<u32>,
+    shift: u32,
+    patterns: Vec<(u64, String)>,
 }
 
 impl DomainSet {
-    fn insert(&mut self, name: &str) {
-        if self.hashes.insert(hash_name(name)) && name.contains('*') {
-            let longest = words(name).max_by_key(|word| (!name.ends_with(word), word.len()));
-            let word = hash_name(longest.unwrap_or(""));
-            self.patterns
-                .entry(word)
-                .or_default()
-                .push(name.to_string());
+    pub(crate) fn new(lists: Vec<Names>) -> Self {
+        let mut hashes = Vec::with_capacity(lists.iter().map(|list| list.hashes.len()).sum());
+        let mut patterns = Vec::new();
+        for list in lists {
+            hashes.extend(list.hashes);
+            patterns.extend(list.patterns);
+        }
+        hashes.sort_unstable();
+        hashes.dedup();
+        hashes.shrink_to_fit();
+        patterns.sort_unstable();
+        patterns.dedup();
+        patterns.shrink_to_fit();
+
+        let shift = 63 - (hashes.len() / 16).max(1).ilog2();
+        let index = (0..(u64::MAX >> shift) + 2)
+            .map(|top| hashes.partition_point(|hash| hash >> shift < top) as u32)
+            .collect();
+        DomainSet {
+            hashes,
+            index,
+            shift,
+            patterns,
         }
     }
 
-    pub(crate) fn extend(&mut self, other: Self) {
-        for name in other.patterns.values().flatten() {
-            self.insert(name);
-        }
-        self.hashes.extend(other.hashes);
+    fn contains(&self, hash: u64) -> bool {
+        let bucket = (hash >> self.shift) as usize;
+        let (start, end) = (self.index[bucket], self.index[bucket + 1]);
+        self.hashes[start as usize..end as usize].contains(&hash)
     }
 
     pub fn len(&self) -> usize {
@@ -70,7 +92,7 @@ impl DomainSet {
             return None;
         }
         name_and_parents(domain)
-            .find(|d| self.hashes.contains(&hash_name(d)))
+            .find(|d| self.contains(hash_name(d)))
             .or_else(|| self.find_pattern(domain))
     }
 
@@ -80,20 +102,22 @@ impl DomainSet {
         }
         words(domain)
             .chain([""])
-            .filter_map(|word| self.patterns.get(&hash_name(word)))
-            .flatten()
+            .flat_map(|word| {
+                let word = hash_name(word);
+                let start = self.patterns.partition_point(|(filed, _)| *filed < word);
+                let filed = self.patterns[start..].iter();
+                filed.take_while(move |(filed, _)| *filed == word)
+            })
+            .map(|(_, pattern)| pattern.as_str())
             .find(|pattern| name_and_parents(domain).any(|name| glob_matches(pattern, name)))
-            .map(String::as_str)
     }
 
     fn heap_bytes(&self) -> usize {
-        let patterns = self.patterns.values().map(|names| {
-            let text: usize = names.iter().map(String::capacity).sum();
-            names.capacity() * std::mem::size_of::<String>() + text
-        });
-        self.hashes.capacity() * (std::mem::size_of::<u64>() + 1)
-            + self.patterns.capacity() * (std::mem::size_of::<(u64, Vec<String>)>() + 1)
-            + patterns.sum::<usize>()
+        let text = self.patterns.iter().map(|(_, name)| name.capacity());
+        self.hashes.capacity() * std::mem::size_of::<u64>()
+            + self.index.capacity() * std::mem::size_of::<u32>()
+            + self.patterns.capacity() * std::mem::size_of::<(u64, String)>()
+            + text.sum::<usize>()
     }
 }
 
@@ -498,14 +522,14 @@ pub fn dedup_sources(lists: &[String]) -> Vec<String> {
 
 #[derive(Default)]
 pub struct ParsedList {
-    pub domains: DomainSet,
+    pub(crate) names: Names,
     entry_lines: usize,
     parsed_lines: usize,
 }
 
 /// Parse a blocklist text file into a set of domains.
 pub fn parse_blocklist(text: &str) -> DomainSet {
-    parse_blocklist_counted(text, SourceKind::Block).domains
+    DomainSet::new(vec![parse_blocklist_counted(text, SourceKind::Block).names])
 }
 
 pub(crate) fn parse_blocklist_counted(text: &str, kind: SourceKind) -> ParsedList {
@@ -531,7 +555,7 @@ fn parse_into(list: &mut ParsedList, text: &str, kind: SourceKind) {
             let payload = line.split('#').next().unwrap_or(line);
             let mut any = false;
             for alias in payload.split_whitespace().skip(1) {
-                any |= insert_if_valid(&mut list.domains, alias);
+                any |= push_if_valid(&mut list.names, alias);
             }
             list.parsed_lines += usize::from(any);
             continue;
@@ -553,8 +577,8 @@ fn parse_into(list: &mut ParsedList, text: &str, kind: SourceKind) {
         };
         let d = rule.trim_start_matches("||");
         let d = d.split('$').next().unwrap_or(d); // strip adblock $options
-        list.parsed_lines += usize::from(insert_if_valid(
-            &mut list.domains,
+        list.parsed_lines += usize::from(push_if_valid(
+            &mut list.names,
             d.trim_end_matches(['^', '|']),
         ));
     }
@@ -626,7 +650,7 @@ pub(crate) fn set_heap_bytes(set: &HashSet<String>) -> usize {
     set.capacity() * per_slot_overhead + set.iter().map(|d| d.capacity()).sum::<usize>()
 }
 
-fn insert_if_valid(set: &mut DomainSet, raw: &str) -> bool {
+fn push_if_valid(names: &mut Names, raw: &str) -> bool {
     let mut d = normalize(raw);
     while d.contains("**") {
         d = d.replace("**", "*");
@@ -634,7 +658,7 @@ fn insert_if_valid(set: &mut DomainSet, raw: &str) -> bool {
     let d = d.trim_start_matches("*.");
     let valid = d.contains('.') && d != "localhost.localdomain" && d.len() < 254;
     if valid {
-        set.insert(d);
+        names.push(d);
     }
     valid
 }
@@ -775,13 +799,20 @@ mod tests {
     }
 
     #[test]
-    fn dual_stack_hosts_lines_do_not_oversize_the_set() {
-        let text: String = (0..1_000)
+    fn a_name_listed_twice_is_kept_once() {
+        let hosts: String = (0..1_000)
             .map(|i| format!("0.0.0.0 d{i}.com\n:: d{i}.com\n"))
             .collect();
-        let domains = parse_blocklist(&text);
-        assert_eq!(domains.len(), 1_000);
-        assert!(domains.hashes.capacity() < 2_000);
+        let lists = [hosts.as_str(), "d7.com\nads*.com", "ads*.com\ncdn*.com"];
+        let names = lists.map(|text| parse_blocklist_counted(text, SourceKind::Block).names);
+        let domains = DomainSet::new(names.into());
+        assert_eq!(domains.len(), 1_002);
+        assert_eq!(domains.hashes.capacity(), 1_002);
+        assert!(domains.index.len() > 1_002 / 16);
+        assert_eq!(domains.patterns.len(), 2);
+        assert!((0..1_000).all(|i| domains.find(&format!("d{i}.com")).is_some()));
+        assert!((1_000..2_000).all(|i| domains.find(&format!("d{i}.com")).is_none()));
+        assert!(domains.find("cdn1.com").is_some());
     }
 
     #[test]
@@ -932,7 +963,10 @@ mod tests {
         };
         assert_eq!(heap_bytes("a.com"), heap_bytes("much-longer.example.com"));
         let kept_as_text = heap_bytes("a*.com") - heap_bytes("a.com");
-        assert!(kept_as_text >= "a*.com".len() + std::mem::size_of::<(u64, Vec<String>, String)>());
+        assert_eq!(
+            kept_as_text,
+            "a*.com".len() + std::mem::size_of::<(u64, String)>()
+        );
     }
 
     fn empty_store() -> BlocklistStore {
@@ -986,7 +1020,7 @@ mod tests {
     fn a_pattern_is_filed_under_the_top_level_domain_only_as_a_last_resort() {
         let filed_under = |pattern, word| {
             let list = parse_blocklist(pattern);
-            list.patterns.contains_key(&hash_name(word))
+            list.patterns[0].0 == hash_name(word)
         };
         assert!(filed_under("ads*.fc2.com", "fc2"));
         assert!(filed_under("ads*.com", "com"));
@@ -1032,12 +1066,12 @@ mod tests {
     fn only_allow_lists_keep_adblock_exceptions() {
         let text = "@@||go.example.com^\n||ads.example.com^\n";
         let blocks = parse_blocklist_counted(text, SourceKind::Block);
-        assert_eq!(blocks.domains, parse_blocklist("ads.example.com"));
+        assert_eq!(blocks.names.hashes, [hash_name("ads.example.com")]);
         assert_eq!(blocks.parsed_lines, 2, "a dropped exception still parsed");
         let allows = parse_blocklist_counted(text, SourceKind::Allow);
         assert_eq!(
-            allows.domains,
-            parse_blocklist("go.example.com\nads.example.com")
+            allows.names.hashes,
+            ["go.example.com", "ads.example.com"].map(hash_name)
         );
     }
 
@@ -1281,7 +1315,7 @@ async fn read_list(
             error!("list source failed: {source} — {why}");
             return Ok(Err("not a domain list".to_string()));
         }
-        info!("list: {} domains from {source}", parsed.domains.len());
+        info!("list: {} entries from {source}", parsed.names.hashes.len());
     }
     if let Some(Err(e)) = copy.map(|copy| copy.and_then(AtomicFile::commit)) {
         warn!("no copy of {source}: {e}");
@@ -1455,7 +1489,7 @@ mod retry_tests {
         );
         let (url, kinds) = (format!("http://{addr}/"), [SourceKind::Block]);
         let fetched = fetch_with_retry(&client, &url, &kinds, &cache, delays).await;
-        fetched.map(|mut parses| parses.remove(0).1.domains)
+        fetched.map(|mut parses| DomainSet::new(vec![parses.remove(0).1.names]))
     }
 
     async fn download(source: &str) -> Result<DomainSet, String> {
@@ -1464,7 +1498,7 @@ mod retry_tests {
         assert_eq!(result.len(), 1);
         let (listed, fetched) = result.remove(0);
         assert_eq!(listed, source);
-        fetched.map(|mut parses| parses.remove(0).1.domains)
+        fetched.map(|mut parses| DomainSet::new(vec![parses.remove(0).1.names]))
     }
 
     fn zero_delays() -> Vec<u64> {
@@ -1537,7 +1571,7 @@ mod retry_tests {
         let read = read_list("list", text, &[SourceKind::Block], Some(Ok(copy))).await;
 
         let _ = std::fs::remove_dir_all(dir);
-        assert_eq!(read.unwrap().unwrap()[0].1.domains.len(), 2);
+        assert_eq!(read.unwrap().unwrap()[0].1.names.hashes.len(), 2);
     }
 
     #[tokio::test]

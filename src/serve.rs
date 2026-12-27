@@ -881,14 +881,6 @@ async fn network_watch_loop(ctx: Arc<ServerCtx>) {
     }
 }
 
-/// Extends the larger set with the smaller, so the bigger table is never rehashed.
-fn merge_into(acc: &mut DomainSet, mut set: DomainSet) {
-    if acc.len() < set.len() {
-        std::mem::swap(acc, &mut set);
-    }
-    acc.extend(set);
-}
-
 // Index in the v2 and v3 headers of the pinned libmimalloc-sys 0.1.49, which does not export it.
 #[cfg(target_env = "musl")]
 const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
@@ -961,12 +953,12 @@ fn parse_sources(
         failed: 0,
         stale: 0,
     };
+    let mut names = Vec::new();
     for (source, fetched) in downloaded.iter_mut().filter(|(s, _)| sources.contains(s)) {
         let result = match fetched {
             Ok(parses) => {
-                for (_, list) in parses.iter_mut().filter(|(k, _)| *k == kind) {
-                    merge_into(&mut parsed.domains, std::mem::take(&mut list.domains));
-                }
+                let of_kind = parses.iter_mut().filter(|(k, _)| *k == kind);
+                names.extend(of_kind.map(|(_, list)| std::mem::take(&mut list.names)));
                 SourceResult::Loaded
             }
             // A stale list still blocks; nothing at all does not. The cached copy
@@ -974,8 +966,7 @@ fn parse_sources(
             Err(error) => match cache.load(source) {
                 Some(cached) => {
                     parsed.stale += 1;
-                    let domains = parse_blocklist_counted(&cached.text, kind).domains;
-                    merge_into(&mut parsed.domains, domains);
+                    names.push(parse_blocklist_counted(&cached.text, kind).names);
                     SourceResult::Cached {
                         error: error.clone(),
                         fetched_unix: cached.fetched_unix,
@@ -989,6 +980,7 @@ fn parse_sources(
         };
         parsed.outcomes.push((source.clone(), result));
     }
+    parsed.domains = DomainSet::new(names);
     parsed
 }
 
@@ -1126,7 +1118,7 @@ async fn bind_api(addr: SocketAddr, retry: Duration) -> tokio::net::TcpListener 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blocklist::{hash_name, parse_blocklist};
+    use crate::blocklist::parse_blocklist;
 
     #[test]
     fn warm_names_take_the_form_of_names_in_queries() {
@@ -1165,31 +1157,6 @@ mod tests {
             &crate::config::Config::default(),
             Recursive
         ));
-    }
-
-    #[test]
-    fn merge_into_keeps_the_larger_table_in_either_order() {
-        let small = parse_blocklist("a.com\nads*.com\ncdn*.com");
-        let names: String = (0..1_000).map(|i| format!("d{i}.com\n")).collect();
-        let large_ptr = |s: &DomainSet| s.hashes.get(&hash_name("d0.com")).unwrap() as *const u64;
-
-        for large_first in [false, true] {
-            let large = parse_blocklist(&(names.clone() + "cdn*.com"));
-            let kept = large_ptr(&large);
-            let (first, second) = if large_first {
-                (large, small.clone())
-            } else {
-                (small.clone(), large)
-            };
-            let mut acc = DomainSet::default();
-            merge_into(&mut acc, first);
-            merge_into(&mut acc, second);
-            assert_eq!(acc.len(), 1_003);
-            for name in ["a.com", "d999.com", "ads1.com", "cdn1.com"] {
-                assert!(acc.find(name).is_some(), "{name}");
-            }
-            assert_eq!(large_ptr(&acc), kept, "large set was rehashed, not kept");
-        }
     }
 
     #[tokio::test]
