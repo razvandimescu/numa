@@ -929,6 +929,7 @@ async fn load_blocklists_purging(ctx: &Arc<ServerCtx>, block: &[String], allow: 
     loaded
 }
 
+/// Runs off the async workers: a machine with one core has only one for all queries.
 async fn load_blocklists(ctx: &Arc<ServerCtx>, block: &[String], allow: &[String]) -> bool {
     let sources = crate::blocklist::dedup_sources(&[block, allow].concat());
     let resolver = Arc::new(PipelineResolver(Arc::clone(ctx), Handle::current()));
@@ -1303,8 +1304,6 @@ mod tests {
         assert_eq!(ctx.blocklist.read().unwrap().domains_loaded(), 2);
     }
 
-    /// A machine with one core has one async worker, so a load that needs it stops
-    /// every query.
     #[test]
     fn a_list_loads_without_the_main_runtime() {
         use std::io::{Read, Write};
