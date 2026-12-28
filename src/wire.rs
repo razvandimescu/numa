@@ -1385,7 +1385,7 @@ mod tests {
 
         let list = cache.list();
         assert_eq!(list.len(), 2);
-        let domains: Vec<&str> = list.iter().map(|e| e.domain.as_str()).collect();
+        let domains: Vec<&str> = list.iter().map(|e| e.domain).collect();
         assert!(domains.contains(&"example.com"));
         assert!(domains.contains(&"test.org"));
     }

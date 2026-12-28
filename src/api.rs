@@ -317,6 +317,11 @@ struct DiagnoseStep {
     detail: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct CacheParams {
+    limit: Option<usize>,
+}
+
 #[derive(Serialize)]
 struct CacheEntryResponse {
     domain: String,
@@ -669,13 +674,20 @@ async fn stats(State(ctx): State<Arc<ServerCtx>>) -> Json<StatsResponse> {
     })
 }
 
-async fn list_cache(State(ctx): State<Arc<ServerCtx>>) -> Json<Vec<CacheEntryResponse>> {
+async fn list_cache(
+    State(ctx): State<Arc<ServerCtx>>,
+    Query(params): Query<CacheParams>,
+) -> Json<Vec<CacheEntryResponse>> {
     let cache = ctx.cache.read().unwrap();
-    let entries: Vec<CacheEntryResponse> = cache
-        .list()
+    let mut live = cache.list();
+    if let Some(limit) = params.limit.filter(|limit| *limit < live.len()) {
+        live.select_nth_unstable_by_key(limit, |info| std::cmp::Reverse(info.ttl_remaining));
+        live.truncate(limit);
+    }
+    let entries = live
         .into_iter()
         .map(|info| CacheEntryResponse {
-            domain: info.domain,
+            domain: info.domain.to_string(),
             query_type: info.query_type.as_str().to_string(),
             ttl_remaining: info.ttl_remaining,
         })
@@ -1333,6 +1345,25 @@ mod tests {
         assert!(json["queries"]["total"].is_number());
         assert_eq!(json["upstreams"][0]["asked_first"], true);
         assert_eq!(json["upstreams"][0]["answers"], 0);
+    }
+
+    #[tokio::test]
+    async fn a_cache_limit_keeps_the_entries_with_the_most_time_left() {
+        let ctx = test_ctx().await;
+        for (name, ttl) in [("short", 100), ("long", 200)] {
+            let answer =
+                crate::testutil::a_record_response(name, std::net::Ipv4Addr::LOCALHOST, ttl);
+            let mut cache = ctx.cache.write().unwrap();
+            cache.insert(name, QueryType::A, &answer);
+        }
+        let app = router(ctx);
+
+        let limited = body_json(get_req(&app, "/cache?limit=1").await).await;
+        assert_eq!(limited.as_array().unwrap().len(), 1);
+        assert_eq!(limited[0]["domain"], "long");
+
+        let all = body_json(get_req(&app, "/cache").await).await;
+        assert_eq!(all.as_array().unwrap().len(), 2);
     }
 
     #[tokio::test]
