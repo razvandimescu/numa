@@ -11,7 +11,9 @@ use std::net::IpAddr;
 use serde::Deserialize;
 
 use crate::acl::CidrMatcher;
-use crate::blocklist::{parse_blocklist, parse_blocklist_counted, BlocklistStore, SourceKind};
+use crate::blocklist::{
+    parse_blocklist, parse_blocklist_counted, BlocklistStore, DomainSet, SourceKind,
+};
 
 #[derive(Deserialize, Clone, Debug, Default)]
 pub struct ClientPolicyConfig {
@@ -56,7 +58,8 @@ impl ClientPolicySet {
             }
             // Reuse the global blocklist parser so per-client and global lists can't drift.
             let blocks = parse_blocklist(&cfg.block.join("\n"));
-            let allows = parse_blocklist_counted(&cfg.allow.join("\n"), SourceKind::Allow).domains;
+            let allows = parse_blocklist_counted(&cfg.allow.join("\n"), SourceKind::Allow).names;
+            let allows = DomainSet::new(vec![allows]);
             if blocks.is_empty() && allows.is_empty() && cfg.filter_aaaa.is_none() {
                 return Err(format!(
                     "{ctx}: must specify at least one valid domain in `block`/`allow`, or set `filter_aaaa`"
