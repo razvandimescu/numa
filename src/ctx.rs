@@ -664,16 +664,13 @@ async fn forward(
     qname: &str,
     qtype: QueryType,
 ) -> crate::Result<(DnsPacket, crate::stats::UpstreamTransport)> {
-    let mut query = BytePacketBuffer::new();
-    DnsPacket::query(0, qname, qtype).write(&mut query)?;
-    let (wire, transport) = forward_with_failover_raw(
-        query.filled(),
-        pool,
-        &ctx.srtt,
-        ctx.timeout,
-        ctx.hedge_delay,
-    )
-    .await?;
+    let mut query = DnsPacket::query(0, qname, qtype);
+    query.edns = Some(crate::packet::EdnsOpt {
+        do_bit: true,
+        ..Default::default()
+    });
+    let (wire, transport) =
+        forward_with_failover_raw(&query, pool, &ctx.srtt, ctx.timeout, ctx.hedge_delay).await?;
     ctx.cache
         .write()
         .unwrap()

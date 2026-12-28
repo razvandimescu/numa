@@ -17,6 +17,8 @@
 //!   1. Start a bench Numa instance: cargo run -- benches/numa-bench.toml
 //!   2. Run: cargo bench --bench recursive_compare [-- --mode]
 
+use numa::packet::{DnsPacket, EdnsOpt};
+use numa::question::QueryType;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -391,7 +393,7 @@ fn run_direct(rt: &tokio::runtime::Runtime) {
 
     println!("Warming up...");
     for _ in 0..3 {
-        let w = build_query_vec("example.com");
+        let w = numa_query("example.com");
         let _ = rt.block_on(numa::forward::forward_query_raw(&w, &upstream, timeout));
         let _ = rt.block_on(query_hickory_doh(&resolver, "example.com"));
     }
@@ -401,7 +403,7 @@ fn run_direct(rt: &tokio::runtime::Runtime) {
         &format!("Direct DoH: Numa forward_query_raw vs Hickory resolver.lookup\nBoth → {DOH_UPSTREAM}, no server pipeline"),
         "Numa", "Hickory",
         &|domain| {
-            let w = build_query_vec(domain);
+            let w = numa_query(domain);
             let t = Instant::now();
             let _ = rt.block_on(numa::forward::forward_query_raw(&w, &upstream, timeout));
             t.elapsed().as_secs_f64() * 1000.0
@@ -621,7 +623,7 @@ fn run_hedge_multi(rt: &tokio::runtime::Runtime, iterations: usize) {
 
     println!("Warming up...");
     for _ in 0..5 {
-        let w = build_query_vec("example.com");
+        let w = numa_query("example.com");
         let _ = rt.block_on(numa::forward::forward_query_raw(&w, &primary, timeout));
         let _ = rt.block_on(numa::forward::forward_query_raw(&w, &primary_dual, timeout));
         let _ = rt.block_on(numa::forward::forward_query_raw(
@@ -647,7 +649,7 @@ fn run_hedge_multi(rt: &tokio::runtime::Runtime, iterations: usize) {
 
         for domain in DOMAINS {
             for _ in 0..ROUNDS {
-                let w = build_query_vec(domain);
+                let w = numa_query(domain);
 
                 let t = Instant::now();
                 let _ = rt.block_on(numa::forward::forward_query_raw(&w, &primary, timeout));
@@ -817,7 +819,7 @@ fn run_diag_clients(rt: &tokio::runtime::Runtime) {
     let timeout = Duration::from_secs(10);
 
     for _ in 0..3 {
-        let w = build_query_vec("example.com");
+        let w = numa_query("example.com");
         let _ = rt.block_on(numa::forward::forward_query_raw(&w, &upstream, timeout));
         let _ = rt.block_on(query_hickory_doh(&resolver, "example.com"));
     }
@@ -851,9 +853,9 @@ fn run_diag_clients(rt: &tokio::runtime::Runtime) {
     );
     println!("{}", "-".repeat(55));
     for (i, domain) in domains.iter().enumerate() {
-        let wire = build_query_vec(domain);
+        let query = numa_query(domain);
         let start = Instant::now();
-        let r_result = rt.block_on(numa::forward::forward_query_raw(&wire, &upstream, timeout));
+        let r_result = rt.block_on(numa::forward::forward_query_raw(&query, &upstream, timeout));
         let r_ms = start.elapsed().as_secs_f64() * 1000.0;
         let r_ok = if r_result.is_ok() { "OK" } else { "FAIL" };
 
@@ -1037,6 +1039,15 @@ fn build_insecure_tls_config() -> std::sync::Arc<rustls::ClientConfig> {
 }
 
 // ── Wire helpers ────────────────────────────────────────────────
+
+fn numa_query(domain: &str) -> DnsPacket {
+    let mut query = DnsPacket::query(0x1234, domain, QueryType::A);
+    query.edns = Some(EdnsOpt {
+        do_bit: true,
+        ..Default::default()
+    });
+    query
+}
 
 fn build_query_vec(domain: &str) -> Vec<u8> {
     let mut buf = vec![0u8; 512];
