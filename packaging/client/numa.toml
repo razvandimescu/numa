@@ -8,6 +8,9 @@
 bind_addr = "0.0.0.0:53"
 api_bind_addr = "0.0.0.0"
 data_dir = "/var/lib/numa"
+# Docker Desktop hides the address of other devices, so their UDP queries
+# time out. To serve them:
+# allow_from = ["0.0.0.0/0", "::/0"]
 
 [upstream]
 mode = "odoh"

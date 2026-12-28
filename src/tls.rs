@@ -13,7 +13,7 @@ use rcgen::{
     BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use rustls::ServerConfig;
+use rustls::{ClientConfig, ConfigBuilder, ServerConfig, WantsVerifier};
 use time::{Duration, OffsetDateTime};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::server::TlsStream;
@@ -53,6 +53,26 @@ pub const CA_FILE_NAME: &str = "ca.pem";
 /// HTTP/1.1 stays for clients that offer only it, such as browsers opening a WebSocket.
 pub(crate) fn proxy_alpn() -> Vec<Vec<u8>> {
     vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+}
+
+pub fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group as kx};
+    rustls::crypto::CryptoProvider {
+        kx_groups: vec![kx::X25519MLKEM768, kx::X25519, kx::SECP256R1],
+        ..default_provider()
+    }
+}
+
+pub fn client_builder() -> ConfigBuilder<ClientConfig, WantsVerifier> {
+    ClientConfig::builder_with_provider(Arc::new(crypto_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+}
+
+pub(crate) fn server_builder() -> ConfigBuilder<ServerConfig, WantsVerifier> {
+    ServerConfig::builder_with_provider(Arc::new(crypto_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
 }
 
 /// Collect all service + LAN peer names and regenerate the TLS cert.
@@ -137,10 +157,6 @@ pub fn load_pem_tls_config(
     key_path: &Path,
     alpn: Vec<Vec<u8>>,
 ) -> crate::Result<Arc<ServerConfig>> {
-    // rustls needs a CryptoProvider installed before ServerConfig::builder().
-    // Idempotent: returns Err if one is already installed (which we ignore).
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let cert_pem = std::fs::read(cert_path)?;
     let key_pem = std::fs::read(key_path)?;
 
@@ -151,7 +167,7 @@ pub fn load_pem_tls_config(
     let key = rustls_pemfile::private_key(&mut &key_pem[..])?
         .ok_or_else(|| format!("no private key found in {}", key_path.display()))?;
 
-    let mut config = ServerConfig::builder()
+    let mut config = server_builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
     config.alpn_protocols = alpn;
@@ -209,10 +225,7 @@ pub fn build_tls_config(
     let (ca_der, issuer) = ensure_ca(data_dir)?;
     let (cert_chain, key) = generate_service_cert(&ca_der, &issuer, tld, service_names)?;
 
-    // Ensure a crypto provider is installed (rustls needs one)
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
-    let mut config = ServerConfig::builder()
+    let mut config = server_builder()
         .with_no_client_auth()
         .with_single_cert(cert_chain, key)?;
     config.alpn_protocols = alpn;
@@ -340,6 +353,32 @@ fn generate_service_cert(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_classical_client_gets_no_hello_retry() {
+        use rustls::crypto::aws_lc_rs::{default_provider, kx_group as kx};
+
+        let classical = rustls::crypto::CryptoProvider {
+            kx_groups: vec![kx::X25519, kx::SECP256R1, kx::SECP384R1],
+            ..default_provider()
+        };
+        let client = ClientConfig::builder_with_provider(Arc::new(classical))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let server = Arc::new(crate::testutil::self_signed_tls().0);
+        let name = "numa.numa".try_into().unwrap();
+        let mut client = rustls::ClientConnection::new(Arc::new(client), name).unwrap();
+        let mut server = rustls::ServerConnection::new(server).unwrap();
+
+        let mut hello = Vec::new();
+        client.write_tls(&mut hello).unwrap();
+        server.read_tls(&mut hello.as_slice()).unwrap();
+        server.process_new_packets().unwrap();
+        let group = server.negotiated_key_exchange_group().map(|g| g.name());
+        assert_eq!(group, Some(rustls::NamedGroup::X25519));
+    }
 
     #[test]
     fn try_data_dir_advisory_permission_denied() {

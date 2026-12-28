@@ -247,7 +247,7 @@ fn run_attached(cmd: &mut Command, what: &str) -> Result<(), String> {
 
 /// Captures the output and puts it in the error when `cmd` fails.
 #[cfg(any(target_os = "linux", windows))]
-fn run_checked(cmd: &mut Command, what: &str) -> Result<(), String> {
+pub(crate) fn run_checked(cmd: &mut Command, what: &str) -> Result<(), String> {
     let out = cmd
         .output()
         .map_err(|e| format!("failed to run {}: {}", what, e))?;
@@ -1216,13 +1216,22 @@ const PLIST_SYSTEM_TARGET: &str = "system/com.numa.dns";
 #[cfg(target_os = "macos")]
 const PLIST_DEST: &str = "/Library/LaunchDaemons/com.numa.dns.plist";
 #[cfg(target_os = "linux")]
-const SYSTEMD_UNIT: &str = "/etc/systemd/system/numa.service";
+pub(crate) const SYSTEMD_UNIT: &str = "/etc/systemd/system/numa.service";
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn unsupported_os_err(op: &str) -> String {
     format!(
-        "{op} not supported on this OS — run `numa` directly under an rc.d/init script and set /etc/resolv.conf to 127.0.0.1 manually"
+        "{op} needs systemd, launchd or the Windows service manager. Run `numa` under your own init system and set /etc/resolv.conf to 127.0.0.1 manually. OpenRC script: https://github.com/razvandimescu/numa/tree/main/packaging/openrc"
     )
+}
+
+#[cfg(target_os = "linux")]
+fn require_systemd(op: &str) -> Result<(), String> {
+    if std::path::Path::new("/run/systemd/system").is_dir() {
+        Ok(())
+    } else {
+        Err(unsupported_os_err(op))
+    }
 }
 
 /// Install Numa as a system service that starts on boot and auto-restarts.
@@ -1357,6 +1366,8 @@ pub fn stop_service() -> Result<(), String> {
 
 /// Uninstall the Numa system service.
 pub fn uninstall_service() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    require_systemd("service uninstallation")?;
     let _ = untrust_ca();
 
     #[cfg(target_os = "macos")]
@@ -1385,6 +1396,7 @@ pub fn restart_service() -> Result<(), String> {
     }
     #[cfg(target_os = "linux")]
     {
+        require_systemd("service restart")?;
         let exe_path =
             std::env::current_exe().map_err(|e| format!("failed to get current exe: {}", e))?;
         let version = binary_version(&exe_path);
@@ -1768,7 +1780,7 @@ fn numa_owns_system_dns_linux() -> bool {
 /// Fallback install location when current_exe() sits on a path the
 /// dynamic user cannot traverse (e.g. `/home/<user>/` mode 0700).
 #[cfg(target_os = "linux")]
-fn linux_service_exe_path() -> std::path::PathBuf {
+pub(crate) fn linux_service_exe_path() -> std::path::PathBuf {
     std::path::PathBuf::from("/usr/local/bin/numa")
 }
 
@@ -1835,6 +1847,7 @@ fn install_service_binary_linux() -> Result<std::path::PathBuf, String> {
 
 #[cfg(target_os = "linux")]
 fn install_service_linux(skip_system_dns: bool) -> Result<(), String> {
+    require_systemd("service installation")?;
     let exe = install_service_binary_linux()?;
     let unit = include_str!("../numa.service").replace("{{exe_path}}", &exe.to_string_lossy());
     std::fs::write(SYSTEMD_UNIT, unit)
@@ -1902,6 +1915,7 @@ fn remove_service_linux(restore_dns: bool) -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 fn service_status_linux() -> Result<(), String> {
+    require_systemd("service status")?;
     let text = stdout_of(Command::new("systemctl").args(["status", "numa"]))
         .map_err(|e| format!("failed to run systemctl: {}", e))?;
     if text.is_empty() {
@@ -1916,7 +1930,7 @@ fn service_status_linux() -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-fn run_systemctl(args: &[&str]) -> Result<(), String> {
+pub(crate) fn run_systemctl(args: &[&str]) -> Result<(), String> {
     let what = format!("systemctl {}", args.join(" "));
     run_attached(Command::new("systemctl").args(args), &what)
 }

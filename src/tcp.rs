@@ -113,7 +113,7 @@ pub(crate) async fn serve_connections<H, F>(
 
             if !ctx.allow_from.admits(remote_addr.ip(), local_command) {
                 // Close before any TLS handshake: no fingerprint, no cert exposure.
-                debug!("{label}: dropping {remote_addr} — not in allow_from");
+                crate::acl::log_refused(label, remote_addr.ip());
                 return;
             }
 
@@ -228,7 +228,7 @@ pub(crate) async fn handle_framed_dns_connection<S>(
             break;
         };
 
-        let query = match DnsPacket::from_buffer(&mut buffer) {
+        let query = match DnsPacket::from_query_buffer(&mut buffer) {
             Ok(q) => q,
             Err(e) => {
                 warn!("{} | PARSE ERROR | {}", remote_addr, e);
@@ -249,15 +249,7 @@ pub(crate) async fn handle_framed_dns_connection<S>(
             }
         };
 
-        match resolve_query(
-            query.clone(),
-            &buffer.buf[..msg_len],
-            remote_addr,
-            ctx,
-            transport,
-        )
-        .await
-        {
+        match resolve_query(&query, remote_addr, ctx, transport).await {
             Ok((resp_buffer, _)) => {
                 if write_framed(&mut stream, resp_buffer.filled())
                     .await
@@ -439,6 +431,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tcp_formerr_for_two_questions() {
+        let addr = spawn_tcp_server().await;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+
+        let mut query = DnsPacket::query(0xBEEF, "tcp-test.example", QueryType::A);
+        query.questions.push(query.questions[0].clone());
+        let resp = tcp_exchange(&mut stream, &query).await;
+
+        assert_eq!(resp.header.id, 0xBEEF);
+        assert!(resp.header.response);
+        assert_eq!(resp.header.rescode, ResultCode::FORMERR);
+    }
+
+    #[tokio::test]
     async fn tcp_servfail_mirrors_client_opt() {
         // RFC 6891 §6.1.1 on the Err-branch; empty-questions drives it.
         let addr = spawn_tcp_server().await;
@@ -547,7 +553,7 @@ mod tests {
 
         let mut stream = TcpStream::connect(addr).await.unwrap();
         let pp = pp2_v4_proxy_header(
-            "203.0.113.42".parse().unwrap(),
+            "192.168.1.42".parse().unwrap(),
             "10.0.0.5".parse().unwrap(),
             54321,
             53,

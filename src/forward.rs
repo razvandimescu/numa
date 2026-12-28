@@ -200,7 +200,19 @@ pub fn build_relay_client(pool_max_idle_per_host: usize) -> reqwest::Client {
     https_client_builder(pool_max_idle_per_host)
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .unwrap_or_default()
+        .expect("ODoH relay client")
+}
+
+/// Redirects are refused: a relay that bounced the POST to the target would show
+/// the target this machine's address.
+pub fn build_odoh_client(
+    resolver: Option<Arc<crate::bootstrap_resolver::BootstrapResolver>>,
+) -> reqwest::Client {
+    let mut builder = https_client_builder(1).redirect(reqwest::redirect::Policy::none());
+    if let Some(r) = resolver {
+        builder = builder.dns_resolver(r);
+    }
+    builder.build().expect("ODoH client")
 }
 
 /// [`build_https_client`] with an optional custom DNS resolver. Numa wires
@@ -216,14 +228,14 @@ pub fn build_https_client_with_resolver(
     builder.build().unwrap_or_default()
 }
 
-/// The single place Numa configures reqwest TLS. Installs the ring
+/// The single place Numa configures reqwest TLS. Installs Numa's
 /// `CryptoProvider` (reqwest 0.13's `rustls-no-provider` ships none, so a
-/// `Client` built without it panics; ring not aws-lc-rs keeps the armv6
-/// cross-build) and pins validation to the bundled Mozilla roots, skipping
+/// `Client` built without it panics) and pins validation
+/// to the bundled Mozilla roots, skipping
 /// reqwest's default system-cert verifier (absent in the nix sandbox, a
 /// liability for the static Pi binary; also restores Numa's 0.12 behaviour).
 pub(crate) fn numa_tls_builder() -> reqwest::ClientBuilder {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::tls::crypto_provider().install_default();
     let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS
         .iter()
         .filter_map(|der| reqwest::Certificate::from_der(der).ok());
@@ -258,10 +270,9 @@ fn https_client_builder(pool_max_idle_per_host: usize) -> reqwest::ClientBuilder
 }
 
 fn build_dot_connector() -> Result<tokio_rustls::TlsConnector> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let mut root_store = rustls::RootCertStore::empty();
     root_store.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
-    let config = rustls::ClientConfig::builder()
+    let config = crate::tls::client_builder()
         .with_root_certificates(root_store)
         .with_no_client_auth();
     Ok(tokio_rustls::TlsConnector::from(std::sync::Arc::new(
@@ -878,6 +889,18 @@ where
     Ok(data)
 }
 
+fn upstream_query(wire: &[u8], transport: UpstreamTransport) -> Vec<u8> {
+    use UpstreamTransport::*;
+    let mut sent = match transport {
+        Udp => return wire.to_vec(),
+        _ => crate::wire::maximize_payload(wire).into_owned(),
+    };
+    if matches!(transport, Doh | Dot | Odoh) {
+        crate::wire::pad_query(&mut sent);
+    }
+    sent
+}
+
 /// One reply path for every transport: dispatch, validate, and resolve TC=1.
 /// A truncated reply never leaves this function — it is uncacheable, and our
 /// own clients' TCP retries re-enter this same path. UDP keeps the datagram
@@ -886,9 +909,9 @@ where
 /// means an answer past what we could parse — that, like a failed or unusable
 /// retry, counts as a failed upstream and the caller's failover moves on.
 ///
-/// The client picked `wire`'s ID, so it is no secret: an off-path spoofer that
-/// learns our source port (SAD DNS, a local app probing `bind()`) would need
-/// no TXID guess. Upstream sees a fresh random ID; the client's is restored.
+/// Upstream sees a fresh random ID, not `wire`'s: an off-path spoofer that
+/// learns our source port (SAD DNS, a local app probing `bind()`) must still
+/// guess it. The reply gets `wire`'s ID back.
 pub async fn forward_query_raw(
     wire: &[u8],
     upstream: &Upstream,
@@ -898,10 +921,7 @@ pub async fn forward_query_raw(
         return Err("query shorter than a DNS header".into());
     }
     let start = Instant::now();
-    let mut sent = match upstream {
-        Upstream::Udp(_) => wire.to_vec(),
-        _ => crate::wire::maximize_payload(wire).into_owned(),
-    };
+    let mut sent = upstream_query(wire, upstream.transport());
     crate::wire::patch_id(&mut sent, crate::packet::random_id());
     let mut resp = forward_once_raw(&sent, upstream, timeout_duration).await?;
 
@@ -961,7 +981,8 @@ fn udp_reply_answers_question(query_wire: &[u8], resp: &[u8]) -> bool {
 /// `BytePacketBuffer`'s capacity — `from_bytes` silently cuts a larger wire
 /// into one that parses as garbage, becoming SERVFAIL plus a cache entry that
 /// never parses until TTL expiry.
-fn usable_reply(wire: &[u8], resp: Vec<u8>) -> Result<Vec<u8>> {
+fn usable_reply(wire: &[u8], mut resp: Vec<u8>) -> Result<Vec<u8>> {
+    crate::wire::strip_padding(&mut resp);
     let usable = resp.len() <= crate::wire::MAX_UPSTREAM_PAYLOAD as usize
         && resp.len() >= 12
         && resp.get(..2) == wire.get(..2)
@@ -1144,7 +1165,7 @@ async fn forward_doh_raw(
             .send()
             .await?
             .error_for_status()?;
-        read_capped(resp, crate::wire::MAX_UPSTREAM_PAYLOAD as usize).await
+        read_capped(resp, usize::from(u16::MAX)).await
     })
     .await??;
     log::debug!("DoH response: {} bytes", body.len());
@@ -1182,6 +1203,26 @@ mod tests {
     use crate::question::QueryType;
     use crate::record::DnsRecord;
     use crate::testutil::to_wire;
+
+    #[test]
+    fn tls_offers_post_quantum_first_and_no_p384() {
+        use rustls::NamedGroup::{secp256r1, X25519, X25519MLKEM768};
+        let _ = numa_tls_builder();
+        let provider = rustls::crypto::CryptoProvider::get_default().unwrap();
+        let groups: Vec<_> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(groups, [X25519MLKEM768, X25519, secp256r1]);
+    }
+
+    #[tokio::test]
+    async fn odoh_clients_do_not_follow_a_redirect() {
+        let bounce = || async { axum::response::Redirect::temporary("/dns-query") };
+        let app = axum::Router::new().route("/relay", axum::routing::post(bounce));
+        let url = format!("http://{}/relay", crate::testutil::serve(app).await);
+        for client in [build_relay_client(1), build_odoh_client(None)] {
+            let resp = client.post(&url).body("sealed query").send().await.unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+        }
+    }
 
     #[tokio::test]
     async fn a_dot_connection_has_nodelay() {
@@ -1452,7 +1493,7 @@ mod tests {
         let app = axum::Router::new().route(
             "/dns-query",
             axum::routing::post(|| async {
-                crate::testutil::body_then_stall(crate::wire::MAX_UPSTREAM_PAYLOAD as usize + 1)
+                crate::testutil::body_then_stall(usize::from(u16::MAX) + 1)
             }),
         );
         let upstream = serve_doh(app).await;
@@ -2394,6 +2435,62 @@ mod tests {
         assert!(edns.do_bit, "DO survives the payload patch");
     }
 
+    #[test]
+    fn only_encrypted_transports_pad_the_query() {
+        use UpstreamTransport::*;
+        for name in ["a.test", "a-considerably-longer-name.example.test"] {
+            let query = to_wire(&DnsPacket::query(1, name, QueryType::A));
+            let wire = crate::wire::ensure_do_bit(&query);
+            assert_eq!(upstream_query(&wire, Udp), wire.to_vec());
+            assert_eq!(
+                upstream_query(&wire, Tcp),
+                crate::wire::maximize_payload(&wire).into_owned()
+            );
+            for transport in [Doh, Dot, Odoh] {
+                assert_eq!(upstream_query(&wire, transport).len(), 128);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn doh_strips_upstream_padding() {
+        let mut query = make_query();
+        let mut reply = make_response(&query);
+        reply.edns = Some(EdnsOpt::default());
+        let mut reply = to_wire(&reply);
+        let cookie = [0, 10, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8];
+        let options = [&[0, 12, 16, 0][..], &[0; 4096], &cookie].concat();
+        let rdlength = reply.len() - 2;
+        reply[rdlength..].copy_from_slice(&(options.len() as u16).to_be_bytes());
+        reply.extend_from_slice(&options);
+        let (upstream, mut rx) = doh_upstream(reply).await;
+        let padded = [&[0, 12, 0, 1, 0][..], &cookie].concat();
+        for options in [cookie.to_vec(), padded] {
+            query.edns = Some(EdnsOpt {
+                options,
+                ..Default::default()
+            });
+            let resp = forward_query_raw(&to_wire(&query), &upstream, Duration::from_secs(2))
+                .await
+                .unwrap();
+            let sent = rx.recv().await.unwrap();
+            assert_eq!(sent.len(), 128);
+            let parse = |w: &[u8]| {
+                DnsPacket::from_buffer(&mut BytePacketBuffer::from_bytes(w))
+                    .unwrap()
+                    .edns
+                    .unwrap()
+                    .options
+            };
+            let upstream_options = parse(&sent);
+            assert_eq!(&upstream_options[..cookie.len()], &cookie);
+            let padding = &upstream_options[cookie.len()..];
+            assert_eq!(&padding[..4], &[0, 12, 0, (padding.len() - 4) as u8]);
+            assert!(padding[4..].iter().all(|b| *b == 0));
+            assert_eq!(parse(&resp), cookie);
+        }
+    }
+
     #[tokio::test]
     async fn udp_formerr_with_edns_retries_without_edns() {
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -2784,12 +2881,13 @@ mod tests {
         let pool = UpstreamPool::new(vec![Upstream::Udp(plain), doh], vec![]);
         let srtt = RwLock::new(SrttCache::new(true));
 
-        forward_with_failover_raw(
+        forward_in_order(
             &to_wire(&query),
             &pool,
             &srtt,
             Duration::from_secs(2),
             Duration::ZERO,
+            RETEST + 1,
         )
         .await
         .expect("plain primary answers");

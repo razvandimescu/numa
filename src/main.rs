@@ -118,6 +118,18 @@ fn run() -> numa::Result<()> {
                 .block_on(numa::setup_phone::run())
                 .map_err(|e| e.into());
         }
+        #[cfg(not(target_os = "linux"))]
+        "update" => {
+            return Err("numa update works on Linux only. Update numa the way you installed it, then run `numa install` from the new binary".into());
+        }
+        #[cfg(target_os = "linux")]
+        "update" => {
+            eprintln!("{}Numa{} — updating\n", palette.brand_bold, palette.reset);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            return runtime.block_on(numa::update::run());
+        }
         "relay" => {
             let port: u16 = arg(1)
                 .as_deref()
@@ -194,6 +206,7 @@ fn run() -> numa::Result<()> {
             eprintln!("  service stop    Uninstall the system service");
             eprintln!("  service restart Restart the service with updated binary");
             eprintln!("  service status  Check if the service is running");
+            eprintln!("  update          Update to the latest release (Linux, requires sudo)");
             eprintln!("  config path     Show the effective config file");
             eprintln!("  config edit     Open the effective config file in an editor");
             eprintln!("  token           Print the dashboard/API token for other devices");

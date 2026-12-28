@@ -1,0 +1,19 @@
+#!/sbin/openrc-run
+
+supervisor=supervise-daemon
+command=/usr/local/bin/numa
+command_user=numa:numa
+capabilities=^cap_net_bind_service
+respawn_delay=2
+output_log=/var/log/numa.log
+error_log=/var/log/numa.log
+
+depend() {
+	need net
+	provide dns
+}
+
+start_pre() {
+	checkpath -d -o numa:numa -m 0750 /var/lib/numa
+	checkpath -f -o numa:numa -m 0640 /var/log/numa.log
+}

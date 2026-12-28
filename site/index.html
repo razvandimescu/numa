@@ -3,13 +3,16 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#f5f0e8">
 <title>Numa — DNS you own. Everywhere you go.</title>
 <meta name="description" content="DNS you own. Portable DNS resolver with caching, ad blocking, .numa local domains, developer overrides. Optional recursive resolution with full DNSSEC validation. Built from scratch in Rust.">
 <link rel="canonical" href="https://numa.rs">
 <meta property="og:title" content="Numa — DNS you own. Everywhere you go.">
-<meta property="og:description" content="Portable DNS resolver with caching, ad blocking, .numa local domains, and developer overrides. Optional recursive resolution with full DNSSEC validation. Built from scratch in Rust.">
+<meta property="og:description" content="Portable DNS resolver with caching, ad blocking, .numa local domains and developer overrides. Optional recursive resolution with full DNSSEC validation. Built from scratch in Rust.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://numa.rs">
+<link rel="preload" href="/fonts/instrument-serif-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/dm-sans-latin.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/fonts/fonts.css">
 <style>
 *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
@@ -23,22 +26,21 @@
   --amber: #c0623a;
   --amber-dim: #9e4e2d;
   --amber-glow: rgba(192, 98, 58, 0.07);
-  --amber-glow-strong: rgba(192, 98, 58, 0.14);
   --teal: #6b7c4e;
   --teal-dim: #566540;
   --teal-glow: rgba(107, 124, 78, 0.06);
   --violet: #64748b;
   --violet-dim: #4a5568;
   --violet-glow: rgba(100, 116, 139, 0.06);
-  --emerald: #527a52;
+  --emerald: #426842;
   --emerald-dim: #3f6340;
-  --rose: #b5443a;
-  --rose-dim: #943832;
+  --rose: #a33a31;
   --rose-glow: rgba(181, 68, 58, 0.05);
   --cyan: #4a7c8a;
   --text-primary: #2c2418;
   --text-secondary: #6b5e4f;
-  --text-dim: #a39888;
+  --text-dim: #706556;
+  --fill-dim: #a39888;
   --border: rgba(0, 0, 0, 0.08);
   --border-amber: rgba(192, 98, 58, 0.22);
   --border-teal: rgba(107, 124, 78, 0.20);
@@ -47,8 +49,6 @@
   --font-body: 'DM Sans', system-ui, sans-serif;
   --font-mono: 'JetBrains Mono', monospace;
 }
-
-html { scroll-behavior: smooth; }
 
 body {
   background: var(--bg-deep);
@@ -95,17 +95,14 @@ section {
 .reveal-delay-1 { transition-delay: 0.1s; }
 .reveal-delay-2 { transition-delay: 0.2s; }
 .reveal-delay-3 { transition-delay: 0.3s; }
-.reveal-delay-4 { transition-delay: 0.4s; }
 
 @media (prefers-reduced-motion: reduce) {
   .reveal { opacity: 1; transform: none; transition: none; }
-  .hero .wordmark, .hero .tagline, .hero .description, .hero-actions { opacity: 1; animation: none; }
+  .hero .wordmark, .hero .tagline, .hero .description, .install, .hero-shot { opacity: 1 !important; animation: none !important; }
 }
 
 /* --- Accessibility --- */
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); border: 0; }
-.btn:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
-.btn-ghost:focus-visible { outline: 2px solid var(--amber-dim); outline-offset: 2px; }
 
 /* --- Roman road brick pattern --- */
 .roman-bricks {
@@ -151,7 +148,7 @@ section {
   font-size: 0.7rem;
   letter-spacing: 0.15em;
   text-transform: uppercase;
-  color: var(--amber);
+  color: var(--amber-dim);
   margin-bottom: 1.5rem;
   display: flex;
   align-items: center;
@@ -171,6 +168,7 @@ h2 {
   line-height: 1.2;
   margin-bottom: 1.5rem;
   color: var(--text-primary);
+  text-wrap: balance;
 }
 
 h3 {
@@ -179,7 +177,11 @@ h3 {
   font-size: 1.15rem;
   margin-bottom: 0.75rem;
   color: var(--text-primary);
+  text-wrap: balance;
 }
+
+a { color: var(--amber-dim); }
+a:hover { color: var(--text-primary); }
 
 p.lead {
   font-size: 1.1rem;
@@ -209,7 +211,7 @@ p.lead {
   text-decoration: none;
   transition: color 0.2s ease;
 }
-.site-nav a:hover { color: var(--amber); }
+.site-nav a:hover, footer .footer-links a:hover { color: var(--text-primary); text-decoration: underline; }
 
 .site-nav .wordmark {
   font-family: var(--font-display);
@@ -219,7 +221,6 @@ p.lead {
   text-transform: none;
   letter-spacing: -0.02em;
 }
-.site-nav .wordmark:hover { color: var(--amber); }
 
 .site-nav .sep {
   color: var(--text-dim);
@@ -235,7 +236,7 @@ p.lead {
   display: flex;
   align-items: center;
   position: relative;
-  padding: 6rem 0;
+  padding: 4rem 0;
   overflow: hidden;
 }
 
@@ -264,18 +265,19 @@ p.lead {
 .hero-content {
   position: relative;
   z-index: 1;
+  width: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 30rem) minmax(0, 1fr);
+  gap: 4rem;
+  align-items: center;
 }
 
 .hero .wordmark {
   font-family: var(--font-display);
   font-weight: 400;
-  font-size: clamp(4.5rem, 12vw, 9rem);
+  font-size: clamp(4rem, 9vw, 6.5rem);
   line-height: 0.9;
   letter-spacing: -0.03em;
-  background: linear-gradient(135deg, #2c2418 0%, var(--amber) 55%, var(--teal) 100%);
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  background-clip: text;
   margin-bottom: 1rem;
   opacity: 0;
   animation: wordmark-in 1s cubic-bezier(0.22, 1, 0.36, 1) 0.2s forwards;
@@ -301,101 +303,62 @@ p.lead {
   to { opacity: 1; transform: translateY(0); }
 }
 
-.hero .epigraph {
-  font-family: var(--font-display);
-  font-style: italic;
-  font-size: 0.92rem;
-  color: var(--text-dim);
-  margin-bottom: 1.5rem;
-  opacity: 0;
-  animation: fade-up 0.8s cubic-bezier(0.22, 1, 0.36, 1) 0.6s forwards;
-}
-
 .hero .description {
   font-size: 1.1rem;
   color: var(--text-secondary);
   max-width: 560px;
   line-height: 1.8;
-  margin-bottom: 3rem;
+  margin-bottom: 2rem;
   opacity: 0;
   animation: fade-up 0.8s cubic-bezier(0.22, 1, 0.36, 1) 0.7s forwards;
 }
 
-.hero-actions {
+.install {
   display: flex;
   gap: 1rem;
   flex-wrap: wrap;
+  align-items: center;
   opacity: 0;
   animation: fade-up 0.8s cubic-bezier(0.22, 1, 0.36, 1) 0.9s forwards;
 }
-
-.btn {
-  font-family: var(--font-body);
-  font-weight: 500;
-  font-size: 0.9rem;
-  padding: 0.75rem 1.75rem;
-  border-radius: 2px;
-  text-decoration: none;
-  transition: all 0.25s ease;
-  cursor: pointer;
-  border: none;
-}
-
-.btn-primary {
-  background: var(--amber);
-  color: #faf7f2;
-}
-.btn-primary:hover {
-  background: #a85230;
-  box-shadow: 0 4px 20px rgba(192, 98, 58, 0.25);
-}
-
-.btn-ghost {
-  background: transparent;
+.install label {
+  padding: 0.35rem 0.25rem;
+  font-size: 0.85rem;
   color: var(--text-secondary);
-  border: 1px solid var(--border);
+  border-bottom: 2px solid transparent;
+  cursor: pointer;
 }
-.btn-ghost:hover {
-  border-color: var(--amber-dim);
-  color: var(--amber);
+.install label:hover, .install label:has(:checked) { color: var(--text-primary); }
+.install label:has(:checked) { border-bottom-color: var(--amber); }
+.install label:has(:focus-visible) { outline: 2px solid var(--amber); outline-offset: 2px; }
+.install button {
+  margin-left: auto;
+  padding: 0.35rem 0.9rem;
+  font: 500 0.8rem var(--font-body);
+  color: #faf7f2;
+  background: var(--amber-dim);
+  border: 0;
+  cursor: pointer;
 }
+.install button:hover { background: #874227; }
+.install pre, .install p, .install details { order: 1; flex-basis: 100%; }
+.install pre { display: none; white-space: pre; }
+.install pre::before { content: none; }
+.install label:has(:checked) + pre { display: block; }
+.install span::before { content: '$ '; color: #8baa6e; }
+.install .ps span::before { content: 'PS> '; }
+.install p, .install details { font-size: 0.85rem; color: var(--text-secondary); }
+.install summary { cursor: pointer; color: var(--text-primary); }
+.install ul { margin: 0.5rem 0 0 1.1rem; }
+.install li + li { margin-top: 0.35rem; }
+.install li code { white-space: nowrap; }
 
-/* Side decoration — vertical line */
-.hero-line {
-  position: absolute;
-  right: 12%;
-  top: 15%;
-  bottom: 15%;
-  width: 1px;
-  background: linear-gradient(to bottom, transparent, var(--teal), var(--amber), var(--violet), transparent);
+.hero-shot {
+  width: 100%;
+  height: auto;
+  border-radius: 6px;
   opacity: 0;
-  animation: line-in 1.5s ease 1.2s forwards;
-}
-@keyframes line-in {
-  to { opacity: 0.35; }
-}
-.hero-line .dot {
-  position: absolute;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  left: -2.5px;
-}
-.hero-line .dot:nth-child(1) { top: 20%; background: var(--teal); animation: pulse-dot-teal 3s ease-in-out infinite 0s; }
-.hero-line .dot:nth-child(2) { top: 50%; background: var(--amber); animation: pulse-dot-amber 3s ease-in-out infinite 1s; }
-.hero-line .dot:nth-child(3) { top: 80%; background: var(--violet); animation: pulse-dot-violet 3s ease-in-out infinite 2s; }
-
-@keyframes pulse-dot-teal {
-  0%, 100% { opacity: 0.5; box-shadow: none; }
-  50% { opacity: 1; box-shadow: 0 0 10px rgba(107, 124, 78, 0.5); }
-}
-@keyframes pulse-dot-amber {
-  0%, 100% { opacity: 0.5; box-shadow: none; }
-  50% { opacity: 1; box-shadow: 0 0 10px rgba(192, 98, 58, 0.5); }
-}
-@keyframes pulse-dot-violet {
-  0%, 100% { opacity: 0.5; box-shadow: none; }
-  50% { opacity: 1; box-shadow: 0 0 10px rgba(100, 116, 139, 0.5); }
+  animation: fade-up 0.8s cubic-bezier(0.22, 1, 0.36, 1) 1s forwards;
 }
 
 /* ===========================
@@ -464,7 +427,7 @@ p.lead {
   flex-shrink: 0;
 }
 .dns-node .node-dot.red { background: var(--rose); }
-.dns-node .node-dot.dim { background: var(--text-dim); }
+.dns-node .node-dot.dim { background: var(--fill-dim); }
 
 .bottleneck-label {
   text-align: center;
@@ -544,7 +507,7 @@ p.lead {
 }
 
 .layer-card:nth-child(1) .layer-badge { color: var(--teal); border: 1px solid var(--border-teal); }
-.layer-card:nth-child(2) .layer-badge { color: var(--amber); border: 1px solid var(--border-amber); }
+.layer-card:nth-child(2) .layer-badge { color: var(--amber-dim); border: 1px solid var(--border-amber); }
 .layer-card:nth-child(3) .layer-badge { color: var(--violet); border: 1px solid var(--border-violet); }
 
 .layer-card h3 {
@@ -587,23 +550,12 @@ p.lead {
   background: var(--bg-surface);
 }
 
-.arch-subsection {
-  margin-top: 4rem;
-}
-
-.arch-subsection h3 {
-  font-family: var(--font-display);
-  font-size: 1.5rem;
-  font-weight: 400;
-  margin-bottom: 2rem;
-}
-
 /* Pipeline diagram */
 .pipeline {
   display: flex;
   align-items: center;
-  gap: 0;
-  overflow-x: auto;
+  flex-wrap: wrap;
+  gap: 1rem 0;
   padding: 2rem 0;
 }
 
@@ -624,11 +576,6 @@ p.lead {
   color: var(--text-secondary);
   white-space: nowrap;
   position: relative;
-  transition: all 0.3s ease;
-}
-.pipeline-box:hover {
-  border-color: var(--amber-dim);
-  color: var(--amber);
 }
 
 .pipeline-box.highlight {
@@ -641,25 +588,21 @@ p.lead {
   background: rgba(107, 124, 78, 0.06);
   color: var(--teal);
 }
-.pipeline-box.hl-teal:hover { border-color: var(--teal); color: var(--teal); }
 .pipeline-box.hl-violet {
   border-color: var(--violet-dim);
   background: rgba(100, 116, 139, 0.06);
   color: var(--violet);
 }
-.pipeline-box.hl-violet:hover { border-color: var(--violet); color: var(--violet); }
 .pipeline-box.hl-emerald {
   border-color: var(--emerald-dim);
   background: rgba(82, 122, 82, 0.06);
   color: var(--emerald);
 }
-.pipeline-box.hl-emerald:hover { border-color: var(--emerald); color: var(--emerald); }
 .pipeline-box.hl-cyan {
   border-color: rgba(74, 124, 138, 0.35);
   background: rgba(74, 124, 138, 0.06);
   color: var(--cyan);
 }
-.pipeline-box.hl-cyan:hover { border-color: var(--cyan); color: var(--cyan); }
 
 .pipeline-arrow {
   font-family: var(--font-mono);
@@ -667,98 +610,6 @@ p.lead {
   font-size: 0.9rem;
   padding: 0 0.4rem;
   flex-shrink: 0;
-}
-
-/* Layer stack */
-.layer-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 0;
-  max-width: 700px;
-  margin: 2rem 0;
-}
-
-.stack-row {
-  display: grid;
-  grid-template-columns: 180px 1fr;
-  border: 1px solid var(--border);
-  border-bottom: none;
-  transition: background 0.3s ease;
-}
-.stack-row:last-child { border-bottom: 1px solid var(--border); }
-.stack-row:hover { background: var(--bg-elevated); }
-
-.stack-label {
-  font-family: var(--font-mono);
-  font-size: 0.7rem;
-  letter-spacing: 0.05em;
-  color: var(--amber);
-  padding: 0.9rem 1.2rem;
-  border-right: 1px solid var(--border);
-  display: flex;
-  align-items: center;
-}
-
-.stack-value {
-  font-family: var(--font-mono);
-  font-size: 0.78rem;
-  color: var(--text-secondary);
-  padding: 0.9rem 1.2rem;
-  display: flex;
-  align-items: center;
-}
-
-/* Network diagram */
-.network-grid {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 1rem;
-  margin: 2rem 0;
-}
-
-.network-actor {
-  text-align: center;
-  padding: 1.5rem 1rem;
-  border: 1px solid var(--border);
-  background: var(--bg-elevated);
-  position: relative;
-}
-
-.network-actor .actor-icon {
-  font-size: 1.5rem;
-  margin-bottom: 0.75rem;
-  display: block;
-}
-
-.network-actor h4 {
-  font-family: var(--font-mono);
-  font-size: 0.75rem;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: var(--amber);
-  margin-bottom: 0.5rem;
-}
-
-.network-actor p {
-  font-size: 0.8rem;
-  color: var(--text-secondary);
-  line-height: 1.5;
-}
-
-/* Connecting lines between network actors */
-.network-connections {
-  display: flex;
-  justify-content: center;
-  gap: 2rem;
-  margin: -0.5rem 0 0;
-  padding: 0 3rem;
-}
-.network-conn-line {
-  flex: 1;
-  height: 1px;
-  background: var(--border-amber);
-  position: relative;
-  top: 0;
 }
 
 /* ===========================
@@ -782,7 +633,7 @@ p.lead {
   font-size: 0.7rem;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  color: var(--text-dim);
+  color: var(--text-secondary);
   padding: 1rem 1.2rem;
   text-align: left;
   border-bottom: 1px solid var(--border);
@@ -815,9 +666,9 @@ p.lead {
 }
 
 .check { color: var(--emerald); }
-.check::before { content: '\2713\00a0'; }
+.check::before { content: '\2713\00a0'; content: '\2713\00a0' / ''; }
 .cross { color: var(--text-dim); }
-.cross::before { content: '\2014\00a0'; }
+.cross::before { content: '\2014\00a0'; content: '\2014\00a0' / ''; }
 .muted { color: var(--text-dim); font-style: italic; }
 
 .comparison-table thead th:last-child {
@@ -828,171 +679,9 @@ p.lead {
 }
 
 /* ===========================
-   PERFORMANCE
-   =========================== */
-.perf-section {
-  background: var(--bg-surface);
-}
-
-.perf-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 3rem;
-  margin-top: 3rem;
-  align-items: start;
-}
-
-.perf-table-wrapper {
-  overflow-x: auto;
-  border: 1px solid var(--border);
-}
-
-.perf-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 0.85rem;
-  min-width: 380px;
-}
-
-.perf-table thead th {
-  font-family: var(--font-mono);
-  font-size: 0.7rem;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--text-dim);
-  padding: 0.8rem 1rem;
-  text-align: right;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-elevated);
-  font-weight: 500;
-}
-
-.perf-table thead th:first-child {
-  text-align: left;
-}
-
-.perf-table tbody td {
-  padding: 0.65rem 1rem;
-  border-bottom: 1px solid var(--border);
-  color: var(--text-secondary);
-  text-align: right;
-  font-family: var(--font-mono);
-  font-size: 0.82rem;
-}
-
-.perf-table tbody td:first-child {
-  font-family: var(--font-body);
-  font-size: 0.85rem;
-  color: var(--text-primary);
-  text-align: left;
-  font-weight: 400;
-}
-
-.perf-table tbody tr:hover {
-  background: var(--bg-elevated);
-}
-
-.perf-table tbody tr.perf-highlight td {
-  color: var(--emerald);
-  font-weight: 500;
-}
-
-.perf-table tbody tr.perf-highlight td:first-child {
-  color: var(--emerald);
-}
-
-.perf-sidebar {
-  display: flex;
-  flex-direction: column;
-  gap: 1.5rem;
-}
-
-.perf-stat {
-  background: var(--bg-card);
-  border: 1px solid var(--border);
-  padding: 1.5rem;
-  box-shadow: 0 1px 4px rgba(0,0,0,0.04);
-}
-
-.perf-stat-value {
-  font-family: var(--font-display);
-  font-size: 2.2rem;
-  font-weight: 400;
-  line-height: 1.1;
-}
-
-.perf-stat-value.emerald { color: var(--emerald); }
-.perf-stat-value.teal { color: var(--teal); }
-.perf-stat-value.amber { color: var(--amber); }
-
-.perf-stat-label {
-  font-size: 0.82rem;
-  color: var(--text-secondary);
-  margin-top: 0.4rem;
-}
-
-.perf-bar-group {
-  margin-top: 1.5rem;
-}
-
-.perf-bar-row {
-  display: flex;
-  align-items: center;
-  gap: 0.75rem;
-  margin-bottom: 0.6rem;
-}
-
-.perf-bar-label {
-  font-size: 0.75rem;
-  color: var(--text-secondary);
-  width: 80px;
-  flex-shrink: 0;
-  text-align: right;
-}
-
-.perf-bar-track {
-  flex: 1;
-  height: 18px;
-  background: var(--bg-elevated);
-  border-radius: 2px;
-  overflow: hidden;
-  position: relative;
-}
-
-.perf-bar-fill {
-  height: 100%;
-  border-radius: 2px;
-  transition: width 0.6s ease;
-}
-
-.perf-bar-fill.emerald { background: var(--emerald); }
-.perf-bar-fill.teal { background: var(--teal); }
-.perf-bar-fill.dim { background: var(--text-dim); }
-
-.perf-bar-ms {
-  font-family: var(--font-mono);
-  font-size: 0.7rem;
-  color: var(--text-dim);
-  width: 42px;
-  flex-shrink: 0;
-}
-
-.perf-note {
-  font-size: 0.78rem;
-  color: var(--text-dim);
-  margin-top: 2rem;
-  line-height: 1.6;
-}
-
-.perf-note a {
-  color: var(--teal-dim);
-  text-decoration: none;
-  border-bottom: 1px solid var(--border-teal);
-}
-
-/* ===========================
    TECHNICAL
    =========================== */
+#technical { background: var(--bg-surface); }
 .tech-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -1026,11 +715,10 @@ p.lead {
   font-family: var(--font-mono);
   font-size: 0.8rem;
   line-height: 1.9;
-  color: var(--text-secondary);
   overflow-x: auto;
   position: relative;
   white-space: pre-wrap;
-  word-break: break-all;
+  overflow-wrap: anywhere;
 }
 
 .code-block::before {
@@ -1054,85 +742,6 @@ p.lead {
 .code-block .cmd { color: #d48a5a; }
 .code-block .flag { color: #8b9fbb; }
 .code-block .str { color: #7dab7d; }
-
-/* ===========================
-   ROADMAP
-   =========================== */
-.roadmap {
-  background: var(--bg-surface);
-}
-
-.roadmap-list {
-  margin-top: 3rem;
-  position: relative;
-  padding-left: 2rem;
-}
-
-/* Vertical line */
-.roadmap-list::before {
-  content: '';
-  position: absolute;
-  left: 5px;
-  top: 0;
-  bottom: 0;
-  width: 1px;
-  background: linear-gradient(to bottom, var(--emerald), var(--teal), var(--amber), var(--violet), var(--border));
-}
-
-.roadmap-item {
-  position: relative;
-  padding: 0.75rem 0;
-  padding-left: 1rem;
-  display: grid;
-  grid-template-columns: auto 1fr;
-  gap: 0.75rem;
-  align-items: baseline;
-}
-
-.roadmap-item::before {
-  content: '';
-  position: absolute;
-  left: -2rem;
-  top: 1.05rem;
-  width: 11px;
-  height: 11px;
-  border-radius: 50%;
-  border: 2px solid var(--text-dim);
-  background: var(--bg-surface);
-}
-
-.roadmap-item.done::before {
-  background: var(--emerald);
-  border-color: var(--emerald);
-  box-shadow: 0 0 6px rgba(82, 122, 82, 0.4);
-}
-
-.roadmap-item.phase-teal::before { border-color: var(--teal-dim); }
-.roadmap-item.phase-amber::before { border-color: var(--amber-dim); }
-.roadmap-item.phase-violet::before { border-color: var(--violet-dim); }
-
-.roadmap-item .phase {
-  font-family: var(--font-mono);
-  font-size: 0.7rem;
-  color: var(--text-dim);
-  white-space: nowrap;
-}
-
-.roadmap-item.done .phase {
-  color: var(--emerald);
-}
-.roadmap-item.phase-teal .phase { color: var(--teal-dim); }
-.roadmap-item.phase-amber .phase { color: var(--amber-dim); }
-.roadmap-item.phase-violet .phase { color: var(--violet-dim); }
-
-.roadmap-item .phase-desc {
-  font-size: 0.92rem;
-  color: var(--text-secondary);
-}
-
-.roadmap-item.done .phase-desc {
-  color: var(--text-primary);
-}
 
 /* ===========================
    FOOTER
@@ -1168,17 +777,7 @@ footer .footer-links a {
   text-decoration: none;
   transition: color 0.2s ease;
 }
-footer .footer-links a:hover { color: var(--amber); }
 
-footer .closing {
-  font-family: var(--font-mono);
-  font-size: 0.7rem;
-  background: linear-gradient(90deg, var(--teal), var(--amber), var(--violet));
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  background-clip: text;
-  letter-spacing: 0.04em;
-}
 
 /* ===========================
    RESPONSIVE
@@ -1187,11 +786,7 @@ footer .closing {
   .problem-grid { grid-template-columns: 1fr; gap: 2rem; }
   .layers-grid { grid-template-columns: 1fr; }
   .tech-grid { grid-template-columns: 1fr; }
-  .perf-grid { grid-template-columns: 1fr; }
-  .network-grid { grid-template-columns: repeat(2, 1fr); }
-  .network-connections { display: none; }
-  .hero-line { display: none; }
-  .stack-row { grid-template-columns: 120px 1fr; }
+  .hero-content { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (max-width: 600px) {
@@ -1200,7 +795,6 @@ footer .closing {
   .site-nav { padding: 1rem 1.25rem; gap: 1rem; }
   .site-nav .wordmark { font-size: 1.2rem; }
   .hero { min-height: calc(100vh - 4rem); }
-  .network-grid { grid-template-columns: 1fr; }
   .pipeline { flex-direction: column; align-items: stretch; gap: 0; }
   .pipeline-arrow { transform: rotate(90deg); padding: 0.15rem 0; align-self: center; }
   .pipeline-node { min-width: 100%; }
@@ -1209,7 +803,7 @@ footer .closing {
   .section-road { height: 20px; }
 }
 </style>
-<noscript><style>.reveal { opacity: 1 !important; transform: none !important; } .hero .wordmark, .hero .tagline, .hero .description, .hero-actions { opacity: 1 !important; animation: none !important; }</style></noscript>
+<noscript><style>.reveal { opacity: 1 !important; transform: none !important; } .install button { display: none; }</style></noscript>
 </head>
 <body>
 
@@ -1225,22 +819,44 @@ footer .closing {
 <section class="hero">
   <div class="roman-bricks" aria-hidden="true"></div>
   <div class="container hero-content">
-    <h1 class="wordmark">Numa</h1>
-    <div class="tagline">DNS you own. Everywhere you go.</div>
-    <p class="epigraph">After Numa Pompilius, who built institutions that outlasted kings.</p>
-    <p class="description">
-      Block ads and trackers. Override DNS for development. Name your local services with <code style="font-size:0.9em;color:var(--cyan)">.numa</code> domains. A single portable binary built from scratch in Rust &mdash; no Raspberry Pi, no cloud, no account.
-    </p>
-    <div class="hero-actions">
-      <a href="#technical" class="btn btn-primary">Get Started</a>
-      <a href="#architecture" class="btn btn-ghost">Read the Architecture</a>
-      <a href="https://github.com/razvandimescu/numa" class="btn btn-ghost" target="_blank" rel="noopener">View on GitHub</a>
+    <div>
+      <h1 class="wordmark">Numa</h1>
+      <div class="tagline">DNS you own. Everywhere you go.</div>
+      <p class="description">
+        Numa blocks ads and trackers, overrides DNS for development and gives your local services <code style="font-size:0.9em;color:var(--cyan)">.numa</code> names. It is one binary, written from scratch in Rust, with no Raspberry Pi, cloud or account needed.
+      </p>
+      <div class="install">
+        <label><input type="radio" name="install" class="sr-only" checked>macOS</label>
+        <pre class="code-block"><span>brew install razvandimescu/tap/numa</span>
+<span>sudo numa install</span></pre>
+        <label><input type="radio" name="install" class="sr-only">Linux</label>
+        <pre class="code-block"><span>curl -fsSL https://raw.githubusercontent.com/razvandimescu/numa/main/install.sh | sh</span>
+<span>sudo numa install</span></pre>
+        <label><input type="radio" name="install" class="sr-only">Arch</label>
+        <pre class="code-block"><span>sudo pacman -S numa</span>
+<span>sudo numa install</span></pre>
+        <label><input type="radio" name="install" class="sr-only">Windows</label>
+        <pre class="code-block ps"><span>cd $env:TEMP</span>
+<span>curl.exe -LO https://github.com/razvandimescu/numa/releases/latest/download/numa-windows-x86_64.zip</span>
+<span>tar -xf numa-windows-x86_64.zip</span>
+<span>.\numa.exe install</span></pre>
+        <label><input type="radio" name="install" class="sr-only">Cargo</label>
+        <pre class="code-block"><span>cargo install numa</span>
+<span>sudo "$(command -v numa)" install</span></pre>
+        <button type="button" aria-live="polite">Copy commands</button>
+        <p><code>numa install</code> runs Numa as a system service, makes it your system DNS, serves <code>.numa</code> names on local ports 80 and 443 and adds a local CA to the trust store. <code>numa uninstall</code> reverses all of it. On Windows, use an administrator PowerShell and reboot after either one. Docker and Nix: <a href="https://github.com/razvandimescu/numa#install">see the README</a>.</p>
+        <details>
+          <summary>Before you install</summary>
+          <ul>
+            <li>On macOS and Linux, other devices on your network can use Numa as their DNS too. <code>[server] allow_from</code> limits who can.</li>
+            <li>If Numa stops, launchd, systemd or the Windows service manager restarts it. Until it is back, DNS lookups fail.</li>
+            <li>Settings live in one file that <code>numa config edit</code> opens. The dashboard is at <code>localhost:5380</code>. From another device it asks for the token that <code>sudo numa token</code> prints.</li>
+            <li>For an iPhone, set <code>[mobile] enabled = true</code> and run <code>numa setup-phone</code>.</li>
+          </ul>
+        </details>
+      </div>
     </div>
-  </div>
-  <div class="hero-line" aria-hidden="true">
-    <div class="dot"></div>
-    <div class="dot"></div>
-    <div class="dot"></div>
+    <img class="hero-shot" src="/hero-dashboard.webp" width="1600" height="1227" alt="The Numa dashboard: query totals, cache hit rate, blocked trackers, recent queries and .numa services" fetchpriority="high">
   </div>
 </section>
 
@@ -1250,24 +866,23 @@ footer .closing {
 <section class="problem">
   <div class="container">
     <div class="reveal">
-      <div class="section-label" style="color: var(--rose)">The Problem</div>
+      <div class="section-label" style="color: var(--rose)">The problem</div>
       <h2>DNS is a single point of control</h2>
     </div>
     <div class="problem-grid">
       <div class="problem-text reveal reveal-delay-1">
-        <p>Every time you visit a website, you ask a DNS resolver where to go. That resolver sees every domain you visit, when, and how often. Your ISP logs these queries by default.</p>
-        <p>Ad blockers work in one browser. Pi-hole needs a Raspberry Pi. Your local dev services live at <code>localhost:5173</code> and you can never remember which port is which.</p>
-        <p>DNS is the foundation of everything you do on the internet, but the tools for controlling it locally are either too complex (dnsmasq + nginx + mkcert) or too limited (cloud-only, appliance-only).</p>
+        <p>Every time you visit a website, you ask a DNS resolver where to go. That resolver sees every domain you visit, when and how often. Your ISP logs these queries by default.</p>
+        <p>A browser ad blocker covers one browser and Pi-hole needs a machine that stays on. Local dev services live at <code>localhost:5173</code> and it is hard to remember which port is which.</p>
+        <p>Doing all of this locally usually means wiring dnsmasq, nginx and mkcert together. The simpler options run in someone else&rsquo;s cloud or on a dedicated appliance.</p>
       </div>
       <div class="dns-diagram reveal reveal-delay-2">
         <div class="dns-node"><span class="node-dot dim"></span>Your browser</div>
-        <div class="dns-node"><span class="node-dot dim"></span>Your ISP / OS resolver</div>
-        <div class="dns-arrows">|</div>
+        <div class="dns-arrows" aria-hidden="true">|</div>
         <div class="bottleneck-label">Single point of failure</div>
-        <div class="dns-node central"><span class="node-dot red"></span>Cloudflare 1.1.1.1 / Google 8.8.8.8</div>
-        <div class="dns-arrows">|</div>
+        <div class="dns-node central"><span class="node-dot red"></span>Your ISP or a public resolver (1.1.1.1 / 8.8.8.8)</div>
+        <div class="dns-arrows" aria-hidden="true">|</div>
         <div class="dns-node"><span class="node-dot dim"></span>ICANN root servers</div>
-        <div class="dns-node"><span class="node-dot dim"></span>TLD registrars (.com, .io, ...)</div>
+        <div class="dns-node"><span class="node-dot dim"></span>TLD nameservers (.com, .io, &hellip;)</div>
         <div class="dns-node"><span class="node-dot dim"></span>Authoritative nameservers</div>
       </div>
     </div>
@@ -1280,47 +895,48 @@ footer .closing {
 <section id="layers">
   <div class="container">
     <div class="reveal">
-      <div class="section-label">How It Works</div>
+      <div class="section-label">How it works</div>
       <h2>What it does today</h2>
-      <p class="lead">A DNS resolver with caching, ad blocking, local service domains, and a REST API. Optional recursive resolution with DNSSEC. Everything runs in a single binary.</p>
+      <p class="lead">A DNS resolver with caching, ad blocking, local service domains and a REST API. Optional recursive resolution with DNSSEC. Everything runs in a single binary.</p>
     </div>
     <div class="layers-grid">
       <div class="layer-card reveal reveal-delay-1">
         <div class="layer-badge">Layer 1</div>
-        <h3>Resolve &amp; Protect</h3>
+        <h3>Resolve &amp; protect</h3>
         <ul>
-          <li>Forward mode by default &mdash; transparent proxy to your existing DNS, with caching</li>
-          <li>Ad &amp; tracker blocking &mdash; Hagezi Pro, zero config</li>
-          <li>Recursive resolution &mdash; opt-in, resolve from root nameservers, no upstream needed</li>
-          <li>DNSSEC validation &mdash; chain-of-trust + NSEC/NSEC3 denial proofs (RSA, ECDSA, Ed25519)</li>
-          <li>DNS-over-TLS listener &mdash; encrypted DNS for phones and strict clients (RFC 7858 with ALPN defense)</li>
-          <li>Hostile-network resilience &mdash; TCP fallback with UDP auto-disable when ISPs block port 53</li>
-          <li>TTL-aware caching (sub-ms lookups)</li>
-          <li>Single binary, portable &mdash; macOS, Linux, and Windows</li>
+          <li>Forward mode by default: transparent proxy to your existing DNS, with caching</li>
+          <li>Ad &amp; tracker blocking: Hagezi Pro, zero config</li>
+          <li>Recursive resolution: opt-in, resolve from root nameservers, no upstream needed</li>
+          <li>DNSSEC validation in recursive mode: chain-of-trust + NSEC/NSEC3 denial proofs (RSA, ECDSA, Ed25519)</li>
+          <li>Encrypted upstreams: DoH, DoT, or ODoH through a relay so no single server sees both your IP and your queries</li>
+          <li>DNS-over-TLS listener: encrypted DNS for phones and strict clients (RFC 7858 with ALPN defense)</li>
+          <li>Hostile-network resilience: TCP fallback with UDP auto-disable when ISPs block port 53</li>
+          <li>Caching that honors each record&rsquo;s time to live (TTL)</li>
+          <li>One portable binary for macOS, Linux and Windows</li>
         </ul>
       </div>
       <div class="layer-card reveal reveal-delay-2">
         <div class="layer-badge">Layer 2</div>
-        <h3>Developer Tools</h3>
+        <h3>Developer tools</h3>
         <ul>
-          <li>Local service proxy &mdash; <code>frontend.numa</code> instead of <code>localhost:5173</code></li>
-          <li>Path-based routing &mdash; <code>app.numa/api</code> &rarr; <code>:5001</code></li>
+          <li>Local service proxy: <code>frontend.numa</code> instead of <code>localhost:5173</code></li>
+          <li>Path-based routing: <code>app.numa/api</code> &rarr; <code>:5001</code></li>
           <li>Ephemeral DNS overrides with auto-revert</li>
-          <li>LAN service discovery via mDNS</li>
-          <li>Conditional forwarding &mdash; plays nice with Tailscale/VPN split-DNS</li>
-          <li>REST API &mdash; script everything, automate anything</li>
+          <li>LAN service discovery via multicast DNS (mDNS)</li>
+          <li>Conditional forwarding: follows the split-DNS rules that Tailscale or a VPN sets up</li>
+          <li>REST API for overrides, services, blocking and the query log</li>
           <li>Live dashboard with real-time stats and controls</li>
         </ul>
       </div>
       <div class="layer-card reveal reveal-delay-3">
-        <div class="layer-badge">The Vision</div>
-        <h3>Self-Sovereign DNS</h3>
+        <div class="layer-badge">Next</div>
+        <h3>Your friends&rsquo; services under .numa</h3>
         <ul>
-          <li>pkarr integration &mdash; DNS via Mainline DHT, no registrar needed</li>
-          <li>Global <code>.numa</code> names &mdash; self-publish, DHT-backed</li>
-          <li>.onion bridge &mdash; human-readable names for Tor hidden services</li>
-          <li>Ed25519 same-key binding &mdash; zero new trust assumptions</li>
-          <li>No blockchain required for core naming</li>
+          <li><code>wiki.alice.numa</code> opens Alice&rsquo;s wiki, the way <code>frontend.numa</code> opens yours</li>
+          <li><code>numa friend grant alice wiki</code> shares one service, not your whole network</li>
+          <li>A friend is a name plus an Ed25519 key. No account on either side.</li>
+          <li>Direct through NAT by hole punching, or through a relay that only sees encrypted traffic</li>
+          <li>Built on <a href="https://github.com/razvandimescu/natty">natty</a>, an open-source NAT traversal library by the same author</li>
         </ul>
       </div>
     </div>
@@ -1335,27 +951,27 @@ footer .closing {
     <div class="reveal">
       <div class="section-label">Architecture</div>
       <h2>Resolution pipeline</h2>
-      <p class="lead">Every query walks through the same deterministic pipeline. Local data takes priority; the network is the fallback.</p>
+      <p class="lead">Every query goes through the same steps in the same order. Local data comes first and the network is the fallback.</p>
     </div>
 
     <div class="reveal reveal-delay-1">
       <div class="pipeline">
         <div class="pipeline-node"><div class="pipeline-box hl-teal">Query</div></div>
-        <span class="pipeline-arrow">&rarr;</span>
+        <span class="pipeline-arrow" aria-hidden="true">&rarr;</span>
         <div class="pipeline-node"><div class="pipeline-box highlight">Overrides</div></div>
-        <span class="pipeline-arrow">&rarr;</span>
+        <span class="pipeline-arrow" aria-hidden="true">&rarr;</span>
         <div class="pipeline-node"><div class="pipeline-box hl-cyan">.numa TLD</div></div>
-        <span class="pipeline-arrow">&rarr;</span>
+        <span class="pipeline-arrow" aria-hidden="true">&rarr;</span>
         <div class="pipeline-node"><div class="pipeline-box">Blocklist</div></div>
-        <span class="pipeline-arrow">&rarr;</span>
-        <div class="pipeline-node"><div class="pipeline-box">Local Zones</div></div>
-        <span class="pipeline-arrow">&rarr;</span>
+        <span class="pipeline-arrow" aria-hidden="true">&rarr;</span>
+        <div class="pipeline-node"><div class="pipeline-box">Local zones</div></div>
+        <span class="pipeline-arrow" aria-hidden="true">&rarr;</span>
         <div class="pipeline-node"><div class="pipeline-box">Cache</div></div>
-        <span class="pipeline-arrow">&rarr;</span>
-        <div class="pipeline-node"><div class="pipeline-box hl-violet">Recursive / Forward (DoH)</div></div>
-        <span class="pipeline-arrow">&rarr;</span>
-        <div class="pipeline-node"><div class="pipeline-box highlight">DNSSEC Validate</div></div>
-        <span class="pipeline-arrow">&rarr;</span>
+        <span class="pipeline-arrow" aria-hidden="true">&rarr;</span>
+        <div class="pipeline-node"><div class="pipeline-box hl-violet">Recursive / forward</div></div>
+        <span class="pipeline-arrow" aria-hidden="true">&rarr;</span>
+        <div class="pipeline-node"><div class="pipeline-box highlight">DNSSEC (recursive)</div></div>
+        <span class="pipeline-arrow" aria-hidden="true">&rarr;</span>
         <div class="pipeline-node"><div class="pipeline-box hl-emerald">Respond</div></div>
       </div>
     </div>
@@ -1371,6 +987,7 @@ footer .closing {
     <div class="reveal">
       <div class="section-label">Comparison</div>
       <h2>Why Numa is different</h2>
+        <p class="lead">How Numa compares with Pi-hole, AdGuard Home and Unbound, three common self-hosted resolvers.</p>
     </div>
     <div class="comparison-wrapper reveal reveal-delay-1">
       <table class="comparison-table">
@@ -1379,108 +996,74 @@ footer .closing {
           <tr>
             <th></th>
             <th>Pi-hole</th>
-            <th>NextDNS</th>
-            <th>Cloudflare</th>
             <th>AdGuard Home</th>
+            <th>Unbound</th>
             <th>Numa</th>
           </tr>
         </thead>
         <tbody>
           <tr>
-            <td>Recursive resolver</td>
-            <td class="cross">No (needs Unbound)</td>
-            <td class="cross">Cloud only</td>
-            <td class="cross">Cloud only</td>
+            <td>Resolver cannot link your IP to your lookups (ODoH)</td>
+            <td class="muted">With dnscrypt-proxy</td>
             <td class="cross">No</td>
-            <td class="check">Root hints + full DNSSEC</td>
+            <td class="cross">No</td>
+            <td class="check">Built in</td>
+          </tr>
+          <tr>
+            <td>Local service proxy + auto TLS</td>
+            <td class="cross">No</td>
+            <td class="cross">No</td>
+            <td class="cross">No</td>
+            <td class="check"><code>.numa</code> domains, HTTPS, WebSocket</td>
+          </tr>
+          <tr>
+            <td>Overrides with auto-revert</td>
+            <td class="cross">No</td>
+            <td class="cross">No</td>
+            <td class="cross">No</td>
+            <td class="check">REST API, scriptable</td>
+          </tr>
+          <tr>
+            <td>Recursive resolver</td>
+            <td class="cross">No</td>
+            <td class="cross">No</td>
+            <td class="check">Yes</td>
+            <td class="check">Yes</td>
           </tr>
           <tr>
             <td>DNSSEC validation</td>
-            <td class="muted">Passthrough</td>
-            <td class="muted">Cloud only</td>
-            <td class="muted">Cloud only</td>
-            <td class="muted">Passthrough</td>
-            <td class="check">Full chain-of-trust</td>
+            <td class="check">Yes</td>
+            <td class="muted">Relies on upstream</td>
+            <td class="check">Yes</td>
+            <td class="check">Yes (recursive mode)</td>
           </tr>
           <tr>
-            <td>Ad &amp; tracker blocking</td>
+            <td>Ad blocking</td>
             <td class="check">Yes</td>
             <td class="check">Yes</td>
-            <td class="muted">Limited</td>
+            <td class="cross">No</td>
             <td class="check">Yes</td>
-            <td class="check">Hagezi Pro</td>
           </tr>
           <tr>
-            <td>Portable (travels with laptop)</td>
-            <td class="cross">No (Raspberry Pi)</td>
-            <td class="muted">Cloud only</td>
-            <td class="muted">Cloud only</td>
-            <td class="cross">No (network appliance)</td>
-            <td class="check">Single binary</td>
+            <td>Per-client rules</td>
+            <td class="check">Groups</td>
+            <td class="check">Yes</td>
+            <td class="check">Views / tags</td>
+            <td class="check">By CIDR, config file only</td>
           </tr>
           <tr>
-            <td>Developer overrides</td>
+            <td>Web admin UI</td>
+            <td class="check">Full</td>
+            <td class="check">Full</td>
             <td class="cross">No</td>
-            <td class="cross">No</td>
-            <td class="cross">No</td>
-            <td class="cross">No</td>
-            <td class="check">REST API + auto-expiry</td>
+            <td class="check">Dashboard</td>
           </tr>
           <tr>
-            <td>Local service proxy</td>
-            <td class="cross">No</td>
-            <td class="cross">No</td>
-            <td class="cross">No</td>
-            <td class="cross">No</td>
-            <td class="check">.numa domains + WebSocket</td>
-          </tr>
-          <tr>
-            <td>Data stays local</td>
-            <td class="check">Yes</td>
-            <td class="cross">Cloud</td>
-            <td class="cross">Cloud</td>
-            <td class="check">Yes</td>
-            <td class="check">100% local</td>
-          </tr>
-          <tr>
-            <td>Live dashboard</td>
-            <td class="check">Yes</td>
-            <td class="check">Yes</td>
-            <td class="cross">No</td>
-            <td class="check">Yes</td>
-            <td class="check">Real-time + controls</td>
-          </tr>
-          <tr>
-            <td>DNS-over-HTTPS upstream</td>
-            <td class="cross">No</td>
-            <td class="check">Yes</td>
-            <td class="check">Yes</td>
-            <td class="cross">No</td>
-            <td class="check">Built in (HTTP/2 + rustls)</td>
-          </tr>
-          <tr>
-            <td>DNS-over-TLS listener</td>
-            <td class="cross">No</td>
-            <td class="muted">Cloud only</td>
-            <td class="muted">Cloud only</td>
-            <td class="check">Yes (cert required)</td>
-            <td class="check">Self-signed or BYO</td>
-          </tr>
-          <tr>
-            <td>Conditional forwarding</td>
-            <td class="cross">No</td>
-            <td class="cross">No</td>
-            <td class="cross">No</td>
-            <td class="muted">Manual</td>
-            <td class="check">Auto-detects Tailscale/VPN</td>
-          </tr>
-          <tr>
-            <td>Zero config needed</td>
-            <td class="cross">Complex setup</td>
-            <td class="check">Yes</td>
-            <td class="check">Yes</td>
-            <td class="cross">Docker/setup</td>
-            <td class="check">Works out of the box</td>
+            <td>Maturity</td>
+            <td class="check">Mature</td>
+            <td class="check">Mature</td>
+            <td class="check">Mature</td>
+            <td>New</td>
           </tr>
         </tbody>
       </table>
@@ -1490,172 +1073,39 @@ footer .closing {
 
 <div class="section-road" aria-hidden="true"><div class="roman-bricks"></div></div>
 
-<!-- ==================== PERFORMANCE ==================== -->
-<section class="perf-section" id="performance">
-  <div class="container">
-    <div class="reveal">
-      <div class="section-label" style="color: var(--emerald)">Performance</div>
-      <h2>Measured, not claimed</h2>
-      <p class="lead">Benchmarked with <code style="font-size:0.85em">dig</code> against public resolvers on the same machine. Cached queries resolve in under a microsecond.</p>
-    </div>
-
-    <div class="perf-grid">
-      <div class="reveal reveal-delay-1">
-        <div class="perf-table-wrapper">
-          <table class="perf-table">
-            <caption class="sr-only">DNS resolver latency comparison</caption>
-            <thead>
-              <tr>
-                <th>Resolver</th>
-                <th>Avg</th>
-                <th>P50</th>
-                <th>P99</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr class="perf-highlight">
-                <td>Numa (cached)</td>
-                <td>&lt;1ms</td>
-                <td>&lt;1ms</td>
-                <td>&lt;1ms</td>
-              </tr>
-              <tr>
-                <td>Numa (cold)</td>
-                <td>9ms</td>
-                <td>9ms</td>
-                <td>18ms</td>
-              </tr>
-              <tr>
-                <td>System resolver</td>
-                <td>9ms</td>
-                <td>8ms</td>
-                <td>44ms</td>
-              </tr>
-              <tr>
-                <td>Quad9</td>
-                <td>15ms</td>
-                <td>13ms</td>
-                <td>43ms</td>
-              </tr>
-              <tr>
-                <td>Cloudflare</td>
-                <td>19ms</td>
-                <td>14ms</td>
-                <td>132ms</td>
-              </tr>
-              <tr>
-                <td>Google</td>
-                <td>22ms</td>
-                <td>17ms</td>
-                <td>37ms</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-
-        <div class="perf-bar-group">
-          <div class="perf-bar-row">
-            <span class="perf-bar-label">Numa</span>
-            <div class="perf-bar-track"><div class="perf-bar-fill emerald" style="width: 2%"></div></div>
-            <span class="perf-bar-ms">&lt;1ms</span>
-          </div>
-          <div class="perf-bar-row">
-            <span class="perf-bar-label">System</span>
-            <div class="perf-bar-track"><div class="perf-bar-fill dim" style="width: 20%"></div></div>
-            <span class="perf-bar-ms">9ms</span>
-          </div>
-          <div class="perf-bar-row">
-            <span class="perf-bar-label">Quad9</span>
-            <div class="perf-bar-track"><div class="perf-bar-fill dim" style="width: 33%"></div></div>
-            <span class="perf-bar-ms">15ms</span>
-          </div>
-          <div class="perf-bar-row">
-            <span class="perf-bar-label">Cloudflare</span>
-            <div class="perf-bar-track"><div class="perf-bar-fill dim" style="width: 42%"></div></div>
-            <span class="perf-bar-ms">19ms</span>
-          </div>
-          <div class="perf-bar-row">
-            <span class="perf-bar-label">Google</span>
-            <div class="perf-bar-track"><div class="perf-bar-fill dim" style="width: 49%"></div></div>
-            <span class="perf-bar-ms">22ms</span>
-          </div>
-        </div>
-      </div>
-
-      <div class="perf-sidebar reveal reveal-delay-2">
-        <div class="perf-stat">
-          <div class="perf-stat-value emerald">689 ns</div>
-          <div class="perf-stat-label">Cached round-trip &mdash; parse query, cache lookup, serialize response</div>
-        </div>
-        <div class="perf-stat">
-          <div class="perf-stat-value teal">2.0M</div>
-          <div class="perf-stat-label">Queries per second (single-threaded pipeline throughput, batched)</div>
-        </div>
-        <div class="perf-stat">
-          <div class="perf-stat-value amber">0 allocations</div>
-          <div class="perf-stat-label">Heap allocations in the I/O path &mdash; 4KB stack buffers, inline serialization</div>
-        </div>
-        <div class="perf-stat">
-          <div class="perf-stat-value teal">174 ns</div>
-          <div class="perf-stat-label">ECDSA P-256 signature verification (DNSSEC). RSA/SHA-256: 10.9&micro;s. DS digest: 257ns.</div>
-        </div>
-        <div class="perf-stat">
-          <div class="perf-stat-value emerald">~90 ms</div>
-          <div class="perf-stat-label">Cold-cache DNSSEC validation &mdash; only 1 network fetch needed (TLD chain pre-warmed on startup)</div>
-        </div>
-
-        <p class="perf-note">
-          Cold queries match system resolver speed &mdash; the bottleneck is upstream RTT, not Numa. We don't claim to be faster when the network is the limit.
-          <br><br>
-          Benchmarks are reproducible: <code style="font-size:0.85em">cargo bench</code> for micro-benchmarks, <code style="font-size:0.85em">python3 bench/dns-bench.sh</code> for end-to-end.
-          <a href="https://github.com/razvandimescu/numa/tree/main/bench">Methodology &rarr;</a>
-        </p>
-      </div>
-    </div>
-  </div>
-</section>
-
-<div class="section-road on-surface" aria-hidden="true"><div class="roman-bricks"></div></div>
-
 <!-- ==================== TECHNICAL ==================== -->
 <section id="technical">
   <div class="container">
     <div class="reveal">
-      <div class="section-label">Under the Hood</div>
+      <div class="section-label">Under the hood</div>
       <h2>Technical details</h2>
+        <p class="lead">What Numa is built with and the ports it listens on.</p>
     </div>
     <div class="tech-grid">
       <dl class="tech-specs reveal reveal-delay-1">
         <dt>Runtime</dt>
         <dd>Rust + tokio async (rt-multi-thread)</dd>
 
-        <dt>DNS Libraries</dt>
-        <dd>Zero &mdash; wire protocol parsed from scratch</dd>
+        <dt>DNS libraries</dt>
+        <dd>None, direct or transitive. The wire protocol is parsed from scratch (see <a href="https://github.com/razvandimescu/numa/blob/main/Cargo.toml">Cargo.toml</a>).</dd>
 
-        <dt>Resolution Modes</dt>
-        <dd>Recursive (iterative from root hints, CNAME chasing, glue extraction) or Forward (DoH / plain UDP)</dd>
+        <dt>Resolution modes</dt>
+        <dd>Forward (DoH, DoT or plain UDP upstreams), recursive (iterative from root hints, with DNSSEC), ODoH through a relay, or auto (recursive when the root servers answer, forward otherwise)</dd>
 
         <dt>Listeners</dt>
-        <dd>UDP:53 + TCP:53 (plain DNS), DoT:853 (RFC 7858 + ALPN), HTTP proxy :80 / HTTPS proxy :443, dashboard :5380</dd>
+        <dd>UDP:53 + TCP:53 (plain DNS), DoT:853 (RFC 7858 + ALPN), HTTP proxy :80 / HTTPS proxy :443 with DoH at /dns-query, dashboard :5380</dd>
 
+        <dt>Benchmarks</dt>
+        <dd>The micro-benchmarks and the end-to-end comparison script are described in <a href="https://github.com/razvandimescu/numa/tree/main/bench">bench/</a>.</dd>
         <dt>DNSSEC</dt>
-        <dd>Chain-of-trust via ring &mdash; RSA/SHA-256, RSA/SHA-512, ECDSA P-256, ECDSA P-384, Ed25519. NSEC/NSEC3 denial proofs. EDNS0 DO bit, 1232-byte payload (DNS Flag Day 2020).</dd>
+        <dd>Chain of trust checked with aws-lc-rs: RSA/SHA-256, RSA/SHA-512, ECDSA P-256, ECDSA P-384, Ed25519. NSEC/NSEC3 denial proofs. EDNS0 DO bit, 1232-byte payload (DNS Flag Day 2020).</dd>
 
-        <dt>Dependencies</dt>
-        <dd>A focused set &mdash; tokio, axum, hyper, ring (DNSSEC), reqwest (DoH), rcgen + rustls + tokio-rustls (TLS/DoT), socket2 (multicast), serde. No transitive DNS library.</dd>
 
-        <dt>Packet Format</dt>
+        <dt>Packet format</dt>
         <dd>RFC 1035 compliant. EDNS0 OPT pseudo-record. Parses A, AAAA, NS, CNAME, MX, SOA, SRV, HTTPS, DNSKEY, DS, RRSIG, NSEC, NSEC3.</dd>
 
-        <dt>Concurrency</dt>
-        <dd>Arc&lt;ServerCtx&gt; + RwLock for reads, Mutex for writes (never across .await)</dd>
       </dl>
       <div class="code-block reveal reveal-delay-2">
-<span class="comment"># Install (pick one)</span>
-<span class="prompt">$</span> <span class="cmd">brew install</span> razvandimescu/tap/numa
-<span class="prompt">$</span> <span class="cmd">cargo install</span> numa
-<span class="prompt">$</span> <span class="cmd">curl</span> <span class="flag">-fsSL</span> https://raw.githubusercontent.com/razvandimescu/numa/main/install.sh <span class="flag">|</span> <span class="cmd">sh</span>
-
 <span class="comment"># Run</span>
 <span class="prompt">$</span> <span class="cmd">sudo numa</span>                          <span class="comment"># bind :53, :80, :443, :853, :5380</span>
 <span class="prompt">$</span> <span class="cmd">dig</span> <span class="flag">@127.0.0.1</span> google.com         <span class="comment"># test resolution</span>
@@ -1668,92 +1118,18 @@ footer .closing {
   </div>
 </section>
 
-<div class="section-road" aria-hidden="true"><div class="roman-bricks"></div></div>
-
-<!-- ==================== ROADMAP ==================== -->
-<section class="roadmap">
-  <div class="container">
-    <div class="reveal">
-      <div class="section-label">Roadmap</div>
-      <h2>Where we're going</h2>
-    </div>
-    <div class="roadmap-list reveal reveal-delay-1">
-      <div class="roadmap-item done">
-        <span class="phase">Phase 0</span>
-        <span class="phase-desc">DNS proxy core &mdash; zones, caching, forwarding, async tokio runtime</span>
-      </div>
-      <div class="roadmap-item done">
-        <span class="phase">Phase 1</span>
-        <span class="phase-desc">Override layer + REST API for programmatic DNS control</span>
-      </div>
-      <div class="roadmap-item done">
-        <span class="phase">Phase 2</span>
-        <span class="phase-desc">Ad &amp; tracker blocking &mdash; Hagezi Pro, live dashboard, one-click allowlist</span>
-      </div>
-      <div class="roadmap-item done">
-        <span class="phase">Phase 3</span>
-        <span class="phase-desc">System integration &mdash; auto-discovery of OS DNS routing, one-command install</span>
-      </div>
-      <div class="roadmap-item done">
-        <span class="phase">Phase 4</span>
-        <span class="phase-desc">Local service proxy &mdash; .numa domains, HTTP/HTTPS reverse proxy, auto TLS, WebSocket</span>
-      </div>
-      <div class="roadmap-item done">
-        <span class="phase">Phase 5</span>
-        <span class="phase-desc">DNS-over-HTTPS &mdash; encrypted upstream, HTTP/2 connection pooling</span>
-      </div>
-      <div class="roadmap-item done">
-        <span class="phase">Phase 6</span>
-        <span class="phase-desc">Recursive resolution &mdash; resolve from root nameservers, no upstream dependency</span>
-      </div>
-      <div class="roadmap-item done">
-        <span class="phase">Phase 7</span>
-        <span class="phase-desc">DNSSEC validation &mdash; chain-of-trust, NSEC/NSEC3 denial proofs, RSA + ECDSA + Ed25519</span>
-      </div>
-      <div class="roadmap-item done">
-        <span class="phase">Phase 8</span>
-        <span class="phase-desc">Hostile-network resilience &mdash; TCP fallback with UDP auto-disable when ISPs block :53, RFC 7816 query minimization</span>
-      </div>
-      <div class="roadmap-item done">
-        <span class="phase">Phase 9</span>
-        <span class="phase-desc">Windows support &mdash; cross-platform install/uninstall, <code>netsh</code> DNS config, service integration</span>
-      </div>
-      <div class="roadmap-item done">
-        <span class="phase">Phase 10</span>
-        <span class="phase-desc">DNS-over-TLS listener (RFC 7858) &mdash; ALPN enforcement, persistent connections, self-signed or BYO cert</span>
-      </div>
-      <div class="roadmap-item done">
-        <span class="phase">Phase 11</span>
-        <span class="phase-desc">Oblivious DoH (RFC 9230) &mdash; anonymized client mode + public relay (<code>numa relay</code>), no party sees who-asked and what-asked</span>
-      </div>
-      <div class="roadmap-item phase-teal">
-        <span class="phase">Phase 12</span>
-        <span class="phase-desc">pkarr integration &mdash; self-sovereign DNS via Mainline DHT, no registrar needed</span>
-      </div>
-      <div class="roadmap-item phase-teal">
-        <span class="phase">Phase 13</span>
-        <span class="phase-desc">Global .numa names &mdash; self-publish, DHT-backed, first-come-first-served</span>
-      </div>
-      <div class="roadmap-item phase-teal">
-        <span class="phase">Phase 14</span>
-        <span class="phase-desc">.onion bridge &mdash; human-readable Tor naming via Ed25519 same-key binding</span>
-      </div>
-    </div>
-  </div>
-</section>
 
 <!-- ==================== FOOTER ==================== -->
 <footer>
   <div class="container">
     <p class="origin reveal">
-      Named after Numa Pompilius &mdash; the second king of Rome who established the institutions, laws, and religious practices that outlasted the monarchy itself.
+      Named after Numa Pompilius, the second king of Rome, who established the institutions, laws and religious practices that outlasted the monarchy itself. Then the dashboard landed at numa.numa. Yes, like the song.
     </p>
     <div class="footer-links reveal reveal-delay-1">
       <a href="https://github.com/razvandimescu/numa" target="_blank" rel="noopener">GitHub</a>
       <a href="/blog/">Blog</a>
       <a href="https://github.com/razvandimescu/numa/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a>
     </div>
-    <p class="closing reveal reveal-delay-2">Built from scratch in Rust. No dependencies on trust.</p>
   </div>
 </footer>
 
@@ -1771,6 +1147,12 @@ const observer = new IntersectionObserver((entries) => {
 });
 
 document.querySelectorAll('.reveal').forEach(el => observer.observe(el));
+
+document.querySelector('.install button').onclick = async function () {
+  await navigator.clipboard.writeText(document.querySelector('.install label:has(:checked) + pre').textContent);
+  this.textContent = 'Copied';
+  setTimeout(() => { this.textContent = 'Copy commands'; }, 1500);
+};
 </script>
 
 </body>
