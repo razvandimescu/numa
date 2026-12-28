@@ -847,6 +847,14 @@ where
     Ok(data)
 }
 
+fn query_without_edns(wire: &[u8]) -> Option<Vec<u8>> {
+    let mut query = DnsPacket::from_buffer(&mut BytePacketBuffer::from_bytes(wire)).ok()?;
+    query.edns.take()?;
+    let mut out = BytePacketBuffer::new();
+    query.write(&mut out).ok()?;
+    Some(out.filled().to_vec())
+}
+
 fn upstream_query(wire: &[u8], transport: UpstreamTransport) -> Vec<u8> {
     use UpstreamTransport::*;
     let mut sent = match transport {
@@ -915,17 +923,20 @@ pub async fn forward_query_raw(
     if matches!(upstream, Upstream::Udp(_)) && !udp_reply_answers_question(&sent, &resp) {
         return Err("plain-UDP upstream answered a different question".into());
     }
+    let plain = matches!(upstream, Upstream::Udp(_) | Upstream::Tcp(_));
+    if plain && crate::wire::rejects_edns(&resp) {
+        if let Some(bare) = query_without_edns(wire) {
+            let budget = timeout_duration.saturating_sub(start.elapsed());
+            return timeout(budget, Box::pin(forward_query_raw(&bare, upstream, budget))).await?;
+        }
+    }
     if crate::wire::is_truncated(&resp) {
         let Upstream::Udp(addr) = upstream else {
             return Err("upstream truncated a stream-transport reply".into());
         };
         let budget = timeout_duration.saturating_sub(start.elapsed());
-        let retry = crate::wire::maximize_payload(&sent);
-        let full = timeout(budget, forward_tcp_raw(&retry, *addr, budget)).await??;
-        resp = usable_reply(&sent, full)?;
-        if crate::wire::is_truncated(&resp) {
-            return Err("upstream truncated the TCP retry".into());
-        }
+        let tcp = Upstream::Tcp(*addr);
+        return timeout(budget, Box::pin(forward_query_raw(wire, &tcp, budget))).await?;
     }
     resp[..2].copy_from_slice(&wire[..2]);
     Ok(resp)
@@ -2454,6 +2465,82 @@ mod tests {
             assert_eq!(&padding[..4], &[0, 12, 0, (padding.len() - 4) as u8]);
             assert!(padding[4..].iter().all(|b| *b == 0));
             assert_eq!(parse(&resp), cookie);
+        }
+    }
+
+    fn query_with_opt() -> Vec<u8> {
+        crate::wire::ensure_do_bit(&to_wire(&make_query())).into_owned()
+    }
+
+    #[tokio::test]
+    async fn udp_formerr_with_edns_retries_without_edns() {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            for _ in 0..2 {
+                let (n, src) = sock.recv_from(&mut buf).await.unwrap();
+                let query =
+                    DnsPacket::from_buffer(&mut BytePacketBuffer::from_bytes(&buf[..n])).unwrap();
+                let had_edns = query.edns.is_some();
+                seen_tx.send(had_edns).unwrap();
+                let rcode = if had_edns {
+                    ResultCode::FORMERR
+                } else {
+                    ResultCode::NOERROR
+                };
+                let response = DnsPacket::response_from(&query, rcode);
+                let reply = to_wire(&response);
+                sock.send_to(&reply, src).await.unwrap();
+            }
+        });
+
+        let query = make_query();
+        let wire = crate::wire::ensure_do_bit(&to_wire(&query)).into_owned();
+        let response = forward_query_raw(&wire, &Upstream::Udp(addr), Duration::from_secs(2))
+            .await
+            .expect("EDNS-free retry should return the successful reply");
+
+        assert_eq!(crate::wire::full_rcode(&response), 0);
+        assert_eq!(seen_rx.recv().await, Some(true));
+        assert_eq!(seen_rx.recv().await, Some(false));
+    }
+
+    #[tokio::test]
+    async fn tcp_formerr_with_edns_retries_without_edns() {
+        let query = make_query();
+        let rejection = to_wire(&DnsPacket::response_from(&query, ResultCode::FORMERR));
+        let answer = to_wire(&make_response(&query));
+        let addr = crate::testutil::udp_tcp_upstream(truncated_response(&query), move |query| {
+            let has_opt = query[11] > 0;
+            if has_opt { &rejection } else { &answer }.clone()
+        })
+        .await;
+
+        for upstream in [Upstream::Udp(addr), Upstream::Tcp(addr)] {
+            let resp = forward_query_raw(&query_with_opt(), &upstream, Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert_eq!(
+                crate::wire::rcode(&resp),
+                ResultCode::NOERROR as u8,
+                "{upstream}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_plain_reply_to_our_question_causes_a_retry() {
+        let mut formerr = DnsPacket::response_from(&make_query(), ResultCode::FORMERR);
+        let encrypted = doh_upstream(to_wire(&formerr)).await;
+        formerr.questions[0].name = "other.example".to_string();
+        let (addr, asked) = crate::testutil::recording_upstream(formerr).await;
+
+        for (upstream, mut asked) in [encrypted, (Upstream::Udp(addr), asked)] {
+            let _ = forward_query_raw(&query_with_opt(), &upstream, Duration::from_secs(2)).await;
+            asked.recv().await.expect("upstream recorded the query");
+            assert!(asked.is_empty(), "{upstream} was asked again");
         }
     }
 

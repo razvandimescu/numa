@@ -138,6 +138,12 @@ pub fn full_rcode(wire: &[u8]) -> u16 {
     u16::from(upper) << 4 | u16::from(rcode(wire))
 }
 
+/// FORMERR or NOTIMP without an OPT: the server does not know EDNS (RFC 6891
+/// §7). A server that sends an OPT rejected something else.
+pub fn rejects_edns(resp: &[u8]) -> bool {
+    matches!(rcode(resp), 1 | 4) && matches!(locate_opt(resp), Ok(OptSite::End(_)))
+}
+
 /// QR=1 (RFC 1035 §4.1.1, header byte 2): the wire is a response.
 pub fn is_response(wire: &[u8]) -> bool {
     wire.get(2).is_some_and(|flags| flags & QR_FLAG != 0)
@@ -1662,6 +1668,17 @@ mod tests {
         let result = cache.lookup_wire("example.com", QueryType::A, 0);
         if let Some((_, _, f)) = result {
             assert_eq!(f, Freshness::NearExpiry);
+        }
+    }
+
+    #[test]
+    fn only_a_formerr_or_notimp_without_an_opt_rejects_edns() {
+        use ResultCode::*;
+        for (rcode, rejects) in [(FORMERR, true), (NOTIMP, true), (SERVFAIL, false)] {
+            let mut resp = DnsPacket::response_from(&DnsPacket::new(), rcode);
+            assert_eq!(rejects_edns(&to_wire(&resp)), rejects, "{rcode:?}");
+            resp.edns = Some(EdnsOpt::default());
+            assert!(!rejects_edns(&to_wire(&resp)), "{rcode:?} with an OPT");
         }
     }
 
