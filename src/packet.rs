@@ -74,6 +74,15 @@ impl DnsPacket {
         pkt
     }
 
+    pub fn query_with_do(id: u16, domain: &str, qtype: QueryType) -> DnsPacket {
+        let mut pkt = DnsPacket::query(id, domain, qtype);
+        pkt.edns = Some(EdnsOpt {
+            do_bit: true,
+            ..Default::default()
+        });
+        pkt
+    }
+
     pub fn heap_bytes(&self) -> usize {
         fn records_heap(records: &[DnsRecord]) -> usize {
             records
