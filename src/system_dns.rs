@@ -1,8 +1,6 @@
 use std::net::SocketAddr;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use std::process::Command;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 use log::info;
 
@@ -72,33 +70,9 @@ pub struct SystemDnsInfo {
     pub forwarding_rules: Vec<ForwardingRule>,
 }
 
-const NAMESERVER_MAX_AGE: Duration = Duration::from_secs(5);
-
-pub fn recent_default_nameserver() -> Option<String> {
-    static LAST: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
-    recent_or_probe(
-        &mut LAST.lock().unwrap(),
-        Instant::now(),
-        os_default_nameserver,
-    )
-}
-
-fn recent_or_probe(
-    last: &mut Option<(Instant, Option<String>)>,
-    now: Instant,
-    probe: impl FnOnce() -> Option<String>,
-) -> Option<String> {
-    match last {
-        Some((at, nameserver)) if now.duration_since(*at) < NAMESERVER_MAX_AGE => {
-            nameserver.clone()
-        }
-        _ => last.insert((now, probe())).1.clone(),
-    }
-}
-
 /// The nameserver the OS hands default (unscoped) queries to, as the OS
 /// itself reports it. `None` where numa cannot observe it (Windows).
-fn os_default_nameserver() -> Option<String> {
+pub fn os_default_nameserver() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
         parse_scutil_default_nameserver(&stdout_of(Command::new("scutil").arg("--dns")).ok()?)
@@ -2164,22 +2138,6 @@ fn untrust_ca_windows() -> Result<(), String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn nameserver_probe_is_shared_until_it_is_too_old() {
-        let start = Instant::now();
-        let mut last = None;
-        let mut ask = |secs, answer: Option<&str>| {
-            recent_or_probe(&mut last, start + Duration::from_secs(secs), || {
-                answer.map(str::to_string)
-            })
-        };
-        assert_eq!(ask(0, None), None);
-        assert_eq!(ask(4, Some("9.9.9.9")), None);
-        assert_eq!(ask(5, Some("9.9.9.9")).as_deref(), Some("9.9.9.9"));
-        assert_eq!(ask(9, Some("1.1.1.1")).as_deref(), Some("9.9.9.9"));
-        assert_eq!(ask(10, Some("1.1.1.1")).as_deref(), Some("1.1.1.1"));
-    }
-
     #[cfg(target_os = "macos")]
     #[test]
     fn parse_launchctl_program_extracts_path() {
@@ -2302,7 +2260,7 @@ mod tests {
         );
     }
 
-    // /health runs this per poll; an inherited stderr puts the child's errors in the daemon log.
+    // /system-resolver runs this per poll; an inherited stderr puts the child's errors in the daemon log.
     #[test]
     #[cfg(target_os = "linux")]
     fn command_succeeds_keeps_child_stderr_out_of_ours() {

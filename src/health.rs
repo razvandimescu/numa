@@ -137,14 +137,6 @@ pub struct HealthResponse {
     pub api: ApiBlock,
     pub ca: CaBlock,
     pub features: Vec<String>,
-    /// Absent where numa cannot observe the OS resolver (Windows).
-    pub system_resolver: Option<SystemResolverBlock>,
-}
-
-#[derive(Serialize)]
-pub struct SystemResolverBlock {
-    pub nameserver: String,
-    pub matches_listener: bool,
 }
 
 #[derive(Serialize)]
@@ -169,11 +161,7 @@ impl HealthResponse {
     /// the current LAN IP (which may change across network transitions).
     /// Pass `None` for `lan_ip` if detection fails — the response still
     /// returns 200 OK, just without the LAN address.
-    pub fn build(
-        meta: &HealthMeta,
-        lan_ip: Option<Ipv4Addr>,
-        os_nameserver: Option<String>,
-    ) -> Self {
+    pub fn build(meta: &HealthMeta, lan_ip: Option<Ipv4Addr>) -> Self {
         HealthResponse {
             status: "ok",
             version: meta.version,
@@ -197,14 +185,6 @@ impl HealthResponse {
                 fingerprint_sha256: meta.ca_fingerprint_sha256.clone(),
             },
             features: meta.features.clone(),
-            system_resolver: os_nameserver.map(|nameserver| SystemResolverBlock {
-                matches_listener: crate::system_dns::matches_numa_listener(
-                    &nameserver,
-                    lan_ip,
-                    &meta.dns_listeners,
-                ),
-                nameserver,
-            }),
         }
     }
 }
@@ -240,11 +220,7 @@ mod tests {
             ..HealthMeta::test_fixture()
         };
 
-        let response = HealthResponse::build(
-            &meta,
-            Some(Ipv4Addr::new(192, 168, 1, 50)),
-            Some("213.154.124.1".to_string()),
-        );
+        let response = HealthResponse::build(&meta, Some(Ipv4Addr::new(192, 168, 1, 50)));
         let json = serde_json::to_string(&response).unwrap();
 
         assert!(json.contains("\"status\":\"ok\""));
@@ -256,16 +232,13 @@ mod tests {
         assert!(json.contains("\"port\":8765"));
         assert!(json.contains("\"fingerprint_sha256\":\"abcd1234\""));
         assert!(json.contains("\"features\":[\"dot\",\"dnssec\"]"));
-        assert!(json.contains(
-            "\"system_resolver\":{\"nameserver\":\"213.154.124.1\",\"matches_listener\":false}"
-        ));
     }
 
     #[test]
     fn health_response_omits_dot_port_when_disabled() {
         let meta = HealthMeta::test_fixture();
 
-        let response = HealthResponse::build(&meta, None, None);
+        let response = HealthResponse::build(&meta, None);
         let json = serde_json::to_string(&response).unwrap();
 
         assert!(json.contains("\"enabled\":false"));

@@ -1456,7 +1456,7 @@ function renderCache(entries) {
 async function checkResolver() {
   const el = document.getElementById('resolverWarn');
   try {
-    const r = (await fetchJSON('/health')).system_resolver;
+    const r = await fetchJSON('/system-resolver');
     const away = r && !r.matches_listener;
     if (away) {
       el.textContent = t('resolver.elsewhere', { ns: r.nameserver }) + ' ';

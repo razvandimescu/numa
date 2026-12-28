@@ -42,6 +42,7 @@ pub fn router(ctx: Arc<ServerCtx>) -> Router {
         .route("/cache", delete(flush_cache))
         .route("/cache/{domain}", delete(flush_cache_domain))
         .route("/health", get(health))
+        .route("/system-resolver", get(system_resolver))
         .route("/blocking/stats", get(blocking_stats))
         .route("/blocking/toggle", put(blocking_toggle))
         .route("/blocking/pause", post(blocking_pause))
@@ -695,23 +696,35 @@ async fn flush_cache_domain(
     StatusCode::NO_CONTENT
 }
 
-/// Enriched `/health` handler shared between the main API and the mobile API.
-///
-/// Returns the cached `HealthMeta` assembled with live fields (LAN IP,
-/// uptime). Backward compatible with the previous minimal response in
-/// that `status` is still the first field and `"ok"` is still the value.
-/// The iOS companion app's `HealthInfo` Swift struct decodes the full
-/// response; any HTTP client asserting only on `"status"` keeps working.
 pub async fn health(State(ctx): State<Arc<ServerCtx>>) -> Json<crate::health::HealthResponse> {
     let lan_ip = Some(*ctx.lan_ip.lock().unwrap());
-    let os_nameserver = tokio::task::spawn_blocking(crate::system_dns::recent_default_nameserver)
-        .await
-        .unwrap_or(None);
     Json(crate::health::HealthResponse::build(
         &ctx.health_meta,
         lan_ip,
-        os_nameserver,
     ))
+}
+
+#[derive(Serialize)]
+struct SystemResolverResponse {
+    nameserver: String,
+    matches_listener: bool,
+}
+
+async fn system_resolver(
+    State(ctx): State<Arc<ServerCtx>>,
+) -> Json<Option<SystemResolverResponse>> {
+    let lan_ip = Some(*ctx.lan_ip.lock().unwrap());
+    let nameserver = tokio::task::spawn_blocking(crate::system_dns::os_default_nameserver)
+        .await
+        .unwrap_or(None);
+    Json(nameserver.map(|nameserver| SystemResolverResponse {
+        matches_listener: crate::system_dns::matches_numa_listener(
+            &nameserver,
+            lan_ip,
+            &ctx.health_meta.dns_listeners,
+        ),
+        nameserver,
+    }))
 }
 
 // --- Blocking handlers ---
@@ -1274,6 +1287,36 @@ mod tests {
         let body = axum::body::to_bytes(resp.into_body(), 1000).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["status"], "ok");
+    }
+
+    #[tokio::test]
+    async fn health_leaves_the_system_resolver_to_its_own_route() {
+        let (auth, _) = crate::api_auth::ensure_token(Some("secret"), std::path::Path::new(""));
+        let remote: std::net::SocketAddr = "192.0.2.1:5000".parse().unwrap();
+        let app = router(test_ctx().await)
+            .layer(axum::middleware::from_fn_with_state(
+                auth,
+                crate::api_auth::require_auth,
+            ))
+            .layer(axum::extract::connect_info::MockConnectInfo(remote));
+        let get = |path: &str, token: &str| {
+            let request = Request::get(path)
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            app.clone().oneshot(request)
+        };
+
+        let health = get("/health", "wrong").await.unwrap();
+        assert_eq!(health.status(), 200);
+        assert!(body_json(health).await.get("system_resolver").is_none());
+
+        let denied = get("/system-resolver", "wrong").await.unwrap();
+        assert_eq!(denied.status(), 401);
+        let allowed = get("/system-resolver", "secret").await.unwrap();
+        assert_eq!(allowed.status(), 200);
+        let json = body_json(allowed).await;
+        assert!(json.is_null() || json["matches_listener"].is_boolean());
     }
 
     #[tokio::test]
