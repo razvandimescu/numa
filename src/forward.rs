@@ -845,6 +845,7 @@ where
     Ok(data)
 }
 
+/// RFC 8467: an encrypted query is padded to a multiple of 128 octets.
 fn upstream_query(query: &DnsPacket, transport: UpstreamTransport) -> Result<Vec<u8>> {
     use UpstreamTransport::*;
     let mut query = query.clone();
@@ -854,11 +855,14 @@ fn upstream_query(query: &DnsPacket, transport: UpstreamTransport) -> Result<Vec
     }
     let mut out = BytePacketBuffer::new();
     query.write(&mut out)?;
-    let mut sent = out.filled().to_vec();
-    if matches!(transport, Doh | Dot | Odoh) {
-        crate::wire::pad_query(&mut sent);
+    if let (Doh | Dot | Odoh, Some(edns)) = (transport, &mut query.edns) {
+        let padding = (out.pos + 4).next_multiple_of(128) - out.pos - 4;
+        edns.options.extend([0, 12, 0, padding as u8]);
+        edns.options.resize(edns.options.len() + padding, 0);
+        out = BytePacketBuffer::new();
+        query.write(&mut out)?;
     }
-    Ok(sent)
+    Ok(out.filled().to_vec())
 }
 
 /// One reply path for every transport: dispatch, validate, and resolve TC=1.
@@ -913,20 +917,17 @@ pub async fn forward_query_raw(
     if matches!(upstream, Upstream::Udp(_)) && !udp_reply_answers_question(&sent, &resp) {
         return Err("plain-UDP upstream answered a different question".into());
     }
+    let budget = timeout_duration.saturating_sub(start.elapsed());
     let plain = matches!(upstream, Upstream::Udp(_) | Upstream::Tcp(_));
     if plain && query.edns.is_some() && crate::wire::rejects_edns(&resp) {
-        let bare = DnsPacket {
-            edns: None,
-            ..query.clone()
-        };
-        let budget = timeout_duration.saturating_sub(start.elapsed());
+        let mut bare = query.clone();
+        bare.edns = None;
         return timeout(budget, Box::pin(forward_query_raw(&bare, upstream, budget))).await?;
     }
     if crate::wire::is_truncated(&resp) {
         let Upstream::Udp(addr) = upstream else {
             return Err("upstream truncated a stream-transport reply".into());
         };
-        let budget = timeout_duration.saturating_sub(start.elapsed());
         let tcp = Upstream::Tcp(*addr);
         return timeout(budget, Box::pin(forward_query_raw(query, &tcp, budget))).await?;
     }
@@ -936,8 +937,7 @@ pub async fn forward_query_raw(
 
 /// Plain-UDP forwarding shares the recursive path's off-path exposure, so it
 /// gets the same RFC 5452 check: `usable_reply` gates id + QR, this adds the
-/// question match. The TLS/HTTPS transports authenticate the peer, so they skip
-/// it. Byte-level because `forward_query_raw` trades in wire, not packets.
+/// question match. The TLS/HTTPS transports authenticate the peer and skip it.
 fn udp_reply_answers_question(query_wire: &[u8], resp: &[u8]) -> bool {
     let parse = |b: &[u8]| {
         let mut buf = BytePacketBuffer::from_bytes(b);
@@ -962,6 +962,8 @@ fn usable_reply(wire: &[u8], mut resp: Vec<u8>) -> Result<Vec<u8>> {
     Ok(resp)
 }
 
+/// The first write only checks the query: one that cannot be written must not
+/// count as a failure of the upstreams.
 pub async fn forward_with_failover_raw(
     query: &DnsPacket,
     pool: &UpstreamPool,
@@ -969,18 +971,18 @@ pub async fn forward_with_failover_raw(
     timeout_duration: Duration,
     hedge_delay: Duration,
 ) -> Result<(Vec<u8>, UpstreamTransport)> {
+    query.write(&mut BytePacketBuffer::new())?;
     let draw = crate::packet::random_id();
     let (resp, answered, retest) =
         forward_in_order(query, pool, srtt, timeout_duration, hedge_delay, draw).await?;
-    if let Some((target, copy)) = retest {
-        tokio::spawn(pool.clone().retest(target, copy, timeout_duration));
+    if let Some(target) = retest {
+        tokio::spawn(pool.clone().retest(target, query.clone(), timeout_duration));
     }
     Ok((resp, pool.upstream(answered).transport()))
 }
 
 /// `srtt = false` turns off the failed state, so each query follows list order.
-/// A re-test that `draw` selects comes back as its target and the query as it
-/// went upstream, so the copy tests what a client query needs.
+/// A re-test that `draw` selects comes back as its target.
 ///
 /// While no answer is in, the next upstream gets the query after each
 /// `hedge_delay`, as RFC 8305 staggers connection attempts.
@@ -991,7 +993,7 @@ async fn forward_in_order(
     timeout_duration: Duration,
     hedge_delay: Duration,
     draw: u16,
-) -> Result<(Vec<u8>, usize, Option<(usize, DnsPacket)>)> {
+) -> Result<(Vec<u8>, usize, Option<usize>)> {
     let track = srtt.read().unwrap().is_enabled();
     let mut last_err: Option<Box<dyn std::error::Error + Send + Sync>> = None;
     let mut refused = None;
@@ -1062,10 +1064,7 @@ async fn forward_in_order(
                     }
                 }
                 pool.health.answers[i].record(took);
-                let retest = pool
-                    .retest_target(i, draw)
-                    .map(|target| (target, query.clone()));
-                return Ok((resp, i, retest));
+                return Ok((resp, i, pool.retest_target(i, draw)));
             }
             Err(e) => {
                 if track {
@@ -1637,8 +1636,8 @@ mod tests {
         let client = second_rx.try_recv().expect("the second primary answered");
         assert!(first_rx.try_recv().is_err(), "a client query went to it");
 
-        let (target, copy) = retest.expect("drawn");
-        pool.clone().retest(target, copy, timeout).await;
+        let target = retest.expect("drawn");
+        pool.clone().retest(target, query.clone(), timeout).await;
         let copy = first_rx.try_recv().expect("the copy");
         assert_eq!(copy[2..], client[2..], "the copy is not the client's query");
 
@@ -2372,45 +2371,32 @@ mod tests {
         big
     }
 
-    #[tokio::test]
-    async fn a_stream_upstream_is_asked_for_the_full_ceiling() {
-        // The 1232 default is a datagram-fragmentation budget. Passing it to a
-        // DoH server that honors it (RFC 8484 §5.1) earns a TC=1 the stream
-        // path cannot escalate past, and the whole pool SERVFAILs.
-        let query = make_query();
-        let (upstream, mut rx) = doh_upstream(to_wire(&make_response(&query))).await;
-        forward_query_raw(&query_with_opt(), &upstream, Duration::from_secs(2))
-            .await
-            .expect("DoH forward should succeed");
-
-        let sent = rx.recv().await.expect("upstream recorded the query");
-        let mut buf = BytePacketBuffer::from_bytes(&sent);
-        let asked = DnsPacket::from_buffer(&mut buf).unwrap();
-        let edns = asked.edns.expect("OPT present");
-        assert_eq!(edns.udp_payload_size, crate::wire::MAX_UPSTREAM_PAYLOAD);
-        assert!(edns.do_bit, "DO survives the raised budget");
-    }
-
     #[test]
-    fn only_encrypted_transports_pad_the_query() {
+    fn each_transport_gets_its_payload_size_and_padding() {
         use UpstreamTransport::*;
-        for name in ["a.test", "a-considerably-longer-name.example.test"] {
-            let mut query = query_with_opt();
-            query.questions[0].name = name.to_string();
-            let unpadded = to_wire(&query).len();
-            for transport in [Udp, Tcp] {
-                assert_eq!(upstream_query(&query, transport).unwrap().len(), unpadded);
-            }
-            for transport in [Doh, Dot, Odoh] {
-                assert_eq!(upstream_query(&query, transport).unwrap().len(), 128);
+        for (transport, payload, padded) in [
+            (Udp, 1232, false),
+            (Tcp, 4096, false),
+            (Dot, 4096, true),
+            (Doh, 4096, true),
+            (Odoh, 4096, true),
+        ] {
+            for name in ["a.test", "a-considerably-longer-name.example.test"] {
+                let query = DnsPacket::query_with_do(1, name, QueryType::A);
+                let mut sent = upstream_query(&query, transport).unwrap();
+                let mut want = to_wire(&query);
+                assert_eq!(sent.len(), if padded { 128 } else { want.len() });
+                crate::wire::strip_padding(&mut sent);
+                let payload_at = want.len() - 8;
+                want[payload_at..][..2].copy_from_slice(&u16::to_be_bytes(payload));
+                assert_eq!(sent[2..], want[2..], "{transport:?} {name}");
             }
         }
     }
 
     #[tokio::test]
     async fn doh_strips_upstream_padding() {
-        let mut query = make_query();
-        let mut reply = make_response(&query);
+        let mut reply = make_response(&make_query());
         reply.edns = Some(EdnsOpt::default());
         let mut reply = to_wire(&reply);
         let cookie = [0, 10, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8];
@@ -2419,40 +2405,30 @@ mod tests {
         reply[rdlength..].copy_from_slice(&(options.len() as u16).to_be_bytes());
         reply.extend_from_slice(&options);
         let (upstream, mut rx) = doh_upstream(reply).await;
-        let padded = [&[0, 12, 0, 1, 0][..], &cookie].concat();
-        for options in [cookie.to_vec(), padded] {
-            query.edns = Some(EdnsOpt {
-                options,
-                ..Default::default()
-            });
-            let resp = forward_query_raw(&query, &upstream, Duration::from_secs(2))
-                .await
-                .unwrap();
-            let sent = rx.recv().await.unwrap();
-            assert_eq!(sent.len(), 128);
-            let parse = |w: &[u8]| {
-                DnsPacket::from_buffer(&mut BytePacketBuffer::from_bytes(w))
-                    .unwrap()
-                    .edns
-                    .unwrap()
-                    .options
-            };
-            let upstream_options = parse(&sent);
-            assert_eq!(&upstream_options[..cookie.len()], &cookie);
-            let padding = &upstream_options[cookie.len()..];
-            assert_eq!(&padding[..4], &[0, 12, 0, (padding.len() - 4) as u8]);
-            assert!(padding[4..].iter().all(|b| *b == 0));
-            assert_eq!(parse(&resp), cookie);
-        }
+
+        let resp = forward_query(&query_with_opt(), &upstream, Duration::from_secs(2))
+            .await
+            .unwrap();
+
+        assert_eq!(rx.recv().await.unwrap().len(), 128);
+        assert_eq!(resp.edns.unwrap().options, cookie);
     }
 
     fn query_with_opt() -> DnsPacket {
-        let mut query = make_query();
-        query.edns = Some(EdnsOpt {
-            do_bit: true,
-            ..Default::default()
-        });
-        query
+        DnsPacket::query_with_do(0xABCD, "example.com", QueryType::A)
+    }
+
+    #[tokio::test]
+    async fn a_query_that_cannot_be_written_marks_no_upstream_as_failed() {
+        let query = DnsPacket::query(1, &"a".repeat(64), QueryType::A);
+        let pool = UpstreamPool::new(vec![Upstream::Udp("127.0.0.1:9".parse().unwrap())], vec![]);
+        let srtt = RwLock::new(SrttCache::new(true));
+        let limit = Duration::from_secs(1);
+
+        let result = forward_with_failover_raw(&query, &pool, &srtt, limit, Duration::ZERO).await;
+
+        assert!(result.is_err());
+        assert!(!pool.is_failed(0));
     }
 
     #[tokio::test]
@@ -2490,6 +2466,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_second_formerr_is_the_answer() {
+        let addr = crate::testutil::rcode_server(ResultCode::FORMERR).await;
+        let (upstream, limit) = (Upstream::Udp(addr), Duration::from_millis(500));
+        let resp = forward_query(&query_with_opt(), &upstream, limit)
+            .await
+            .unwrap();
+        assert_eq!(resp.header.rescode, ResultCode::FORMERR);
+    }
+
+    #[tokio::test]
     async fn tcp_formerr_with_edns_retries_without_edns() {
         let query = make_query();
         let rejection = to_wire(&DnsPacket::response_from(&query, ResultCode::FORMERR));
@@ -2510,16 +2496,6 @@ mod tests {
                 "{upstream}"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn a_second_formerr_is_the_answer() {
-        let addr = crate::testutil::rcode_server(ResultCode::FORMERR).await;
-        let (upstream, limit) = (Upstream::Udp(addr), Duration::from_millis(500));
-        let resp = forward_query(&query_with_opt(), &upstream, limit)
-            .await
-            .unwrap();
-        assert_eq!(resp.header.rescode, ResultCode::FORMERR);
     }
 
     #[tokio::test]

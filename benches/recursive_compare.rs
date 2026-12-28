@@ -17,7 +17,7 @@
 //!   1. Start a bench Numa instance: cargo run -- benches/numa-bench.toml
 //!   2. Run: cargo bench --bench recursive_compare [-- --mode]
 
-use numa::packet::{DnsPacket, EdnsOpt};
+use numa::packet::DnsPacket;
 use numa::question::QueryType;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -1041,12 +1041,7 @@ fn build_insecure_tls_config() -> std::sync::Arc<rustls::ClientConfig> {
 // ── Wire helpers ────────────────────────────────────────────────
 
 fn numa_query(domain: &str) -> DnsPacket {
-    let mut query = DnsPacket::query(0x1234, domain, QueryType::A);
-    query.edns = Some(EdnsOpt {
-        do_bit: true,
-        ..Default::default()
-    });
-    query
+    DnsPacket::query_with_do(0x1234, domain, QueryType::A)
 }
 
 fn build_query_vec(domain: &str) -> Vec<u8> {

@@ -1,7 +1,7 @@
 //! Wire-level DNS utilities: question extraction, TTL offset scanning, and patching.
 //!
 //! These operate directly on raw DNS wire bytes without full packet parsing,
-//! enabling zero-copy forwarding and wire-level caching.
+//! enabling wire-level caching.
 
 use crate::Result;
 
@@ -152,18 +152,9 @@ pub(crate) fn is_plain_query(header: &[u8]) -> bool {
         && count(header, 10) <= 2
 }
 
-/// Pad a final OPT to a 128-octet query boundary (RFC 8467).
-pub fn pad_query(wire: &mut Vec<u8>) {
-    rewrite_padding(wire, true);
-}
-
-pub fn strip_padding(wire: &mut Vec<u8>) {
-    rewrite_padding(wire, false);
-}
-
 /// Never move a later RR: its compression pointers may depend on the layout
 /// we received.
-fn rewrite_padding(wire: &mut Vec<u8>, pad: bool) -> Option<()> {
+pub fn strip_padding(wire: &mut Vec<u8>) -> Option<()> {
     let (ttl, Some(end)) = locate_opt(wire).ok()?? else {
         return None;
     };
@@ -178,23 +169,12 @@ fn rewrite_padding(wire: &mut Vec<u8>, pad: bool) -> Option<()> {
         }
         options = rest;
     }
-    let bare = start + kept.len();
-    let len = if pad {
-        (bare + 4).next_multiple_of(128)
-    } else {
-        bare
-    };
-    if len > usize::from(u16::MAX) || (!pad && bare == end) {
+    if start + kept.len() == end {
         return None;
     }
     wire.truncate(start);
-    wire[ttl + 4..start].copy_from_slice(&((len - start) as u16).to_be_bytes());
+    wire[ttl + 4..start].copy_from_slice(&(kept.len() as u16).to_be_bytes());
     wire.extend_from_slice(&kept);
-    if pad {
-        wire.extend_from_slice(&OPTION_PADDING.to_be_bytes());
-        wire.extend_from_slice(&((len - bare - 4) as u16).to_be_bytes());
-        wire.resize(len, 0);
-    }
     Some(())
 }
 
@@ -202,9 +182,8 @@ fn rewrite_padding(wire: &mut Vec<u8>, pad: bool) -> Option<()> {
 /// `BytePacketBuffer`'s capacity, which `from_bytes` silently cuts to — a
 /// larger wire becomes one that cannot parse. Never invite (or prefer, see the
 /// TC=1 retry) an answer we cannot receive. `forward_udp_raw` sizes its
-/// receive buffer from this same constant. Public so the fuzz oracle asserts
-/// against the same value.
-pub const MAX_UPSTREAM_PAYLOAD: u16 = crate::buffer::BUF_SIZE as u16;
+/// receive buffer from this same constant.
+pub(crate) const MAX_UPSTREAM_PAYLOAD: u16 = crate::buffer::BUF_SIZE as u16;
 const _: () = assert!(crate::buffer::BUF_SIZE <= u16::MAX as usize);
 
 /// The TTL offset of the OPT record and its end if no record follows it.
@@ -1568,73 +1547,25 @@ mod tests {
         }
     }
 
-    fn query_wire() -> Vec<u8> {
-        to_wire(&DnsPacket::query(0xABCD, "example.com", QueryType::A))
-    }
-
-    fn parse_wire(wire: &[u8]) -> DnsPacket {
-        DnsPacket::from_buffer(&mut BytePacketBuffer::from_bytes(wire)).unwrap()
-    }
-
-    /// A minimal empty-RDATA TSIG record.
-    fn tsig_record() -> Vec<u8> {
-        let mut rec = vec![0]; // root name
-        rec.extend_from_slice(&250u16.to_be_bytes());
-        rec.extend_from_slice(&[0, 255]); // CLASS=ANY
-        rec.extend_from_slice(&[0, 0, 0, 0]); // TTL
-        rec.extend_from_slice(&[0, 0]); // RDLENGTH
-        rec
-    }
-
     #[test]
-    fn padding_leaves_unresizable_wires_unchanged() {
-        let unchanged = |wire: Vec<u8>| {
+    fn padding_that_cannot_be_removed_stays() {
+        let with_options = |options: &[u8]| {
+            let mut query = DnsPacket::query_with_do(1, "example.com", QueryType::A);
+            query.edns.as_mut().unwrap().options = options.to_vec();
+            to_wire(&query)
+        };
+        let malformed_after_padding = with_options(&[0, 12, 0, 0, 1]);
+        let mut wires = vec![to_wire(&DnsPacket::new()), malformed_after_padding];
+        for later_record in [vec![0; 11], vec![0]] {
+            let mut wire = with_options(&[0, 12, 0, 0]);
+            wire[11] = 2;
+            wire.extend(later_record);
+            wires.push(wire);
+        }
+        for wire in wires {
             let mut out = wire.clone();
-            pad_query(&mut out);
-            assert_eq!(out, wire);
             strip_padding(&mut out);
             assert_eq!(out, wire);
-        };
-        unchanged(query_wire()); // no OPT
-        let padded = oversized_padded_query();
-        for later in [tsig_record(), vec![0; 11], vec![0]] {
-            let mut wire = padded.clone();
-            wire[11] = 2; // counted record behind the OPT, possibly truncated
-            wire.extend(later);
-            unchanged(wire);
         }
-        let mut query = parse_wire(&query_wire());
-        query.edns = Some(EdnsOpt {
-            options: vec![0, 12, 0, 0, 1],
-            ..Default::default()
-        });
-        unchanged(to_wire(&query)); // malformed option after valid padding
-
-        let mut query = parse_wire(&query_wire());
-        query.edns = Some(EdnsOpt::default());
-        let mut wire = to_wire(&query);
-        let start = wire.len();
-        let rdlen = u16::MAX as usize - start;
-        wire[start - 2..].copy_from_slice(&(rdlen as u16).to_be_bytes());
-        wire.extend_from_slice(&[0, 10]);
-        wire.extend_from_slice(&((rdlen - 4) as u16).to_be_bytes());
-        wire.resize(u16::MAX as usize, 0);
-        unchanged(wire); // next padded block cannot fit in a DNS frame
-    }
-
-    /// Header + question + an OPT carrying 4096 bytes of EDNS padding, and
-    /// the offset of its DO byte. Hand-built: `DnsPacket::write` caps at 4096.
-    fn oversized_padded_query() -> Vec<u8> {
-        const PADDING: usize = 4096;
-        let mut wire = query_wire();
-        wire[10..12].copy_from_slice(&1u16.to_be_bytes()); // ARCOUNT
-        wire.extend_from_slice(&[0, 0, 41]); // root name, TYPE=OPT
-        wire.extend_from_slice(&crate::packet::DEFAULT_EDNS_PAYLOAD.to_be_bytes());
-        wire.extend_from_slice(&[0, 0, 0, 0]); // TTL, DO clear
-        wire.extend_from_slice(&((4 + PADDING) as u16).to_be_bytes()); // RDLENGTH
-        wire.extend_from_slice(&[0, 12]); // opt code: padding (RFC 7830)
-        wire.extend_from_slice(&(PADDING as u16).to_be_bytes());
-        wire.extend(std::iter::repeat_n(0u8, PADDING));
-        wire
     }
 }

@@ -877,12 +877,8 @@ async fn send_query_try(
     budget: &AtomicUsize,
 ) -> crate::Result<DnsPacket> {
     use ResultCode::{FORMERR, NOTIMP};
-    let mut query = DnsPacket::query(crate::packet::random_id(), qname, qtype);
+    let mut query = DnsPacket::query_with_do(crate::packet::random_id(), qname, qtype);
     query.header.recursion_desired = false;
-    query.edns = Some(crate::packet::EdnsOpt {
-        do_bit: true,
-        ..Default::default()
-    });
     let mut resp = query_server(&query, server, again, srtt, budget).await?;
     if resp.edns.is_none() && matches!(resp.header.rescode, FORMERR | NOTIMP) {
         query.header.id = crate::packet::random_id();

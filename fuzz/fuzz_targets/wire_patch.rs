@@ -6,7 +6,7 @@
 //! offset there is an out-of-bounds write on the cache path, reachable from any
 //! upstream reply.
 use libfuzzer_sys::fuzz_target;
-use numa::wire::{min_ttl_from_wire, pad_query, patch_ttls, scan_ttl_offsets, strip_padding};
+use numa::wire::{min_ttl_from_wire, patch_ttls, scan_ttl_offsets, strip_padding};
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(meta) = scan_ttl_offsets(data) {
@@ -23,19 +23,6 @@ fuzz_target!(|data: &[u8]| {
         patch_ttls(&mut data.to_vec(), &meta.ttl_offsets, 60);
     }
 
-    let mut padded = data.to_vec();
-    pad_query(&mut padded);
-    if padded != data {
-        assert_eq!(padded.len() % 128, 0);
-        assert_eq!(padded[..12], data[..12]);
-        let mut again = padded.clone();
-        pad_query(&mut again);
-        assert_eq!(again, padded);
-        strip_padding(&mut again);
-        assert!(again.len() < padded.len());
-        pad_query(&mut again);
-        assert_eq!(again, padded);
-    }
     let mut bare = data.to_vec();
     strip_padding(&mut bare);
     let mut again = bare.clone();
