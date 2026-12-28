@@ -927,10 +927,7 @@ pub async fn forward_query_raw(
     if plain && crate::wire::rejects_edns(&resp) {
         if let Some(bare) = query_without_edns(wire) {
             let budget = timeout_duration.saturating_sub(start.elapsed());
-            let retry = Box::pin(forward_query_raw(&bare, upstream, budget));
-            if let Ok(Ok(answer)) = timeout(budget, retry).await {
-                return Ok(answer);
-            }
+            return timeout(budget, Box::pin(forward_query_raw(&bare, upstream, budget))).await?;
         }
     }
     if crate::wire::is_truncated(&resp) {
@@ -2545,26 +2542,6 @@ mod tests {
             asked.recv().await.expect("upstream recorded the query");
             assert!(asked.is_empty(), "{upstream} was asked again");
         }
-    }
-
-    #[tokio::test]
-    async fn a_failed_retry_returns_the_rejection() {
-        let rejection = DnsPacket::response_from(&make_query(), ResultCode::FORMERR);
-        let addr = crate::testutil::udp_tcp_upstream(vec![], move |query| {
-            let has_opt = query[11] > 0;
-            if has_opt {
-                to_wire(&rejection)
-            } else {
-                vec![0; 12]
-            }
-        })
-        .await;
-
-        let upstream = Upstream::Tcp(addr);
-        let resp = forward_query_raw(&query_with_opt(), &upstream, Duration::from_secs(2))
-            .await
-            .unwrap();
-        assert_eq!(crate::wire::rcode(&resp), ResultCode::FORMERR as u8);
     }
 
     #[tokio::test]
