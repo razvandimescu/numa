@@ -634,48 +634,6 @@ impl UpstreamPool {
     }
 }
 
-async fn forward_once_raw(
-    wire: &[u8],
-    upstream: &Upstream,
-    timeout_duration: Duration,
-) -> Result<Vec<u8>> {
-    match upstream {
-        Upstream::Udp(addr) => forward_udp_raw(wire, *addr, timeout_duration).await,
-        Upstream::Tcp(addr) => forward_tcp_raw(wire, *addr, timeout_duration).await,
-        Upstream::Doh { url, client } => forward_doh_raw(wire, url, client, timeout_duration).await,
-        Upstream::Dot {
-            addr,
-            tls_name,
-            connector,
-            idle,
-        } => forward_dot_raw(wire, *addr, tls_name, connector, idle, timeout_duration).await,
-        Upstream::Odoh {
-            relay_url,
-            target_path,
-            client,
-            target_config,
-        } => {
-            query_through_relay(
-                wire,
-                relay_url,
-                target_path,
-                client,
-                target_config,
-                timeout_duration,
-            )
-            .await
-        }
-    }
-}
-
-fn query_without_edns(wire: &[u8]) -> Option<Vec<u8>> {
-    let mut packet = DnsPacket::from_buffer(&mut BytePacketBuffer::from_bytes(wire)).ok()?;
-    packet.edns.take()?;
-    let mut out = BytePacketBuffer::new();
-    packet.write(&mut out).ok()?;
-    Some(out.filled().to_vec())
-}
-
 pub async fn forward_query(
     query: &DnsPacket,
     upstream: &Upstream,
@@ -889,6 +847,14 @@ where
     Ok(data)
 }
 
+fn query_without_edns(wire: &[u8]) -> Option<Vec<u8>> {
+    let mut query = DnsPacket::from_buffer(&mut BytePacketBuffer::from_bytes(wire)).ok()?;
+    query.edns.take()?;
+    let mut out = BytePacketBuffer::new();
+    query.write(&mut out).ok()?;
+    Some(out.filled().to_vec())
+}
+
 fn upstream_query(wire: &[u8], transport: UpstreamTransport) -> Vec<u8> {
     use UpstreamTransport::*;
     let mut sent = match transport {
@@ -923,31 +889,49 @@ pub async fn forward_query_raw(
     let start = Instant::now();
     let mut sent = upstream_query(wire, upstream.transport());
     crate::wire::patch_id(&mut sent, crate::packet::random_id());
-    let mut resp = forward_once_raw(&sent, upstream, timeout_duration).await?;
-
-    // RFC 6891 §6.2.2: a legacy responder may answer FORMERR/NOTIMP to an OPT
-    // record. Retry that query once without EDNS instead of treating the zone
-    // as broken. Keep the original failure if the retry cannot be completed.
-    if matches!(upstream, Upstream::Udp(_))
-        && matches!(
-            crate::wire::full_rcode(&resp),
-            x if x == ResultCode::FORMERR as u16 || x == ResultCode::NOTIMP as u16
-        )
-    {
-        if let Some(bare) = query_without_edns(&sent) {
-            let remaining = timeout_duration.saturating_sub(start.elapsed());
-            if !remaining.is_zero() {
-                match forward_once_raw(&bare, upstream, remaining).await {
-                    Ok(retry) => resp = retry,
-                    Err(e) => debug!("EDNS-free retry failed for upstream {upstream}: {e}"),
-                }
-            }
+    let resp = match upstream {
+        Upstream::Udp(addr) => forward_udp_raw(&sent, *addr, timeout_duration).await,
+        Upstream::Tcp(addr) => forward_tcp_raw(&sent, *addr, timeout_duration).await,
+        Upstream::Doh { url, client } => {
+            forward_doh_raw(&sent, url, client, timeout_duration).await
         }
-    }
+        Upstream::Dot {
+            addr,
+            tls_name,
+            connector,
+            idle,
+        } => forward_dot_raw(&sent, *addr, tls_name, connector, idle, timeout_duration).await,
+        Upstream::Odoh {
+            relay_url,
+            target_path,
+            client,
+            target_config,
+        } => {
+            query_through_relay(
+                &sent,
+                relay_url,
+                target_path,
+                client,
+                target_config,
+                timeout_duration,
+            )
+            .await
+        }
+    }?;
 
     let mut resp = usable_reply(&sent, resp)?;
     if matches!(upstream, Upstream::Udp(_)) && !udp_reply_answers_question(&sent, &resp) {
         return Err("plain-UDP upstream answered a different question".into());
+    }
+    let plain = matches!(upstream, Upstream::Udp(_) | Upstream::Tcp(_));
+    if plain && crate::wire::rejects_edns(&resp) {
+        if let Some(bare) = query_without_edns(wire) {
+            let budget = timeout_duration.saturating_sub(start.elapsed());
+            let retry = Box::pin(forward_query_raw(&bare, upstream, budget));
+            if let Ok(Ok(answer)) = timeout(budget, retry).await {
+                return Ok(answer);
+            }
+        }
     }
     if crate::wire::is_truncated(&resp) {
         let Upstream::Udp(addr) = upstream else {
@@ -2491,39 +2475,64 @@ mod tests {
         }
     }
 
+    fn query_with_opt() -> Vec<u8> {
+        crate::wire::ensure_do_bit(&to_wire(&make_query())).into_owned()
+    }
+
+    /// TC=1 on the rejection sends the UDP retry on to TCP.
     #[tokio::test]
-    async fn udp_formerr_with_edns_retries_without_edns() {
-        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = sock.local_addr().unwrap();
-        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            let mut buf = [0u8; 4096];
-            for _ in 0..2 {
-                let (n, src) = sock.recv_from(&mut buf).await.unwrap();
-                let query =
-                    DnsPacket::from_buffer(&mut BytePacketBuffer::from_bytes(&buf[..n])).unwrap();
-                let had_edns = query.edns.is_some();
-                seen_tx.send(had_edns).unwrap();
-                let rcode = if had_edns {
-                    ResultCode::FORMERR
-                } else {
-                    ResultCode::NOERROR
-                };
-                let response = DnsPacket::response_from(&query, rcode);
-                let reply = to_wire(&response);
-                sock.send_to(&reply, src).await.unwrap();
-            }
-        });
-
+    async fn a_server_without_edns_is_asked_again_without_an_opt() {
         let query = make_query();
-        let wire = crate::wire::ensure_do_bit(&to_wire(&query)).into_owned();
-        let response = forward_query_raw(&wire, &Upstream::Udp(addr), Duration::from_secs(2))
-            .await
-            .expect("EDNS-free retry should return the successful reply");
+        let mut rejection = DnsPacket::response_from(&query, ResultCode::FORMERR);
+        rejection.header.truncated_message = true;
+        let rejection = to_wire(&rejection);
+        let answer = to_wire(&make_response(&query));
+        let addr = crate::testutil::udp_tcp_upstream(rejection.clone(), move |query| {
+            let has_opt = query[11] > 0;
+            if has_opt { &rejection } else { &answer }.clone()
+        })
+        .await;
 
-        assert_eq!(crate::wire::full_rcode(&response), 0);
-        assert_eq!(seen_rx.recv().await, Some(true));
-        assert_eq!(seen_rx.recv().await, Some(false));
+        for upstream in [Upstream::Udp(addr), Upstream::Tcp(addr)] {
+            let resp = forward_query_raw(&query_with_opt(), &upstream, Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert_eq!(crate::wire::rcode(&resp), ResultCode::NOERROR as u8);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_plain_reply_to_our_question_causes_a_retry() {
+        let mut formerr = DnsPacket::response_from(&make_query(), ResultCode::FORMERR);
+        let encrypted = doh_upstream(to_wire(&formerr)).await;
+        formerr.questions[0].name = "other.example".to_string();
+        let (addr, asked) = crate::testutil::recording_upstream(formerr).await;
+
+        for (upstream, mut asked) in [encrypted, (Upstream::Udp(addr), asked)] {
+            let _ = forward_query_raw(&query_with_opt(), &upstream, Duration::from_secs(2)).await;
+            asked.recv().await.expect("upstream recorded the query");
+            assert!(asked.is_empty(), "{upstream} was asked again");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_retry_returns_the_rejection() {
+        let rejection = DnsPacket::response_from(&make_query(), ResultCode::FORMERR);
+        let addr = crate::testutil::udp_tcp_upstream(vec![], move |query| {
+            let has_opt = query[11] > 0;
+            if has_opt {
+                to_wire(&rejection)
+            } else {
+                vec![0; 12]
+            }
+        })
+        .await;
+
+        let upstream = Upstream::Tcp(addr);
+        let resp = forward_query_raw(&query_with_opt(), &upstream, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(crate::wire::rcode(&resp), ResultCode::FORMERR as u8);
     }
 
     #[tokio::test]

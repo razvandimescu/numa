@@ -328,27 +328,37 @@ fn echo_question(full: &[u8], query: &DnsPacket) -> Vec<u8> {
 /// port, for TC=1 retry tests. The OS-assigned UDP port may already be taken
 /// on TCP by a parallel test, so retry until both bind.
 pub async fn udp_tcp_upstream_raw(udp_bytes: Vec<u8>, tcp_bytes: Vec<u8>) -> SocketAddr {
+    udp_tcp_upstream(udp_bytes, move |_| tcp_bytes.clone()).await
+}
+
+pub async fn udp_tcp_upstream(
+    udp_bytes: Vec<u8>,
+    tcp_reply: impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static,
+) -> SocketAddr {
     loop {
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = udp.local_addr().unwrap();
         if let Ok(tcp) = tokio::net::TcpListener::bind(addr).await {
             serve_stub(udp, udp_bytes, false, None);
-            serve_tcp_raw(tcp, tcp_bytes);
+            serve_tcp_raw(tcp, tcp_reply);
             return addr;
         }
     }
 }
 
-fn serve_tcp_raw(listener: tokio::net::TcpListener, bytes: Vec<u8>) {
+fn serve_tcp_raw(
+    listener: tokio::net::TcpListener,
+    reply: impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static,
+) {
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
-            let _ = answer_framed(&mut stream, &bytes).await;
+            let _ = answer_framed(&mut stream, &reply).await;
         }
     });
 }
 
-/// Read one length-prefixed query and answer it with `bytes`, ID patched.
-async fn answer_framed<S>(stream: &mut S, bytes: &[u8]) -> std::io::Result<()>
+/// Read one length-prefixed query and answer it with `reply`, ID patched.
+async fn answer_framed<S>(stream: &mut S, reply: impl Fn(&[u8]) -> Vec<u8>) -> std::io::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -361,7 +371,7 @@ where
     if query.len() < 2 {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
-    let mut reply = bytes.to_vec();
+    let mut reply = reply(&query);
     crate::wire::patch_id(&mut reply, u16::from_be_bytes([query[0], query[1]]));
     let mut out = Vec::with_capacity(2 + reply.len());
     out.extend_from_slice(&(reply.len() as u16).to_be_bytes());
@@ -432,7 +442,7 @@ pub async fn dot_upstream_raw(
                     return;
                 };
                 for _ in 0..per_connection {
-                    if answer_framed(&mut tls, &bytes).await.is_err() {
+                    if answer_framed(&mut tls, |_| bytes.clone()).await.is_err() {
                         return;
                     }
                 }
