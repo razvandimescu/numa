@@ -48,8 +48,12 @@ pub struct DomainSet {
 
 impl DomainSet {
     pub(crate) fn new(lists: Vec<Names>) -> Self {
-        let mut hashes = Vec::with_capacity(lists.iter().map(|list| list.hashes.len()).sum());
-        let mut patterns = Vec::new();
+        let mut lists = lists.into_iter();
+        let Names {
+            mut hashes,
+            mut patterns,
+        } = lists.next().unwrap_or_default();
+        hashes.reserve_exact(lists.as_slice().iter().map(|list| list.hashes.len()).sum());
         for list in lists {
             hashes.extend(list.hashes);
             patterns.extend(list.patterns);
@@ -813,6 +817,14 @@ mod tests {
         assert!((0..1_000).all(|i| domains.find(&format!("d{i}.com")).is_some()));
         assert!((1_000..2_000).all(|i| domains.find(&format!("d{i}.com")).is_none()));
         assert!(domains.find("cdn1.com").is_some());
+    }
+
+    #[test]
+    fn a_single_list_is_not_copied() {
+        let mut names = parse_blocklist_counted("a.com\nb.com", SourceKind::Block).names;
+        names.hashes.shrink_to_fit();
+        let buffer = names.hashes.as_ptr();
+        assert_eq!(DomainSet::new(vec![names]).hashes.as_ptr(), buffer);
     }
 
     #[test]
