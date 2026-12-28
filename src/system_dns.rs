@@ -2260,7 +2260,7 @@ mod tests {
         );
     }
 
-    // /health runs this per poll; an inherited stderr puts the child's errors in the daemon log.
+    // /system-resolver runs this per poll; an inherited stderr puts the child's errors in the daemon log.
     #[test]
     #[cfg(target_os = "linux")]
     fn command_succeeds_keeps_child_stderr_out_of_ours() {
