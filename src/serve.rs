@@ -436,7 +436,7 @@ fn spawn_background_services(
     let proxy_bind = crate::config::bind_ip(
         "[proxy] bind_addr",
         &config.proxy.bind_addr,
-        std::net::Ipv4Addr::LOCALHOST,
+        std::net::Ipv4Addr::LOCALHOST.into(),
     );
 
     if config.proxy.enabled {

@@ -847,11 +847,7 @@ fn default_dot_bind_addr() -> String {
     "0.0.0.0".to_string()
 }
 
-pub fn bind_ip<T>(key: &str, value: &str, fallback: T) -> T
-where
-    T: std::str::FromStr + std::fmt::Display,
-    T::Err: std::fmt::Display,
-{
+pub fn bind_ip(key: &str, value: &str, fallback: IpAddr) -> IpAddr {
     value.parse().unwrap_or_else(|e| {
         log::warn!("{key} {value:?}: {e}, using {fallback} (the port is a separate setting)");
         fallback
