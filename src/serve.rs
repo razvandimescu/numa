@@ -27,6 +27,7 @@ use crate::forward::{
 };
 use crate::odoh::OdohConfigCache;
 use crate::override_store::OverrideStore;
+use crate::pp2::PpConfig;
 use crate::query_log::QueryLog;
 use crate::service_store::ServiceStore;
 use crate::stats::{ServerStats, Transport};
@@ -156,6 +157,8 @@ pub async fn run(load: ConfigLoad) -> crate::Result<()> {
         );
     }
 
+    let server_pp = PpConfig::from_config("server", &config.server.proxy_protocol)?;
+
     let client_policy = crate::client_policy::ClientPolicySet::from_configs(&config.client_policy)
         .map_err(|e| format!("invalid [[client_policy]]: {e}"))?;
     if client_policy.is_enabled() {
@@ -272,22 +275,16 @@ pub async fn run(load: ConfigLoad) -> crate::Result<()> {
         api_port,
     );
 
-    spawn_background_services(&ctx, &config, api_port, proxy_bind)?;
+    spawn_background_services(&ctx, &config, api_port, proxy_bind, &server_pp)?;
     #[cfg(target_os = "linux")]
     notify_systemd_ready();
-
-    // UDP DNS listener — shares `[server.proxy_protocol]` with TCP, which
-    // already logged any parse error. Silently disable on Err.
-    let udp_pp = crate::pp2::PpConfig::from_config(&config.server.proxy_protocol)
-        .ok()
-        .flatten();
 
     let mut handles = Vec::with_capacity(sockets.len());
     for socket in sockets {
         let ctx = Arc::clone(&ctx);
-        let pp = udp_pp.clone();
+        let pp = server_pp.clone();
         handles.push(tokio::spawn(async move {
-            udp_serve_loop(&ctx, socket, pp.as_ref()).await
+            udp_serve_loop(&ctx, socket, pp.as_deref()).await
         }));
     }
     tokio::select! {
@@ -344,6 +341,7 @@ fn spawn_background_services(
     config: &crate::config::Config,
     api_port: u16,
     proxy_bind: Option<Ipv4Addr>,
+    server_pp: &Option<Arc<PpConfig>>,
 ) -> crate::Result<()> {
     let blocklist_lists = config.blocking.lists.clone();
     let (allow_lists, _) = config.blocking.split_allowlist();
@@ -455,9 +453,9 @@ fn spawn_background_services(
         if config.proxy.tls_port > 0 && ctx.tls_config.is_some() {
             let proxy_ctx = Arc::clone(ctx);
             let tls_port = config.proxy.tls_port;
-            let pp_cfg = config.proxy.proxy_protocol.clone();
+            let pp = PpConfig::from_config("proxy", &config.proxy.proxy_protocol)?;
             tokio::spawn(async move {
-                crate::proxy::start_proxy_tls(proxy_ctx, tls_port, proxy_bind, &pp_cfg).await;
+                crate::proxy::start_proxy_tls(proxy_ctx, tls_port, proxy_bind, pp).await;
             });
         }
     }
@@ -480,17 +478,18 @@ fn spawn_background_services(
     if config.dot.enabled {
         let dot_ctx = Arc::clone(ctx);
         let dot_config = config.dot.clone();
+        let pp = PpConfig::from_config("dot", &config.dot.proxy_protocol)?;
         tokio::spawn(async move {
-            crate::dot::start_dot(dot_ctx, &dot_config).await;
+            crate::dot::start_dot(dot_ctx, &dot_config, pp).await;
         });
     }
 
     for tcp_bind in &config.server.bind_addr {
         let tcp_ctx = Arc::clone(ctx);
         let tcp_bind = tcp_bind.clone();
-        let tcp_pp = config.server.proxy_protocol.clone();
+        let pp = server_pp.clone();
         tokio::spawn(async move {
-            crate::tcp::start_tcp(tcp_ctx, &tcp_bind, &tcp_pp).await;
+            crate::tcp::start_tcp(tcp_ctx, &tcp_bind, pp).await;
         });
     }
 
@@ -500,7 +499,7 @@ fn spawn_background_services(
 async fn udp_serve_loop(
     ctx: &Arc<ServerCtx>,
     socket: Arc<UdpListener>,
-    udp_pp: Option<&crate::pp2::PpConfig>,
+    udp_pp: Option<&PpConfig>,
 ) -> crate::Result<()> {
     #[allow(clippy::infinite_loop)]
     loop {

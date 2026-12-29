@@ -13,7 +13,6 @@ use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::buffer::BytePacketBuffer;
-use crate::config::ProxyProtocolConfig;
 use crate::ctx::{resolve_query, ServerCtx};
 use crate::header::ResultCode;
 use crate::packet::DnsPacket;
@@ -28,7 +27,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_MSG_LEN: usize = 4096;
 
 /// Start the DNS-over-TCP listener on the same address as the UDP listener.
-pub async fn start_tcp(ctx: Arc<ServerCtx>, bind_addr: &str, pp_cfg: &ProxyProtocolConfig) {
+pub async fn start_tcp(ctx: Arc<ServerCtx>, bind_addr: &str, pp: Option<Arc<PpConfig>>) {
     let addr: SocketAddr = match bind_addr.parse() {
         Ok(a) => a,
         Err(e) => {
@@ -38,10 +37,6 @@ pub async fn start_tcp(ctx: Arc<ServerCtx>, bind_addr: &str, pp_cfg: &ProxyProto
             );
             return;
         }
-    };
-
-    let Ok(pp) = pp2::init("TCP", pp_cfg) else {
-        return;
     };
 
     let listener = match TcpListener::bind(addr).await {
@@ -519,7 +514,7 @@ mod tests {
             from: pp_from.iter().map(|s| s.to_string()).collect(),
             header_timeout_ms: 500,
         };
-        let pp = PpConfig::from_config(&pp_cfg).unwrap().map(Arc::new);
+        let pp = PpConfig::from_config("server", &pp_cfg).unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
