@@ -109,7 +109,7 @@ mod tests {
             from: from.iter().map(|s| s.to_string()).collect(),
             header_timeout_ms: 5000,
         };
-        Arc::new(PpConfig::from_config(&cfg).unwrap().unwrap())
+        PpConfig::from_config("server", &cfg).unwrap().unwrap()
     }
 
     fn proxied_v4_datagram(client: &str, server: &str, dns_payload: &[u8]) -> Vec<u8> {

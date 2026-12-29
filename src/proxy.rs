@@ -22,9 +22,8 @@ use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
 
 use crate::acl::CidrMatcher;
-use crate::config::ProxyProtocolConfig;
 use crate::ctx::ServerCtx;
-use crate::pp2::{self, PpConfig};
+use crate::pp2::PpConfig;
 use crate::tcp::{serve_connections, Slot, SlottedStream};
 use crate::tls::accept_tls;
 
@@ -132,7 +131,7 @@ pub async fn start_proxy_tls(
     ctx: Arc<ServerCtx>,
     port: u16,
     bind_addr: Ipv4Addr,
-    pp_cfg: &ProxyProtocolConfig,
+    pp: Option<Arc<PpConfig>>,
 ) {
     let addr: SocketAddr = (bind_addr, port).into();
     let listener = match tokio::net::TcpListener::bind(addr).await {
@@ -151,10 +150,6 @@ pub async fn start_proxy_tls(
         warn!("proxy: no TLS config — HTTPS proxy disabled");
         return;
     }
-
-    let Ok(pp) = pp2::init("proxy", pp_cfg) else {
-        return;
-    };
 
     accept_loop_tls(listener, ctx, pp).await;
 }
@@ -752,11 +747,11 @@ mod tests {
         ctx.tls_config = Some(arc_swap::ArcSwap::from_pointee(server_tls));
         let ctx = Arc::new(ctx);
 
-        let pp_cfg = ProxyProtocolConfig {
+        let pp_cfg = crate::config::ProxyProtocolConfig {
             from: pp_from.iter().map(|s| s.to_string()).collect(),
             header_timeout_ms: 500,
         };
-        let pp = PpConfig::from_config(&pp_cfg).unwrap().map(Arc::new);
+        let pp = PpConfig::from_config("proxy", &pp_cfg).unwrap();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

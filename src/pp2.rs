@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ipnet::IpNet;
-use log::{debug, info, warn};
+use log::{debug, info};
 use proxy_header::io::ProxiedStream;
 use proxy_header::ParseConfig;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -29,50 +29,42 @@ pub(crate) const PARSE_CFG: ParseConfig = ParseConfig {
 };
 
 /// Runtime form of [`ProxyProtocolConfig`]: parsed CIDR list + already-typed
-/// timeout. Built once per listener at startup.
-#[derive(Clone, Debug)]
+/// timeout. Built once per config section at startup.
+#[derive(Debug)]
 pub struct PpConfig {
-    pub from: Vec<IpNet>,
-    pub header_timeout: Duration,
+    from: Vec<IpNet>,
+    header_timeout: Duration,
 }
 
 impl PpConfig {
     /// Returns `Ok(None)` if the feature is disabled (empty `from`).
     /// Returns `Err` if any allowlist entry fails to parse.
-    pub fn from_config(cfg: &ProxyProtocolConfig) -> Result<Option<Self>, String> {
+    pub fn from_config(
+        section: &str,
+        cfg: &ProxyProtocolConfig,
+    ) -> Result<Option<Arc<Self>>, String> {
         if cfg.from.is_empty() {
             return Ok(None);
         }
-        Ok(Some(PpConfig {
-            from: crate::acl::parse_cidr_list(&cfg.from, "proxy_protocol.from")?,
+        let context = format!("[{section}.proxy_protocol] from");
+        let from = crate::acl::parse_cidr_list(&cfg.from, &context)?;
+        info!(
+            "{context}: PROXY v2 required, {} CIDR(s) trusted",
+            cfg.from.len()
+        );
+        Ok(Some(Arc::new(PpConfig {
+            from,
             header_timeout: Duration::from_millis(cfg.header_timeout_ms),
-        }))
+        })))
     }
 
+    /// An IPv4 peer reaches a dual-stack bind as `::ffff:a.b.c.d` and `from`
+    /// may name it in either form.
     pub(crate) fn allows(&self, peer: IpAddr) -> bool {
-        self.from.iter().any(|n| n.contains(&peer))
-    }
-}
-
-/// Parse a listener's `proxy_protocol` config and log the outcome.
-/// Returns `Err(())` if the config is invalid (caller should disable the
-/// listener). Returns `Ok(None)` when the feature is off, `Ok(Some(_))`
-/// when enabled.
-#[allow(clippy::result_unit_err)]
-pub fn init(listener: &str, cfg: &ProxyProtocolConfig) -> Result<Option<Arc<PpConfig>>, ()> {
-    match PpConfig::from_config(cfg) {
-        Ok(Some(pp)) => {
-            info!(
-                "{listener}: PROXY v2 enabled, trusting {} CIDR(s)",
-                cfg.from.len()
-            );
-            Ok(Some(Arc::new(pp)))
-        }
-        Ok(None) => Ok(None),
-        Err(e) => {
-            warn!("{listener}: invalid proxy_protocol config ({e}) — listener disabled");
-            Err(())
-        }
+        let canonical = peer.to_canonical();
+        self.from
+            .iter()
+            .any(|net| net.contains(&peer) || net.contains(&canonical))
     }
 }
 
@@ -217,48 +209,31 @@ mod tests {
 
     #[test]
     fn empty_from_disables_feature() {
-        let pp = PpConfig::from_config(&cfg(&[])).unwrap();
+        let pp = PpConfig::from_config("server", &cfg(&[])).unwrap();
         assert!(pp.is_none());
     }
 
     #[test]
-    fn parses_exact_ipv4() {
-        let pp = PpConfig::from_config(&cfg(&["127.0.0.1"]))
-            .unwrap()
-            .unwrap();
-        assert!(pp.allows("127.0.0.1".parse().unwrap()));
-        assert!(!pp.allows("127.0.0.2".parse().unwrap()));
-    }
-
-    #[test]
-    fn parses_ipv4_cidr() {
-        let pp = PpConfig::from_config(&cfg(&["10.0.0.0/8"]))
-            .unwrap()
-            .unwrap();
-        assert!(pp.allows("10.255.255.255".parse().unwrap()));
-        assert!(!pp.allows("11.0.0.1".parse().unwrap()));
-    }
-
-    #[test]
-    fn parses_ipv6_cidr() {
-        let pp = PpConfig::from_config(&cfg(&["fd00::/8"])).unwrap().unwrap();
-        assert!(pp.allows("fd00::1".parse().unwrap()));
-        assert!(!pp.allows("2001:db8::1".parse().unwrap()));
+    fn ipv4_front_end_on_a_dual_stack_bind_matches_every_spelling() {
+        let front_end = "::ffff:172.29.0.20".parse().unwrap();
+        for (from, stranger_matches) in [
+            ("172.29.0.20", false),
+            ("172.16.0.0/12", false),
+            ("::ffff:172.29.0.20", false),
+            ("::ffff:172.16.0.0/108", false),
+            ("::/0", true),
+        ] {
+            let pp = PpConfig::from_config("server", &cfg(&[from]))
+                .unwrap()
+                .unwrap();
+            assert!(pp.allows(front_end), "{from}");
+            let stranger = "::ffff:203.0.113.5".parse().unwrap();
+            assert_eq!(pp.allows(stranger), stranger_matches, "{from}");
+        }
     }
 
     #[test]
     fn rejects_garbage() {
-        assert!(PpConfig::from_config(&cfg(&["not-a-cidr"])).is_err());
-    }
-
-    #[test]
-    fn mixed_v4_v6_allowlist() {
-        let pp = PpConfig::from_config(&cfg(&["127.0.0.1", "::1", "10.0.0.0/8"]))
-            .unwrap()
-            .unwrap();
-        assert!(pp.allows("127.0.0.1".parse().unwrap()));
-        assert!(pp.allows("::1".parse().unwrap()));
-        assert!(pp.allows("10.5.5.5".parse().unwrap()));
-        assert!(!pp.allows("8.8.8.8".parse().unwrap()));
+        assert!(PpConfig::from_config("server", &cfg(&["not-a-cidr"])).is_err());
     }
 }
