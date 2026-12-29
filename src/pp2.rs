@@ -8,17 +8,17 @@
 //! an empty allowlist disables the feature; a non-empty one puts the
 //! listener in PROXY-required mode.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use ipnet::IpNet;
 use log::{debug, info};
 use proxy_header::io::ProxiedStream;
 use proxy_header::ParseConfig;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
-use crate::acl::CidrMatcher;
 use crate::config::ProxyProtocolConfig;
 use crate::ctx::ServerCtx;
 
@@ -32,8 +32,8 @@ pub(crate) const PARSE_CFG: ParseConfig = ParseConfig {
 /// timeout. Built once per config section at startup.
 #[derive(Debug)]
 pub struct PpConfig {
-    pub(crate) from: CidrMatcher,
-    pub(crate) header_timeout: Duration,
+    from: Vec<IpNet>,
+    header_timeout: Duration,
 }
 
 impl PpConfig {
@@ -47,7 +47,7 @@ impl PpConfig {
             return Ok(None);
         }
         let context = format!("[{section}.proxy_protocol] from");
-        let from = CidrMatcher::from_entries(&cfg.from, &[], &context)?;
+        let from = crate::acl::parse_cidr_list(&cfg.from, &context)?;
         info!(
             "{context}: PROXY v2 required, {} CIDR(s) trusted",
             cfg.from.len()
@@ -56,6 +56,15 @@ impl PpConfig {
             from,
             header_timeout: Duration::from_millis(cfg.header_timeout_ms),
         })))
+    }
+
+    /// An IPv4 peer reaches a dual-stack bind as `::ffff:a.b.c.d` and `from`
+    /// may name it in either form.
+    pub(crate) fn allows(&self, peer: IpAddr) -> bool {
+        let canonical = peer.to_canonical();
+        self.from
+            .iter()
+            .any(|net| net.contains(&peer) || net.contains(&canonical))
     }
 }
 
@@ -83,7 +92,7 @@ pub async fn handshake(
         None => return Some((Stream::Bare(tcp_stream), tcp_peer, false)),
     };
 
-    if !pp.from.matches(tcp_peer.ip()) {
+    if !pp.allows(tcp_peer.ip()) {
         ctx.stats.lock().unwrap().proxy_v2_rejected_untrusted += 1;
         debug!("pp2: untrusted peer {tcp_peer}, dropping");
         return None;
@@ -202,6 +211,25 @@ mod tests {
     fn empty_from_disables_feature() {
         let pp = PpConfig::from_config("server", &cfg(&[])).unwrap();
         assert!(pp.is_none());
+    }
+
+    #[test]
+    fn ipv4_front_end_on_a_dual_stack_bind_matches_every_spelling() {
+        let front_end = "::ffff:172.29.0.20".parse().unwrap();
+        for (from, stranger_matches) in [
+            ("172.29.0.20", false),
+            ("172.16.0.0/12", false),
+            ("::ffff:172.29.0.20", false),
+            ("::ffff:172.16.0.0/108", false),
+            ("::/0", true),
+        ] {
+            let pp = PpConfig::from_config("server", &cfg(&[from]))
+                .unwrap()
+                .unwrap();
+            assert!(pp.allows(front_end), "{from}");
+            let stranger = "::ffff:203.0.113.5".parse().unwrap();
+            assert_eq!(pp.allows(stranger), stranger_matches, "{from}");
+        }
     }
 
     #[test]

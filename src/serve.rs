@@ -1127,6 +1127,27 @@ mod tests {
         assert_eq!(warm_names(&["NAS.Home.ARPA.".into()]), ["nas.home.arpa"]);
     }
 
+    #[tokio::test]
+    async fn an_invalid_proxy_protocol_list_stops_startup() {
+        let data_dir = std::env::temp_dir().join(format!("numa-test-pp-{}", std::process::id()));
+        let config = toml::from_str(&format!(
+            "[server]\nbind_addr = \"127.0.0.1:0\"\napi_port = 0\ndata_dir = {data_dir:?}\n\
+             [server.proxy_protocol]\nfrom = [\"not-a-cidr\"]\n\
+             [upstream]\nmode = \"forward\"\naddress = \"127.0.0.1\"\n\
+             [blocking]\nenabled = false\n[proxy]\nenabled = false\n\
+             [dot]\nenabled = false\n[mobile]\nenabled = false"
+        ))
+        .unwrap();
+        let load = ConfigLoad {
+            config,
+            path: String::new(),
+            found: false,
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(5), run(load)).await;
+        let err = outcome.expect("numa started").unwrap_err();
+        assert!(err.to_string().contains("[server.proxy_protocol]"), "{err}");
+    }
+
     #[test]
     fn per_datagram_recv_errors_do_not_stop_the_udp_loop() {
         for code in [10040, 10052] {
