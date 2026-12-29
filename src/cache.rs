@@ -351,15 +351,16 @@ impl DnsCache {
         }
     }
 
-    pub fn list(&self) -> Vec<CacheInfo> {
+    pub fn list(&self) -> Vec<CacheInfo<'_>> {
+        let now = Instant::now();
         let mut result = Vec::new();
         for (domain, type_map) in &self.entries {
             for (Key::Answer(qtype) | Key::Walk(qtype), entry) in type_map {
-                let elapsed = entry.inserted_at.elapsed();
+                let elapsed = now.duration_since(entry.inserted_at);
                 if elapsed < entry.ttl {
                     let remaining = (entry.ttl - elapsed).as_secs() as u32;
                     result.push(CacheInfo {
-                        domain: domain.clone(),
+                        domain,
                         query_type: *qtype,
                         ttl_remaining: remaining,
                     });
@@ -409,8 +410,8 @@ fn servfail(domain: &str, qtype: QueryType) -> DnsPacket {
     DnsPacket::response_from(&query, crate::header::ResultCode::SERVFAIL)
 }
 
-pub struct CacheInfo {
-    pub domain: String,
+pub struct CacheInfo<'a> {
+    pub domain: &'a str,
     pub query_type: QueryType,
     pub ttl_remaining: u32,
 }

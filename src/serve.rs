@@ -4,15 +4,16 @@
 //! Windows service dispatcher (`windows_service` module) can drive the
 //! same startup/serve loop.
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use log::{error, info, warn};
+use tokio::runtime::{Builder, Handle};
 
 use crate::blocklist::{
-    download_blocklists, parse_blocklist_counted, source_defect, BlocklistStore, DomainSet,
-    SourceKind, SourceResult,
+    download_blocklists, parse_blocklist_counted, BlocklistStore, DomainSet, Fetched, SourceKind,
+    SourceResult,
 };
 use crate::blocklist_cache::BlocklistCache;
 use crate::bootstrap_resolver::BootstrapResolver;
@@ -26,6 +27,7 @@ use crate::forward::{
 };
 use crate::odoh::OdohConfigCache;
 use crate::override_store::OverrideStore;
+use crate::pp2::PpConfig;
 use crate::query_log::QueryLog;
 use crate::service_store::ServiceStore;
 use crate::stats::{ServerStats, Transport};
@@ -155,6 +157,8 @@ pub async fn run(load: ConfigLoad) -> crate::Result<()> {
         );
     }
 
+    let server_pp = config.server.proxy_protocols()?;
+
     let client_policy = crate::client_policy::ClientPolicySet::from_configs(&config.client_policy)
         .map_err(|e| format!("invalid [[client_policy]]: {e}"))?;
     if client_policy.is_enabled() {
@@ -183,7 +187,6 @@ pub async fn run(load: ConfigLoad) -> crate::Result<()> {
     )
     .map_err(|e| format!("invalid [server] rebind config: {e}"))?;
 
-    let listeners = config.server.listeners()?;
     let sockets = bind_udp_listeners(&config.server.bind_addr).await?;
 
     let ctx = Arc::new(ServerCtx {
@@ -244,9 +247,19 @@ pub async fn run(load: ConfigLoad) -> crate::Result<()> {
 
     let zone_count: usize = ctx.zone_map.len();
     let api_url = format!("http://localhost:{}", api_port);
+    let proxy_bind = config.proxy.enabled.then(|| {
+        config.proxy.bind_addr.parse().unwrap_or_else(|e| {
+            warn!(
+                "[proxy] bind_addr {:?}: {e}, using 127.0.0.1 (the port is a separate setting)",
+                config.proxy.bind_addr
+            );
+            Ipv4Addr::LOCALHOST
+        })
+    });
     print_banner(
         &config,
         &ctx,
+        proxy_bind,
         &api_url,
         &upstream_label,
         zone_count,
@@ -262,18 +275,15 @@ pub async fn run(load: ConfigLoad) -> crate::Result<()> {
         api_port,
     );
 
-    spawn_background_services(&ctx, &config, api_port)?;
+    spawn_background_services(&ctx, &config, api_port, proxy_bind, &server_pp)?;
     #[cfg(target_os = "linux")]
     notify_systemd_ready();
 
-    // UDP DNS listener — shares `[server.proxy_protocol]` with TCP, which
-    // already logged any parse error. Silently disable on Err.
     let mut handles = Vec::with_capacity(sockets.len());
-    for (socket, (_, pp)) in sockets.into_iter().zip(listeners) {
+    for (socket, pp) in sockets.into_iter().zip(server_pp) {
         let ctx = Arc::clone(&ctx);
-        let pp = crate::pp2::PpConfig::from_config(&pp).ok().flatten();
         handles.push(tokio::spawn(async move {
-            udp_serve_loop(&ctx, socket, pp.as_ref()).await
+            udp_serve_loop(&ctx, socket, pp.as_deref()).await
         }));
     }
     tokio::select! {
@@ -329,6 +339,8 @@ fn spawn_background_services(
     ctx: &Arc<ServerCtx>,
     config: &crate::config::Config,
     api_port: u16,
+    proxy_bind: Option<Ipv4Addr>,
+    server_pp: &[Option<Arc<PpConfig>>],
 ) -> crate::Result<()> {
     let blocklist_lists = config.blocking.lists.clone();
     let (allow_lists, _) = config.blocking.split_allowlist();
@@ -430,27 +442,21 @@ fn spawn_background_services(
         });
     }
 
-    let proxy_bind = crate::config::bind_ip(
-        "[proxy] bind_addr",
-        &config.proxy.bind_addr,
-        std::net::Ipv4Addr::LOCALHOST,
-    );
-
-    if config.proxy.enabled {
+    if let Some(proxy_bind) = proxy_bind {
         let proxy_ctx = Arc::clone(ctx);
         let proxy_port = config.proxy.port;
         tokio::spawn(async move {
             crate::proxy::start_proxy(proxy_ctx, proxy_port, proxy_bind).await;
         });
-    }
 
-    if config.proxy.enabled && config.proxy.tls_port > 0 && ctx.tls_config.is_some() {
-        let proxy_ctx = Arc::clone(ctx);
-        let tls_port = config.proxy.tls_port;
-        let pp_cfg = config.proxy.proxy_protocol.clone();
-        tokio::spawn(async move {
-            crate::proxy::start_proxy_tls(proxy_ctx, tls_port, proxy_bind, &pp_cfg).await;
-        });
+        if config.proxy.tls_port > 0 && ctx.tls_config.is_some() {
+            let proxy_ctx = Arc::clone(ctx);
+            let tls_port = config.proxy.tls_port;
+            let pp = PpConfig::from_config("proxy", &config.proxy.proxy_protocol)?;
+            tokio::spawn(async move {
+                crate::proxy::start_proxy_tls(proxy_ctx, tls_port, proxy_bind, pp).await;
+            });
+        }
     }
 
     {
@@ -471,15 +477,18 @@ fn spawn_background_services(
     if config.dot.enabled {
         let dot_ctx = Arc::clone(ctx);
         let dot_config = config.dot.clone();
+        let pp = PpConfig::from_config("dot", &config.dot.proxy_protocol)?;
         tokio::spawn(async move {
-            crate::dot::start_dot(dot_ctx, &dot_config).await;
+            crate::dot::start_dot(dot_ctx, &dot_config, pp).await;
         });
     }
 
-    for (tcp_bind, tcp_pp) in config.server.listeners()? {
+    for (tcp_bind, pp) in config.server.bind_addr.iter().zip(server_pp) {
         let tcp_ctx = Arc::clone(ctx);
+        let tcp_bind = tcp_bind.clone();
+        let pp = pp.clone();
         tokio::spawn(async move {
-            crate::tcp::start_tcp(tcp_ctx, &tcp_bind, &tcp_pp).await;
+            crate::tcp::start_tcp(tcp_ctx, &tcp_bind, pp).await;
         });
     }
 
@@ -489,7 +498,7 @@ fn spawn_background_services(
 async fn udp_serve_loop(
     ctx: &Arc<ServerCtx>,
     socket: Arc<UdpListener>,
-    udp_pp: Option<&crate::pp2::PpConfig>,
+    udp_pp: Option<&PpConfig>,
 ) -> crate::Result<()> {
     #[allow(clippy::infinite_loop)]
     loop {
@@ -545,6 +554,7 @@ fn recv_error_is_per_datagram(e: &std::io::Error) -> bool {
 fn print_banner(
     config: &crate::config::Config,
     ctx: &ServerCtx,
+    proxy_bind: Option<Ipv4Addr>,
     api_url: &str,
     upstream_label: &str,
     zone_count: usize,
@@ -652,14 +662,11 @@ fn print_banner(
     );
     if let Some(ref label) = proxy_label {
         row("Proxy", g, label);
-        if config.proxy.bind_addr == "127.0.0.1" {
+        if let Some(ip) = proxy_bind.filter(Ipv4Addr::is_loopback) {
             row(
                 "",
                 palette.warning,
-                &format!(
-                    "⚠ proxy on 127.0.0.1 — .{} not LAN reachable",
-                    config.proxy.tld
-                ),
+                &format!("⚠ proxy on {ip} — .{} not LAN reachable", config.proxy.tld),
             );
         }
     }
@@ -875,31 +882,6 @@ async fn network_watch_loop(ctx: Arc<ServerCtx>) {
     }
 }
 
-/// Extends the larger set with the smaller, so the bigger table is never rehashed.
-fn merge_into(acc: &mut DomainSet, mut set: DomainSet) {
-    if acc.len() < set.len() {
-        std::mem::swap(acc, &mut set);
-    }
-    acc.extend(set);
-}
-
-fn live_domains(
-    source: &str,
-    fetched: &Result<String, String>,
-    cache: &BlocklistCache,
-    kind: SourceKind,
-) -> Result<DomainSet, String> {
-    let text = fetched.as_ref().map_err(Clone::clone)?;
-    let parsed = parse_blocklist_counted(text, kind);
-    if let Some(why) = source_defect(source, &parsed) {
-        error!("list source failed: {source} — {why}");
-        return Err("not a domain list".to_string());
-    }
-    info!("list: {} domains from {source}", parsed.domains.len());
-    cache.store(source, text);
-    Ok(parsed.domains)
-}
-
 // Index in the v2 and v3 headers of the pinned libmimalloc-sys 0.1.49, which does not export it.
 #[cfg(target_env = "musl")]
 const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
@@ -918,20 +900,29 @@ async fn load_blocklists_purging(ctx: &Arc<ServerCtx>, block: &[String], allow: 
     let loaded = load_blocklists(ctx, block, allow).await;
     #[cfg(target_env = "musl")]
     unsafe {
-        libmimalloc_sys::mi_collect(true);
         libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, delay);
     }
     loaded
 }
 
+/// Runs off the async workers: a machine with one core has only one for all queries.
 async fn load_blocklists(ctx: &Arc<ServerCtx>, block: &[String], allow: &[String]) -> bool {
-    let sources = crate::blocklist::dedup_sources(&[block, allow].concat());
-    let resolver = Arc::new(PipelineResolver(Arc::clone(ctx)));
-    let downloaded = download_blocklists(&sources, Some(resolver)).await;
+    let resolver = Arc::new(PipelineResolver(Arc::clone(ctx), Handle::current()));
     let (ctx, block, allow) = (Arc::clone(ctx), block.to_vec(), allow.to_vec());
-    tokio::task::spawn_blocking(move || apply_downloads(&ctx, &block, &allow, &downloaded))
-        .await
-        .unwrap_or(false)
+    let (done, loaded) = tokio::sync::oneshot::channel();
+    let _ = std::thread::Builder::new().spawn(move || {
+        let runtime = Builder::new_current_thread().enable_all().build();
+        let cache = BlocklistCache::new(&ctx.data_dir);
+        let downloads = download_blocklists(&block, &allow, &cache, Some(resolver));
+        let mut downloaded = runtime.unwrap().block_on(downloads);
+        let loaded = apply_downloads(&ctx, &block, &allow, &mut downloaded);
+        #[cfg(target_env = "musl")]
+        unsafe {
+            libmimalloc_sys::mi_collect(true)
+        };
+        let _ = done.send(loaded);
+    });
+    loaded.await.unwrap_or(false)
 }
 
 /// What the sources of one kind parsed to on this refresh.
@@ -953,7 +944,7 @@ impl ParsedSources {
 
 fn parse_sources(
     sources: &[String],
-    downloaded: &[(String, Result<String, String>)],
+    downloaded: &mut [(String, Fetched)],
     cache: &BlocklistCache,
     kind: SourceKind,
 ) -> ParsedSources {
@@ -963,10 +954,12 @@ fn parse_sources(
         failed: 0,
         stale: 0,
     };
-    for (source, fetched) in downloaded.iter().filter(|(s, _)| sources.contains(s)) {
-        let result = match live_domains(source, fetched, cache, kind) {
-            Ok(domains) => {
-                merge_into(&mut parsed.domains, domains);
+    let mut names = Vec::new();
+    for (source, fetched) in downloaded.iter_mut().filter(|(s, _)| sources.contains(s)) {
+        let result = match fetched {
+            Ok(parses) => {
+                let of_kind = parses.iter_mut().filter(|(k, _)| *k == kind);
+                names.extend(of_kind.map(|(_, list)| std::mem::take(&mut list.names)));
                 SourceResult::Loaded
             }
             // A stale list still blocks; nothing at all does not. The cached copy
@@ -974,21 +967,21 @@ fn parse_sources(
             Err(error) => match cache.load(source) {
                 Some(cached) => {
                     parsed.stale += 1;
-                    let domains = parse_blocklist_counted(&cached.text, kind).domains;
-                    merge_into(&mut parsed.domains, domains);
+                    names.push(parse_blocklist_counted(&cached.text, kind).names);
                     SourceResult::Cached {
-                        error,
+                        error: error.clone(),
                         fetched_unix: cached.fetched_unix,
                     }
                 }
                 None => {
                     parsed.failed += 1;
-                    SourceResult::Failed(error)
+                    SourceResult::Failed(error.clone())
                 }
             },
         };
         parsed.outcomes.push((source.clone(), result));
     }
+    parsed.domains = DomainSet::new(names);
     parsed
 }
 
@@ -998,7 +991,7 @@ fn apply_downloads(
     ctx: &ServerCtx,
     block: &[String],
     allow: &[String],
-    downloaded: &[(String, Result<String, String>)],
+    downloaded: &mut [(String, Fetched)],
 ) -> bool {
     // Parse outside the lock to avoid blocking DNS queries during parse (~100ms)
     let cache = BlocklistCache::new(&ctx.data_dir);
@@ -1126,7 +1119,7 @@ async fn bind_api(addr: SocketAddr, retry: Duration) -> tokio::net::TcpListener 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blocklist::{hash_name, parse_blocklist};
+    use crate::blocklist::parse_blocklist;
 
     #[test]
     fn warm_names_take_the_form_of_names_in_queries() {
@@ -1165,31 +1158,6 @@ mod tests {
             &crate::config::Config::default(),
             Recursive
         ));
-    }
-
-    #[test]
-    fn merge_into_keeps_the_larger_table_in_either_order() {
-        let small = parse_blocklist("a.com\nads*.com\ncdn*.com");
-        let names: String = (0..1_000).map(|i| format!("d{i}.com\n")).collect();
-        let large_ptr = |s: &DomainSet| s.hashes.get(&hash_name("d0.com")).unwrap() as *const u64;
-
-        for large_first in [false, true] {
-            let large = parse_blocklist(&(names.clone() + "cdn*.com"));
-            let kept = large_ptr(&large);
-            let (first, second) = if large_first {
-                (large, small.clone())
-            } else {
-                (small.clone(), large)
-            };
-            let mut acc = DomainSet::default();
-            merge_into(&mut acc, first);
-            merge_into(&mut acc, second);
-            assert_eq!(acc.len(), 1_003);
-            for name in ["a.com", "d999.com", "ads1.com", "cdn1.com"] {
-                assert!(acc.find(name).is_some(), "{name}");
-            }
-            assert_eq!(large_ptr(&acc), kept, "large set was rehashed, not kept");
-        }
     }
 
     #[tokio::test]
@@ -1290,33 +1258,28 @@ mod tests {
         assert_eq!(ctx.blocklist.read().unwrap().domains_loaded(), 2);
     }
 
-    /// A machine with one core has one async worker, so a list applied on it
-    /// stops every query.
-    #[tokio::test]
-    async fn queries_run_while_a_list_is_applied() {
-        let ctx = ctx_blocking(&[]).await;
-        let source = temp_list("applied_aside", "a.com\n");
-        let (locked, wait_locked) = std::sync::mpsc::channel();
-        let (query_ran, wait_query) = std::sync::mpsc::channel();
-        let reader = Arc::clone(&ctx);
-        let holder = std::thread::spawn(move || {
-            let _held = reader.blocklist.read().unwrap();
-            locked.send(()).unwrap();
-            wait_query.recv_timeout(Duration::from_secs(2)).is_ok()
+    #[test]
+    fn a_list_loads_without_the_main_runtime() {
+        use std::io::{Read, Write};
+
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let sources = [format!("http://{}/list.txt", server.local_addr().unwrap())];
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let ctx = runtime.block_on(ctx_blocking(&[]));
+        let load = load_blocklists(&ctx, &sources, &[]);
+        let _ = runtime.block_on(async { tokio::time::timeout(Duration::ZERO, load).await });
+        drop(runtime);
+
+        std::thread::spawn(move || {
+            let (mut client, _) = server.accept().unwrap();
+            let _ = client.read(&mut [0; 2048]);
+            let _ = client.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\na.com\n");
         });
-        wait_locked.recv().unwrap();
-
-        tokio::join!(
-            load_blocklists(&ctx, std::slice::from_ref(&source), &[]),
-            async {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                let _ = query_ran.send(());
-            }
-        );
-
-        let _ = std::fs::remove_file(&source);
-        assert!(holder.join().unwrap(), "the list held up the async worker");
-        assert!(ctx.blocklist.read().unwrap().is_blocked("a.com"));
+        let loaded = (0..500).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            ctx.blocklist.read().unwrap().is_blocked("a.com")
+        });
+        assert!(loaded, "the load needs the main runtime");
     }
 
     /// List hosts resolve through the configured upstream, not plain DNS to the
@@ -1353,11 +1316,49 @@ mod tests {
         );
     }
 
-    fn fetched(source: &str, body: &str) -> (String, Result<String, String>) {
-        (source.to_string(), Ok(body.to_string()))
+    #[tokio::test]
+    async fn only_a_domain_list_replaces_the_copy_on_disk() {
+        for (body, copy) in [
+            ("a.com\r\nb.com", "a.com\r\nb.com"),
+            ("<html>\n<p>sorry\n</html>\n", "old.com\n"),
+        ] {
+            let mut ctx = crate::testutil::test_ctx().await;
+            ctx.data_dir = std::path::PathBuf::from(temp_path("copy_dir"));
+            let (cache, ctx) = (BlocklistCache::new(&ctx.data_dir), Arc::new(ctx));
+            let list = axum::Router::new().fallback(move || async move { body });
+            let source = format!("http://{}/", crate::testutil::serve(list).await);
+            cache.store(&source, "old.com\n");
+
+            load_blocklists(&ctx, std::slice::from_ref(&source), &[]).await;
+
+            assert_eq!(cache.load(&source).unwrap().text, copy);
+            let blocked = |name| ctx.blocklist.read().unwrap().is_blocked(name);
+            assert_eq!(blocked("b.com"), body == copy);
+            assert_eq!(blocked("old.com"), body != copy);
+            let _ = std::fs::remove_dir_all(&ctx.data_dir);
+        }
     }
 
-    fn unfetched(source: &str) -> (String, Result<String, String>) {
+    #[tokio::test]
+    async fn a_source_of_both_kinds_unblocks_only_as_an_allow_list() {
+        let ctx = ctx_blocking(&[]).await;
+        let source = [temp_list("both", "example.com\n@@||go.example.com^\n")];
+        load_blocklists(&ctx, &source, &source).await;
+        let _ = std::fs::remove_file(&source[0]);
+        let store = ctx.blocklist.read().unwrap();
+        assert_eq!(
+            (store.domains_loaded(), store.allow_domains_loaded()),
+            (1, 2)
+        );
+    }
+
+    fn fetched(source: &str, body: &str) -> (String, Fetched) {
+        let parses = [SourceKind::Block, SourceKind::Allow]
+            .map(|kind| (kind, parse_blocklist_counted(body, kind)));
+        (source.to_string(), Ok(parses.into()))
+    }
+
+    fn unfetched(source: &str) -> (String, Fetched) {
         (source.to_string(), Err("unreadable".to_string()))
     }
 
@@ -1369,7 +1370,7 @@ mod tests {
             &ctx,
             std::slice::from_ref(&block),
             std::slice::from_ref(&allow),
-            &[
+            &mut [
                 fetched(&block, "example.com\n"),
                 fetched(&allow, "go.example.com\n@@||other.example.com^\n"),
             ],
@@ -1393,7 +1394,7 @@ mod tests {
             &ctx,
             std::slice::from_ref(&block),
             std::slice::from_ref(&allow),
-            &[fetched(&block, "example.com\n"), unfetched(&allow)],
+            &mut [fetched(&block, "example.com\n"), unfetched(&allow)],
         );
         assert!(!ctx.blocklist.read().unwrap().is_blocked("go.example.com"));
     }
@@ -1410,7 +1411,7 @@ mod tests {
             &ctx,
             std::slice::from_ref(&block),
             std::slice::from_ref(&allow),
-            &[fetched(&block, "example.com\n"), unfetched(&allow)],
+            &mut [fetched(&block, "example.com\n"), unfetched(&allow)],
         );
         assert!(!ctx.blocklist.read().unwrap().is_blocked("go.example.com"));
         assert!(BlocklistCache::new(&ctx.data_dir).load(&allow).is_some());
@@ -1427,7 +1428,7 @@ mod tests {
             &ctx,
             std::slice::from_ref(&block),
             std::slice::from_ref(&allow),
-            &[fetched(&block, "example.com\n"), unfetched(&allow)],
+            &mut [fetched(&block, "example.com\n"), unfetched(&allow)],
         );
         assert!(loaded, "blocking is healthy, so wait a full cycle");
     }

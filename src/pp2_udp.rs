@@ -60,7 +60,7 @@ pub fn parse_if_trusted(
 ) -> UdpPp {
     let Some(pp) = pp else { return UdpPp::Bare };
 
-    if !pp.allows(peer.ip()) {
+    if !pp.from.matches(peer.ip()) {
         ctx.stats.lock().unwrap().proxy_v2_rejected_untrusted += 1;
         debug!("pp2_udp: untrusted peer {peer}, dropping");
         return UdpPp::Drop;
@@ -109,7 +109,7 @@ mod tests {
             from: from.iter().map(|s| s.to_string()).collect(),
             header_timeout_ms: 5000,
         };
-        Arc::new(PpConfig::from_config(&cfg).unwrap().unwrap())
+        PpConfig::from_config("server", &cfg).unwrap().unwrap()
     }
 
     fn proxied_v4_datagram(client: &str, server: &str, dns_payload: &[u8]) -> Vec<u8> {
@@ -168,6 +168,18 @@ mod tests {
             other => panic!("expected Proxied, got {other:?}"),
         }
         assert_eq!(ctx.stats.lock().unwrap().proxy_v2_accepted, 1);
+    }
+
+    #[tokio::test]
+    async fn ipv4_front_end_on_a_dual_stack_bind_is_trusted() {
+        let ctx = Arc::new(test_ctx().await);
+        let pp = pp_cfg(&["172.16.0.0/12"]);
+        let datagram = proxied_v4_datagram("203.0.113.5:55000", "172.29.0.10:53", b"dns");
+        let peer: SocketAddr = "[::ffff:172.29.0.20]:44444".parse().unwrap();
+        assert!(matches!(
+            parse_if_trusted(&datagram, peer, Some(&pp), &ctx),
+            UdpPp::Proxied { .. }
+        ));
     }
 
     #[tokio::test]

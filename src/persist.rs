@@ -3,8 +3,10 @@
 //! each store owns its own config-vs-user merge policy. Best-effort: a missing
 //! or corrupt file logs and yields an empty load rather than aborting startup.
 
-use std::io::Write;
-use std::path::Path;
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
 
 use log::warn;
 use serde::de::DeserializeOwned;
@@ -32,25 +34,11 @@ pub fn load_json_vec<T: DeserializeOwned>(path: &Path) -> Vec<T> {
 /// via temp file + rename so a crash mid-write never truncates the previous
 /// contents. Failures are logged, not propagated.
 pub fn save_json<T: Serialize>(path: &Path, value: &T) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    match serde_json::to_string_pretty(value) {
-        Ok(json) => {
-            if let Err(e) = write_atomic(path, &json) {
-                warn!("failed to write {path:?}: {e}");
-            }
-        }
-        Err(e) => warn!("failed to serialize {path:?}: {e}"),
-    }
-}
-
-/// Same durability as `save_json`, for payloads that are not JSON.
-pub fn save_text(path: &Path, contents: &str) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Err(e) = write_atomic(path, contents) {
+    let saved = AtomicFile::create(path).and_then(|mut new| {
+        serde_json::to_writer_pretty(&mut new.file, value)?;
+        new.commit()
+    });
+    if let Err(e) = saved {
         warn!("failed to write {path:?}: {e}");
     }
 }
@@ -71,14 +59,29 @@ pub fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     opts.open(path)?.write_all(contents)
 }
 
-fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
-    // Appended, not `with_extension`, so a non-JSON payload keeps its own
-    // extension and two files in the same dir cannot collide on the temp name.
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = std::path::PathBuf::from(tmp);
-    let mut file = std::fs::File::create(&tmp)?;
-    file.write_all(contents.as_bytes())?;
-    file.sync_all()?;
-    std::fs::rename(&tmp, path)
+/// Replaces `path` on `commit`, so a write that stops halfway leaves the old
+/// file as it was.
+pub struct AtomicFile {
+    pub file: BufWriter<File>,
+    tmp: OsString,
+    path: PathBuf,
+}
+
+impl AtomicFile {
+    pub fn create(path: &Path) -> std::io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // Appended, not `with_extension`, so a non-JSON payload keeps its own
+        // extension and two files in the same dir cannot collide on the temp name.
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let (file, path) = (BufWriter::new(File::create(&tmp)?), path.to_owned());
+        Ok(AtomicFile { file, tmp, path })
+    }
+
+    pub fn commit(self) -> std::io::Result<()> {
+        self.file.into_inner()?.sync_all()?;
+        std::fs::rename(&self.tmp, &self.path)
+    }
 }

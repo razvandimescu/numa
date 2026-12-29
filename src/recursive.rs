@@ -332,8 +332,8 @@ enum Reply {
 /// referral without an address leads on only through a server named outside the
 /// child (Unbound's `iter_dp_is_useless`).
 fn classify(reply: DnsPacket, zone: &str, qname: &str, cache: &RwLock<DnsCache>) -> Option<Reply> {
-    use ResultCode::{NOTIMP, NXDOMAIN, REFUSED, SERVFAIL};
-    if matches!(reply.header.rescode, SERVFAIL | NOTIMP | REFUSED) {
+    use ResultCode::{FORMERR, NOTIMP, NXDOMAIN, REFUSED, SERVFAIL};
+    if matches!(reply.header.rescode, FORMERR | SERVFAIL | NOTIMP | REFUSED) {
         return None;
     }
     let Some(child) = referral_zone(&reply, zone, qname) else {
@@ -866,7 +866,8 @@ async fn send_query(
 }
 
 /// Every nameserver reply comes through here. Its AD bit vouches for nothing:
-/// only our own validation sets AD.
+/// only our own validation sets AD. A server without EDNS answers an OPT with
+/// FORMERR or NOTIMP and no OPT (RFC 6891 §7).
 async fn send_query_try(
     qname: &str,
     qtype: QueryType,
@@ -875,14 +876,21 @@ async fn send_query_try(
     srtt: &RwLock<SrttCache>,
     budget: &AtomicUsize,
 ) -> crate::Result<DnsPacket> {
-    let mut resp = query_server(qname, qtype, server, again, srtt, budget).await?;
+    use ResultCode::{FORMERR, NOTIMP};
+    let mut query = DnsPacket::query_with_do(crate::packet::random_id(), qname, qtype);
+    query.header.recursion_desired = false;
+    let mut resp = query_server(&query, server, again, srtt, budget).await?;
+    if resp.edns.is_none() && matches!(resp.header.rescode, FORMERR | NOTIMP) {
+        query.header.id = crate::packet::random_id();
+        query.edns = None;
+        resp = query_server(&query, server, again, srtt, budget).await?;
+    }
     resp.header.authed_data = false;
     Ok(resp)
 }
 
 async fn query_server(
-    qname: &str,
-    qtype: QueryType,
+    query: &DnsPacket,
     server: SocketAddr,
     again: bool,
     srtt: &RwLock<SrttCache>,
@@ -894,21 +902,14 @@ async fn query_server(
     } else {
         NS_QUERY_TIMEOUT
     };
-    let mut query = DnsPacket::query(crate::packet::random_id(), qname, qtype);
-    query.header.recursion_desired = false;
-    query.edns = Some(crate::packet::EdnsOpt {
-        do_bit: true,
-        ..Default::default()
-    });
-
     let start = Instant::now();
 
     // UDP detected as blocked — go TCP-first
     if UDP_DISABLED.load(Ordering::Acquire) {
-        return tcp_with_srtt(&query, server, srtt, start, wait).await;
+        return tcp_with_srtt(query, server, srtt, start, wait).await;
     }
 
-    let reply = forward_udp(&query, server, wait).await;
+    let reply = forward_udp(query, server, wait).await;
     if server.is_ipv4() && reply.is_ok() {
         udp_replied();
     }
@@ -916,7 +917,7 @@ async fn query_server(
         Ok(resp) if resp.header.truncated_message => {
             debug!("send_query: truncated from {}, retrying TCP", server);
             charge_query(budget)?;
-            tcp_with_srtt(&query, server, srtt, start, wait).await
+            tcp_with_srtt(query, server, srtt, start, wait).await
         }
         Ok(resp) => {
             srtt.write().unwrap().record_rtt(
@@ -938,7 +939,7 @@ async fn query_server(
                 };
             if try_tcp {
                 charge_query(budget)?;
-                if let Ok(resp) = tcp_with_srtt(&query, server, srtt, Instant::now(), wait).await {
+                if let Ok(resp) = tcp_with_srtt(query, server, srtt, Instant::now(), wait).await {
                     return Ok(resp);
                 }
             }
@@ -1743,18 +1744,24 @@ mod tests {
         let servfail = rcode_server(SERVFAIL).await;
         let notimp = rcode_server(NOTIMP).await;
         let formerr = rcode_server(FORMERR).await;
+        let without_edns = spawn_udp_dns_server(|q| {
+            let rcode = if q.edns.is_some() { FORMERR } else { NOERROR };
+            DnsPacket::response_from(q, rcode)
+        })
+        .await;
         let silent = blackhole_upstream();
         let unmeasured = "[::1]:9".parse().unwrap();
         let cache = RwLock::new(DnsCache::new(100, 60, 86400));
 
         for (servers, usual_rtt, want, at_least) in [
+            (vec![without_edns], Some(300), (Some(NOERROR), 2), 0),
             (vec![refused, good], Some(300), (Some(NOERROR), 2), 0),
             (vec![servfail, good], Some(300), (Some(NOERROR), 2), 0),
-            (vec![notimp, good], Some(300), (Some(NOERROR), 2), 0),
-            (vec![formerr, good], Some(300), (Some(FORMERR), 1), 0),
+            (vec![notimp, good], Some(300), (Some(NOERROR), 3), 0),
+            (vec![formerr, good], Some(300), (Some(NOERROR), 3), 0),
             (vec![unmeasured, good], Some(100), (Some(NOERROR), 1), 0),
             (vec![good, refused], None, (Some(NOERROR), 2), 0),
-            (vec![refused, notimp, good], None, (Some(NOERROR), 3), 0),
+            (vec![refused, notimp, good], None, (Some(NOERROR), 4), 0),
             (vec![silent, good, good], None, (Some(NOERROR), 2), 0),
             (vec![silent, good], Some(5000), (Some(NOERROR), 2), 0),
             (vec![silent, good], Some(1), (Some(NOERROR), 2), 50),

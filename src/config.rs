@@ -1,11 +1,13 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
 
 use crate::buffer::{canonical_name, BytePacketBuffer};
+use crate::pp2::PpConfig;
 use crate::question::QueryType;
 use crate::record::DnsRecord;
 use crate::Result;
@@ -739,16 +741,15 @@ impl Default for ProxyProtocolConfig {
 
 #[derive(Deserialize, Default)]
 pub struct ServerProxyProtocolConfig {
-    #[serde(default)]
-    pub from: Vec<String>,
-    #[serde(default = "default_pp_header_timeout_ms")]
-    pub header_timeout_ms: u64,
+    #[serde(flatten)]
+    pub required: ProxyProtocolConfig,
     #[serde(default)]
     pub exceptions: Vec<SocketAddr>,
 }
 
 impl ServerConfig {
-    pub fn listeners(&self) -> Result<Vec<(String, ProxyProtocolConfig)>> {
+    /// One entry per `bind_addr`, `None` for a listener that stays plain DNS.
+    pub fn proxy_protocols(&self) -> Result<Vec<Option<Arc<PpConfig>>>> {
         let pp = &self.proxy_protocol;
         let bound = crate::health::parse_listeners(&self.bind_addr);
         if let Some(e) = pp.exceptions.iter().find(|e| !bound.contains(e)) {
@@ -770,15 +771,13 @@ impl ServerConfig {
                 .into());
             }
         }
-        let listener = |bind: &String| {
-            let plain = bind.parse().is_ok_and(|addr| pp.exceptions.contains(&addr));
-            let listener_pp = ProxyProtocolConfig {
-                from: if plain { Vec::new() } else { pp.from.clone() },
-                header_timeout_ms: pp.header_timeout_ms,
-            };
-            (bind.clone(), listener_pp)
-        };
-        Ok(self.bind_addr.iter().map(listener).collect())
+        let required = PpConfig::from_config("server", &pp.required)?;
+        let is_plain = |bind: &String| bind.parse().is_ok_and(|addr| pp.exceptions.contains(&addr));
+        Ok(self
+            .bind_addr
+            .iter()
+            .map(|bind| required.clone().filter(|_| !is_plain(bind)))
+            .collect())
     }
 }
 
@@ -890,17 +889,6 @@ fn default_dot_port() -> u16 {
 }
 fn default_dot_bind_addr() -> String {
     "0.0.0.0".to_string()
-}
-
-pub fn bind_ip<T>(key: &str, value: &str, fallback: T) -> T
-where
-    T: std::str::FromStr + std::fmt::Display,
-    T::Err: std::fmt::Display,
-{
-    value.parse().unwrap_or_else(|e| {
-        log::warn!("{key} {value:?}: {e}, using {fallback} (the port is a separate setting)");
-        fallback
-    })
 }
 
 /// Configuration for the mobile API — a persistent HTTP listener that
@@ -1449,8 +1437,8 @@ key_path = "/etc/numa/proxy/key.pem"
             "[server]\nbind_addr = {bind_addr}\n\
              [server.proxy_protocol]\nfrom = [\"10.0.0.9/32\"]\nexceptions = {exceptions}"
         ))?;
-        let listeners = config.server.listeners()?;
-        Ok(listeners.iter().map(|l| !l.1.from.is_empty()).collect())
+        let listeners = config.server.proxy_protocols()?;
+        Ok(listeners.iter().map(Option::is_some).collect())
     }
 
     #[test]
