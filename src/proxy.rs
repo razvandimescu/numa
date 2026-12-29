@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -92,7 +92,7 @@ async fn allow_from_guard(
     }
 }
 
-pub async fn start_proxy(ctx: Arc<ServerCtx>, port: u16, bind_addr: IpAddr) {
+pub async fn start_proxy(ctx: Arc<ServerCtx>, port: u16, bind_addr: Ipv4Addr) {
     let addr: SocketAddr = (bind_addr, port).into();
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => l,
@@ -131,7 +131,7 @@ pub async fn start_proxy(ctx: Arc<ServerCtx>, port: u16, bind_addr: IpAddr) {
 pub async fn start_proxy_tls(
     ctx: Arc<ServerCtx>,
     port: u16,
-    bind_addr: IpAddr,
+    bind_addr: Ipv4Addr,
     pp_cfg: &ProxyProtocolConfig,
 ) {
     let addr: SocketAddr = (bind_addr, port).into();
@@ -1249,7 +1249,7 @@ mod tests {
     #[test]
     fn untrusted_client_is_reported_once() {
         let trusted_proxies = TrustedProxies::default();
-        let client = |n| IpAddr::from(std::net::Ipv4Addr::from_bits(n));
+        let client = |n| IpAddr::from(Ipv4Addr::from_bits(n));
         assert!(trusted_proxies.is_first_report(client(1)));
         assert!(!trusted_proxies.is_first_report(client(1)));
         let reports = (0..1000).filter(|n| trusted_proxies.is_first_report(client(*n)));

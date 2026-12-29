@@ -63,11 +63,13 @@ pub async fn start_dot(ctx: Arc<ServerCtx>, config: &DotConfig) {
         return;
     };
 
-    let bind_addr = crate::config::bind_ip(
-        "[dot] bind_addr",
-        &config.bind_addr,
-        IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-    );
+    let bind_addr = config.bind_addr.parse().unwrap_or_else(|e| {
+        warn!(
+            "[dot] bind_addr {:?}: {e}, using 0.0.0.0 (the port is a separate setting)",
+            config.bind_addr
+        );
+        IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+    });
     let addr = SocketAddr::new(bind_addr, config.port);
     let listener = match TcpListener::bind(addr).await {
         Ok(l) => l,

@@ -4,7 +4,7 @@
 //! Windows service dispatcher (`windows_service` module) can drive the
 //! same startup/serve loop.
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -243,9 +243,19 @@ pub async fn run(load: ConfigLoad) -> crate::Result<()> {
 
     let zone_count: usize = ctx.zone_map.len();
     let api_url = format!("http://localhost:{}", api_port);
+    let proxy_bind = config.proxy.enabled.then(|| {
+        config.proxy.bind_addr.parse().unwrap_or_else(|e| {
+            warn!(
+                "[proxy] bind_addr {:?}: {e}, using 127.0.0.1 (the port is a separate setting)",
+                config.proxy.bind_addr
+            );
+            Ipv4Addr::LOCALHOST
+        })
+    });
     print_banner(
         &config,
         &ctx,
+        proxy_bind,
         &api_url,
         &upstream_label,
         zone_count,
@@ -261,7 +271,7 @@ pub async fn run(load: ConfigLoad) -> crate::Result<()> {
         api_port,
     );
 
-    spawn_background_services(&ctx, &config, api_port)?;
+    spawn_background_services(&ctx, &config, api_port, proxy_bind)?;
     #[cfg(target_os = "linux")]
     notify_systemd_ready();
 
@@ -332,6 +342,7 @@ fn spawn_background_services(
     ctx: &Arc<ServerCtx>,
     config: &crate::config::Config,
     api_port: u16,
+    proxy_bind: Option<Ipv4Addr>,
 ) -> crate::Result<()> {
     let blocklist_lists = config.blocking.lists.clone();
     let (allow_lists, _) = config.blocking.split_allowlist();
@@ -433,27 +444,21 @@ fn spawn_background_services(
         });
     }
 
-    let proxy_bind = crate::config::bind_ip(
-        "[proxy] bind_addr",
-        &config.proxy.bind_addr,
-        std::net::Ipv4Addr::LOCALHOST.into(),
-    );
-
-    if config.proxy.enabled {
+    if let Some(proxy_bind) = proxy_bind {
         let proxy_ctx = Arc::clone(ctx);
         let proxy_port = config.proxy.port;
         tokio::spawn(async move {
             crate::proxy::start_proxy(proxy_ctx, proxy_port, proxy_bind).await;
         });
-    }
 
-    if config.proxy.enabled && config.proxy.tls_port > 0 && ctx.tls_config.is_some() {
-        let proxy_ctx = Arc::clone(ctx);
-        let tls_port = config.proxy.tls_port;
-        let pp_cfg = config.proxy.proxy_protocol.clone();
-        tokio::spawn(async move {
-            crate::proxy::start_proxy_tls(proxy_ctx, tls_port, proxy_bind, &pp_cfg).await;
-        });
+        if config.proxy.tls_port > 0 && ctx.tls_config.is_some() {
+            let proxy_ctx = Arc::clone(ctx);
+            let tls_port = config.proxy.tls_port;
+            let pp_cfg = config.proxy.proxy_protocol.clone();
+            tokio::spawn(async move {
+                crate::proxy::start_proxy_tls(proxy_ctx, tls_port, proxy_bind, &pp_cfg).await;
+            });
+        }
     }
 
     {
@@ -550,6 +555,7 @@ fn recv_error_is_per_datagram(e: &std::io::Error) -> bool {
 fn print_banner(
     config: &crate::config::Config,
     ctx: &ServerCtx,
+    proxy_bind: Option<Ipv4Addr>,
     api_url: &str,
     upstream_label: &str,
     zone_count: usize,
@@ -657,14 +663,11 @@ fn print_banner(
     );
     if let Some(ref label) = proxy_label {
         row("Proxy", g, label);
-        if config.proxy.bind_addr == "127.0.0.1" {
+        if let Some(ip) = proxy_bind.filter(Ipv4Addr::is_loopback) {
             row(
                 "",
                 palette.warning,
-                &format!(
-                    "⚠ proxy on 127.0.0.1 — .{} not LAN reachable",
-                    config.proxy.tld
-                ),
+                &format!("⚠ proxy on {ip} — .{} not LAN reachable", config.proxy.tld),
             );
         }
     }
