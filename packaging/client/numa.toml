@@ -14,7 +14,7 @@ data_dir = "/var/lib/numa"
 
 [upstream]
 mode = "odoh"
-# Numa's own relay (Hetzner, systemd + Caddy). Swap to any other public
+# Numa's own relay (Hetzner, Docker + Caddy). Swap to any other public
 # ODoH relay if you'd rather not depend on a single operator; the protocol
 # tolerates it, and Numa refuses same-operator relay+target by default.
 relay = "https://odoh-relay.numa.rs/relay"
