@@ -117,10 +117,9 @@ different host, or enable `[server.proxy_protocol]` so the real client IP surviv
 
 ## Numa config
 
-Unlike Unbound's dedicated `proxy-protocol-port`, Numa has **no separate proxy port**.
-PROXY v2 is a *mode* on the existing `:53` listener, switched on by a non-empty `from`
-allowlist — the listener keeps serving plain DNS, but now requires a PROXY header from
-the trusted front-end.
+PROXY v2 is a mode of the plain DNS listeners, switched on by a non-empty `from` allowlist.
+Every address in `[server] bind_addr` then requires a PROXY header from the trusted
+front-end, over UDP and TCP.
 
 ```toml
 [server.proxy_protocol]
@@ -133,6 +132,19 @@ bind_addr = "127.0.0.1"  # stays default
 ```
 
 No changes to `[server]` bind — Numa keeps serving plain DNS on UDP/TCP 53, which dnsdist forwards with a PROXY v2 header prepended. Numa parses the header, records the real client IP in `/stats.proxy_protocol.*`, and answers as normal.
+
+To also answer clients that connect to Numa directly, give them a listener of their own and name it in `exceptions`. It stays plain DNS, the others still require the header:
+
+```toml
+[server]
+bind_addr = ["192.168.1.2:53", "127.0.0.1:538"]
+
+[server.proxy_protocol]
+from = ["127.0.0.1/32"]
+exceptions = ["192.168.1.2:53"]
+```
+
+In this example dnsdist sends to `127.0.0.1:538`. Give the two kinds of listeners different ports when one of them binds a wildcard address like `0.0.0.0`, Numa refuses to start otherwise.
 
 ## Caveat: encrypted-PROXY backends
 

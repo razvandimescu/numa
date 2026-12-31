@@ -157,7 +157,7 @@ pub async fn run(load: ConfigLoad) -> crate::Result<()> {
         );
     }
 
-    let server_pp = PpConfig::from_config("server", &config.server.proxy_protocol)?;
+    let server_pp = config.server.proxy_protocols()?;
 
     let client_policy = crate::client_policy::ClientPolicySet::from_configs(&config.client_policy)
         .map_err(|e| format!("invalid [[client_policy]]: {e}"))?;
@@ -280,9 +280,8 @@ pub async fn run(load: ConfigLoad) -> crate::Result<()> {
     notify_systemd_ready();
 
     let mut handles = Vec::with_capacity(sockets.len());
-    for socket in sockets {
+    for (socket, pp) in sockets.into_iter().zip(server_pp) {
         let ctx = Arc::clone(&ctx);
-        let pp = server_pp.clone();
         handles.push(tokio::spawn(async move {
             udp_serve_loop(&ctx, socket, pp.as_deref()).await
         }));
@@ -341,7 +340,7 @@ fn spawn_background_services(
     config: &crate::config::Config,
     api_port: u16,
     proxy_bind: Option<Ipv4Addr>,
-    server_pp: &Option<Arc<PpConfig>>,
+    server_pp: &[Option<Arc<PpConfig>>],
 ) -> crate::Result<()> {
     let blocklist_lists = config.blocking.lists.clone();
     let (allow_lists, _) = config.blocking.split_allowlist();
@@ -484,10 +483,10 @@ fn spawn_background_services(
         });
     }
 
-    for tcp_bind in &config.server.bind_addr {
+    for (tcp_bind, pp) in config.server.bind_addr.iter().zip(server_pp) {
         let tcp_ctx = Arc::clone(ctx);
         let tcp_bind = tcp_bind.clone();
-        let pp = server_pp.clone();
+        let pp = pp.clone();
         tokio::spawn(async move {
             crate::tcp::start_tcp(tcp_ctx, &tcp_bind, pp).await;
         });
