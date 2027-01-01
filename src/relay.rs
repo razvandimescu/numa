@@ -19,6 +19,7 @@ use log::{error, info};
 use serde::Deserialize;
 use tokio::net::TcpListener;
 
+use crate::bootstrap_resolver::BootstrapResolver;
 use crate::forward::{build_relay_client, read_capped};
 use crate::odoh::{content_type_matches, MAX_ODOH_RESPONSE_BYTES, ODOH_CONTENT_TYPE};
 use crate::Result;
@@ -51,9 +52,9 @@ struct RelayState {
 }
 
 impl RelayState {
-    fn new() -> Arc<Self> {
+    fn new(resolver: BootstrapResolver) -> Arc<Self> {
         Arc::new(RelayState {
-            client: build_relay_client(RELAY_POOL_PER_HOST),
+            client: build_relay_client(RELAY_POOL_PER_HOST, resolver),
             total_requests: AtomicU64::new(0),
             forwarded_ok: AtomicU64::new(0),
             forwarded_err: AtomicU64::new(0),
@@ -88,7 +89,9 @@ async fn handle_unknown() -> impl IntoResponse {
 }
 
 pub async fn run(addr: SocketAddr) -> Result<()> {
-    let app = build_app(RelayState::new());
+    let nameservers = crate::system_dns::resolv_conf_nameservers();
+    let resolver = BootstrapResolver::new(&nameservers, Default::default());
+    let app = build_app(RelayState::new(resolver));
     let listener = TcpListener::bind(addr).await?;
     info!("ODoH relay listening on {}", addr);
     axum::serve(listener, app)
@@ -185,7 +188,8 @@ async fn forward_to_target(
 /// Strict DNS-hostname validator, aimed at closing the SSRF surface a naive
 /// `contains('.')` check leaves open (e.g. `example.com@internal.host`,
 /// `evil.com/../admin`). Requires ASCII letters/digits/dot/dash, at least
-/// one dot, no leading dot or dash, length ≤ 253 per RFC 1035.
+/// one dot, no leading dot or dash, length ≤ 253 per RFC 1035. The URL parser
+/// has the last word on IP addresses, since it reads `127.1` as `127.0.0.1`.
 fn is_valid_hostname(h: &str) -> bool {
     if h.is_empty() || h.len() > 253 || !h.contains('.') {
         return false;
@@ -195,14 +199,16 @@ fn is_valid_hostname(h: &str) -> bool {
     }
     h.chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        && reqwest::Url::parse(&format!("https://{h}")).is_ok_and(|url| url.domain().is_some())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::header::ResultCode;
 
     async fn spawn_relay() -> (SocketAddr, Arc<RelayState>) {
-        let state = RelayState::new();
+        let state = RelayState::new(BootstrapResolver::new(&[], Default::default()));
         (
             crate::testutil::serve(build_app(state.clone())).await,
             state,
@@ -381,6 +387,49 @@ mod tests {
         assert!(err.to_string().contains("length limit"), "got: {err}");
     }
 
+    #[tokio::test]
+    async fn refuses_a_name_that_resolves_to_a_private_address() {
+        let app = Router::new().route("/", get(|| async { "internal" }));
+        let addr = crate::testutil::serve(app).await;
+        let url = format!("http://rebound.example:{}/", addr.port());
+        let resolver = || {
+            let names = [("rebound.example".to_string(), vec![addr.ip()])];
+            BootstrapResolver::new(&[], names.into())
+        };
+        let plain = crate::forward::build_odoh_client(Some(Arc::new(resolver())));
+        let reply = plain.get(&url).send().await;
+        assert!(reply.is_ok(), "got: {reply:?}");
+        let relayed = RelayState::new(resolver()).client.get(&url).send().await;
+        assert!(relayed.is_err(), "got: {relayed:?}");
+    }
+
+    #[test]
+    fn a_full_blocking_pool_does_not_stall_a_lookup() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (_release, held) = std::sync::mpsc::channel::<()>();
+            tokio::task::spawn_blocking(move || held.recv());
+            let dns = crate::testutil::rcode_server(ResultCode::NXDOMAIN).await;
+            let resolver = BootstrapResolver::new(&[dns.to_string()], Default::default());
+            let state = RelayState::new(resolver);
+            let lookup = state.client.get("http://absent.example/").send();
+            let reply = tokio::time::timeout(Duration::from_secs(2), lookup).await;
+            assert!(reply.is_ok(), "the lookup waits for a thread");
+        });
+    }
+
+    #[test]
+    fn ignores_proxies_from_the_environment() {
+        let proxies = |client| format!("{client:?}").contains("proxies");
+        assert!(proxies(crate::forward::default_client()));
+        let resolver = BootstrapResolver::new(&[], Default::default());
+        assert!(!proxies(RelayState::new(resolver).client.clone()));
+    }
+
     #[test]
     fn hostname_validator_accepts_and_rejects() {
         assert!(is_valid_hostname("odoh.cloudflare-dns.com"));
@@ -393,6 +442,16 @@ mod tests {
         assert!(!is_valid_hostname("evil.com@internal.host"));
         assert!(!is_valid_hostname("evil.com/../admin"));
         assert!(!is_valid_hostname(&"a".repeat(254)));
+    }
+
+    #[test]
+    fn hostname_validator_rejects_every_ipv4_spelling() {
+        for host in ["127.0.0.1", "8.8.8.8", "127.1", "0x7f.1", "0177.0.0.1"] {
+            assert!(!is_valid_hostname(host), "{host} is an address");
+        }
+        for host in ["1dot1dot1dot1.cloudflare-dns.com", "127.0.0.1.example.com"] {
+            assert!(is_valid_hostname(host), "{host} is a name");
+        }
     }
 
     /// The only test that completes a forward: every other relay test asserts

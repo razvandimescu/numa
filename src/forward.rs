@@ -7,11 +7,13 @@ use std::time::{Duration, Instant, SystemTime};
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use http_body_util::{BodyExt, Limited};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::{timeout, timeout_at};
 
+use crate::bootstrap_resolver::BootstrapResolver;
 use crate::buffer::BytePacketBuffer;
 use crate::header::ResultCode;
 use crate::odoh::{query_through_relay, OdohConfigCache};
@@ -195,12 +197,36 @@ pub fn build_https_client() -> reqwest::Client {
 /// target hosts, so the caller picks a larger `pool_max_idle_per_host` to keep
 /// warm connections through concurrent fan-out. Redirects are refused: the
 /// relay must reach the host the client named and no other, or a target could
-/// bounce it at addresses that never passed `is_valid_hostname`.
-pub fn build_relay_client(pool_max_idle_per_host: usize) -> reqwest::Client {
+/// bounce it at addresses that never passed `is_valid_hostname`. Proxies from
+/// the environment are ignored: a proxy resolves the name itself, past
+/// [`PublicResolver`].
+pub fn build_relay_client(
+    pool_max_idle_per_host: usize,
+    resolver: BootstrapResolver,
+) -> reqwest::Client {
     https_client_builder(pool_max_idle_per_host)
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .dns_resolver(PublicResolver(resolver))
         .build()
         .expect("ODoH relay client")
+}
+
+/// Filters in the resolver, not before the request, so the address that passed
+/// is the address that gets dialled. IP literals never reach a resolver.
+/// The system resolver would hold a thread for each lookup.
+struct PublicResolver(BootstrapResolver);
+
+impl Resolve for PublicResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let lookup = self.0.resolve(name);
+        Box::pin(async move {
+            let public = lookup
+                .await?
+                .filter(|a| crate::recursive::is_public(a.ip()));
+            Ok(Box::new(public) as Addrs)
+        })
+    }
 }
 
 /// Redirects are refused: a relay that bounced the POST to the target would show
@@ -1181,11 +1207,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_relay_resolver_keeps_only_public_addresses() {
+        let ips = ["127.0.0.1", "8.8.8.8", "::1", "2001:4860:4860::8888"];
+        let ips = ips.map(|ip| ip.parse::<IpAddr>().unwrap());
+        let names = [("mixed.example".to_string(), ips.to_vec())];
+        let resolver = PublicResolver(BootstrapResolver::new(&[], names.into()));
+        let kept = resolver.resolve("mixed.example".parse().unwrap()).await;
+        let kept: Vec<_> = kept.unwrap().map(|addr| addr.ip()).collect();
+        assert_eq!(kept, [ips[1], ips[3]]);
+    }
+
+    #[tokio::test]
     async fn odoh_clients_do_not_follow_a_redirect() {
         let bounce = || async { axum::response::Redirect::temporary("/dns-query") };
         let app = axum::Router::new().route("/relay", axum::routing::post(bounce));
         let url = format!("http://{}/relay", crate::testutil::serve(app).await);
-        for client in [build_relay_client(1), build_odoh_client(None)] {
+        let resolver = BootstrapResolver::new(&[], Default::default());
+        for client in [build_relay_client(1, resolver), build_odoh_client(None)] {
             let resp = client.post(&url).body("sealed query").send().await.unwrap();
             assert_eq!(resp.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
         }
