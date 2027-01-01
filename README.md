@@ -46,6 +46,12 @@ cargo install numa      # then use sudo "$(command -v numa)", because sudo does 
 Windows, in an administrator PowerShell. Reboot after `install` and after `uninstall`.
 
 ```powershell
+winget install --scope machine RazvanDimescu.Numa
+```
+
+Then run `numa install` in a new administrator PowerShell, so the `numa` alias is on PATH. Without winget, use the release zip:
+
+```powershell
 cd $env:TEMP
 curl.exe -LO https://github.com/razvandimescu/numa/releases/latest/download/numa-windows-x86_64.zip
 tar -xf numa-windows-x86_64.zip

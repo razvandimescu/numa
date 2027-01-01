@@ -22,7 +22,7 @@ Test it with `dig @127.0.0.1 example.com` (`@127.0.0.2` on Windows). The dashboa
 
 `install` registers a service, points system DNS at Numa and trusts its local CA. `uninstall` reverses all three. To check the install, open **http://numa.numa**. If the dashboard loads, Numa is your system DNS.
 
-Update the binary the way you installed it (`brew upgrade`, `cargo install numa`, or rerun install.sh). Re-running `install` restarts the service on the new binary and keeps the token and CA.
+Update the binary the way you installed it (`brew upgrade`, `winget upgrade RazvanDimescu.Numa`, `cargo install numa`, or rerun install.sh). Re-running `install` restarts the service on the new binary and keeps the token and CA.
 
 On Linux, `sudo numa update` (0.26.0 and later) does both steps when the service runs `/usr/local/bin/numa`. It checks the SHA-256 of the download and puts the old version back if the new one doesn't start. It leaves Homebrew, Arch, Nix and Docker installs alone, update those with their own tool.
 
