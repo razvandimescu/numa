@@ -185,7 +185,8 @@ async fn forward_to_target(
 /// Strict DNS-hostname validator, aimed at closing the SSRF surface a naive
 /// `contains('.')` check leaves open (e.g. `example.com@internal.host`,
 /// `evil.com/../admin`). Requires ASCII letters/digits/dot/dash, at least
-/// one dot, no leading dot or dash, length ≤ 253 per RFC 1035.
+/// one dot, no leading dot or dash, length ≤ 253 per RFC 1035. The URL parser
+/// has the last word on IP addresses, since it reads `127.1` as `127.0.0.1`.
 fn is_valid_hostname(h: &str) -> bool {
     if h.is_empty() || h.len() > 253 || !h.contains('.') {
         return false;
@@ -195,6 +196,7 @@ fn is_valid_hostname(h: &str) -> bool {
     }
     h.chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        && reqwest::Url::parse(&format!("https://{h}")).is_ok_and(|url| url.domain().is_some())
 }
 
 #[cfg(test)]
@@ -381,6 +383,24 @@ mod tests {
         assert!(err.to_string().contains("length limit"), "got: {err}");
     }
 
+    #[tokio::test]
+    async fn refuses_a_name_that_resolves_to_a_private_address() {
+        let app = Router::new().route("/", get(|| async { "internal" }));
+        let port = crate::testutil::serve(app).await.port();
+        let url = format!("http://localhost:{port}/");
+        let plain = crate::forward::default_client().get(&url).send().await;
+        assert!(plain.is_ok(), "got: {plain:?}");
+        let relayed = RelayState::new().client.get(&url).send().await;
+        assert!(relayed.is_err(), "got: {relayed:?}");
+    }
+
+    #[test]
+    fn ignores_proxies_from_the_environment() {
+        let proxies = |client| format!("{client:?}").contains("proxies");
+        assert!(proxies(crate::forward::default_client()));
+        assert!(!proxies(RelayState::new().client.clone()));
+    }
+
     #[test]
     fn hostname_validator_accepts_and_rejects() {
         assert!(is_valid_hostname("odoh.cloudflare-dns.com"));
@@ -393,6 +413,16 @@ mod tests {
         assert!(!is_valid_hostname("evil.com@internal.host"));
         assert!(!is_valid_hostname("evil.com/../admin"));
         assert!(!is_valid_hostname(&"a".repeat(254)));
+    }
+
+    #[test]
+    fn hostname_validator_rejects_every_ipv4_spelling() {
+        for host in ["127.0.0.1", "8.8.8.8", "127.1", "0x7f.1", "0177.0.0.1"] {
+            assert!(!is_valid_hostname(host), "{host} is an address");
+        }
+        for host in ["1dot1dot1dot1.cloudflare-dns.com", "127.0.0.1.example.com"] {
+            assert!(is_valid_hostname(host), "{host} is a name");
+        }
     }
 
     /// The only test that completes a forward: every other relay test asserts

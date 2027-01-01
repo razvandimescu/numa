@@ -1,12 +1,13 @@
 use std::collections::VecDeque;
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use http_body_util::{BodyExt, Limited};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -195,12 +196,33 @@ pub fn build_https_client() -> reqwest::Client {
 /// target hosts, so the caller picks a larger `pool_max_idle_per_host` to keep
 /// warm connections through concurrent fan-out. Redirects are refused: the
 /// relay must reach the host the client named and no other, or a target could
-/// bounce it at addresses that never passed `is_valid_hostname`.
+/// bounce it at addresses that never passed `is_valid_hostname`. Proxies from
+/// the environment are ignored: a proxy resolves the name itself, past
+/// [`PublicResolver`].
 pub fn build_relay_client(pool_max_idle_per_host: usize) -> reqwest::Client {
     https_client_builder(pool_max_idle_per_host)
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .dns_resolver(Arc::new(PublicResolver))
         .build()
         .expect("ODoH relay client")
+}
+
+/// Filters in the resolver, not before the request, so the address that passed
+/// is the address that gets dialled. IP literals never reach a resolver.
+/// Dropping the `JoinSet` cancels queued lookups, which `lookup_host` does not,
+/// so timed-out requests cannot fill the blocking pool.
+struct PublicResolver;
+
+impl Resolve for PublicResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        Box::pin(async move {
+            let mut lookup = tokio::task::JoinSet::new();
+            lookup.spawn_blocking(move || (name.as_str(), 0).to_socket_addrs());
+            let addrs = lookup.join_next().await.ok_or("no lookup")???;
+            Ok(Box::new(addrs.filter(|a| !crate::recursive::is_bogon(a.ip()))) as Addrs)
+        })
+    }
 }
 
 /// Redirects are refused: a relay that bounced the POST to the target would show
