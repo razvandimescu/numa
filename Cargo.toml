@@ -53,7 +53,7 @@ libmimalloc-sys = { version = "=0.1.49", features = ["extended"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
 
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }
