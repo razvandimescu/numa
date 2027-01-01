@@ -9,8 +9,9 @@
 //!    immediately, no DNS query. Preserves ODoH's "zero plain-DNS leak"
 //!    property for configured endpoints.
 //! 2. Otherwise, query A + AAAA in parallel via UDP to IP-literal bootstrap
-//!    servers, with TCP fallback on UDP timeout (for networks that block
-//!    outbound UDP:53 — see memory: `project_network_udp_hostile.md`).
+//!    servers, with TCP fallback on a truncated reply or a UDP timeout (for
+//!    networks that block outbound UDP:53 — see memory:
+//!    `project_network_udp_hostile.md`).
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -155,15 +156,14 @@ async fn query_with_tcp_fallback(
     server: SocketAddr,
 ) -> crate::Result<DnsPacket> {
     match forward_udp(query, server, UDP_TIMEOUT).await {
-        Ok(pkt) => Ok(pkt),
-        Err(e) => {
-            debug!(
-                "bootstrap UDP {} failed ({}), falling back to TCP",
-                server, e
-            );
-            forward_tcp(query, server, TCP_TIMEOUT).await
-        }
+        Ok(pkt) if !pkt.header.truncated_message => return Ok(pkt),
+        Ok(_) => debug!("bootstrap UDP {} truncated, asking over TCP", server),
+        Err(e) => debug!(
+            "bootstrap UDP {} failed ({}), falling back to TCP",
+            server, e
+        ),
     }
+    forward_tcp(query, server, TCP_TIMEOUT).await
 }
 
 pub(crate) fn extract_addrs(pkt: &DnsPacket, out: &mut Vec<SocketAddr>) {
@@ -214,6 +214,22 @@ mod tests {
         let addrs: Vec<_> = res.collect();
         assert_eq!(addrs.len(), 1);
         assert_eq!(addrs[0].ip(), IpAddr::V4(Ipv4Addr::new(178, 104, 229, 30)));
+    }
+
+    #[tokio::test]
+    async fn a_truncated_reply_is_asked_again_over_tcp() {
+        let mut cut = crate::testutil::noerror_response(vec![]);
+        cut.header.truncated_message = true;
+        let addr = Ipv4Addr::new(192, 0, 2, 1);
+        let full = crate::testutil::a_record_response("long.example", addr, 60);
+        let server = crate::testutil::udp_tcp_upstream_raw(
+            crate::testutil::to_wire(&cut),
+            crate::testutil::to_wire(&full),
+        )
+        .await;
+        let resolver = BootstrapResolver::new(&[server.to_string()], BTreeMap::new());
+        let addrs = resolver.resolve("long.example".parse().unwrap()).await;
+        assert!(addrs.unwrap().any(|a| a.ip() == IpAddr::V4(addr)));
     }
 
     #[test]

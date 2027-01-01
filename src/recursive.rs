@@ -64,7 +64,7 @@ fn record_to_addr(rec: &DnsRecord) -> Option<SocketAddr> {
         DnsRecord::AAAA { addr, .. } => dns_addr(*addr),
         _ => return None,
     };
-    (!is_bogon(addr.ip())).then_some(addr)
+    is_public(addr.ip()).then_some(addr)
 }
 
 /// A public authoritative server is only ever reachable at a globally-routable
@@ -85,6 +85,28 @@ static BOGON_RANGES: LazyLock<CidrMatcher> = LazyLock::new(|| {
 
 pub(crate) fn is_bogon(ip: IpAddr) -> bool {
     BOGON_RANGES.matches(ip)
+}
+
+/// Not private, but no public server lives here either.
+static SPECIAL_RANGES: LazyLock<CidrMatcher> = LazyLock::new(|| {
+    let ranges = [
+        "192.0.0.0/24",   // RFC 6890 protocol assignments
+        "198.18.0.0/15",  // RFC 2544 benchmarking
+        "224.0.0.0/4",    // RFC 5771 multicast
+        "240.0.0.0/4",    // RFC 1112 reserved, with the broadcast address
+        "::/96",          // RFC 4291 IPv4-compatible
+        "64:ff9b:1::/48", // RFC 8215 local NAT64
+        "2002::/16",      // RFC 3056 6to4, routes to the embedded v4
+        "fec0::/10",      // RFC 3879 site-local
+        "ff00::/8",       // RFC 4291 multicast
+    ]
+    .map(String::from);
+    CidrMatcher::from_entries(&ranges, &[], "special-use ranges")
+        .expect("built-in special ranges are valid CIDRs")
+});
+
+pub(crate) fn is_public(ip: IpAddr) -> bool {
+    !is_bogon(ip) && !SPECIAL_RANGES.matches(ip)
 }
 
 pub fn reset_udp_state() {
@@ -1119,23 +1141,52 @@ mod tests {
         ] {
             assert!(is_bogon(ip.parse().unwrap()), "{ip} should be a bogon");
         }
+        for ip in [
+            "192.0.0.192",
+            "198.18.0.1",
+            "198.19.255.255",
+            "224.0.0.251",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::7f00:1",
+            "64:ff9b:1::7f00:1",
+            "2002:7f00:1::",
+            "fec0::1",
+            "ff02::1",
+        ] {
+            let ip = ip.parse().unwrap();
+            assert!(!is_public(ip), "{ip} should be refused");
+            assert!(!is_bogon(ip), "{ip} is special, not private");
+        }
     }
 
     #[test]
     fn bogon_filter_accepts_public_addrs() {
-        for ip in ["8.8.8.8", "1.1.1.1", "2001:4860:4860::8888"] {
-            assert!(!is_bogon(ip.parse().unwrap()), "{ip} should be routable");
+        for ip in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "192.0.1.1",
+            "198.17.255.255",
+            "198.20.0.1",
+            "223.255.255.255",
+            "64:ff9c::1",
+            "2001:4860:4860::8888",
+            "2003::1",
+        ] {
+            assert!(is_public(ip.parse().unwrap()), "{ip} should be routable");
         }
     }
 
     #[test]
     fn glue_bogon_dropped_from_addrs() {
         let mut pkt = DnsPacket::new();
-        pkt.resources.push(DnsRecord::A {
-            domain: "ns1.attacker.com".into(),
-            addr: Ipv4Addr::new(127, 0, 0, 1),
-            ttl: 3600,
-        });
+        for addr in [Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(240, 0, 0, 1)] {
+            pkt.resources.push(DnsRecord::A {
+                domain: "ns1.attacker.com".into(),
+                addr,
+                ttl: 3600,
+            });
+        }
         assert!(glue_addrs_for(&pkt, "ns1.attacker.com").is_empty());
     }
 

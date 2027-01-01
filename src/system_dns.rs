@@ -440,13 +440,19 @@ fn discover_linux() -> SystemDnsInfo {
 
 /// Yield each `nameserver` address from resolv.conf content. No filtering —
 /// callers decide what counts as a real upstream.
-#[cfg(any(target_os = "linux", test))]
 fn iter_nameservers(content: &str) -> impl Iterator<Item = &str> {
     content.lines().filter_map(|line| {
         let mut parts = line.split_whitespace();
         (parts.next() == Some("nameserver")).then_some(())?;
         parts.next()
     })
+}
+
+/// The servers that `getaddrinfo` asks. Empty on Windows, which has no
+/// resolv.conf.
+pub(crate) fn resolv_conf_nameservers() -> Vec<String> {
+    let text = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    iter_nameservers(&text).map(str::to_string).collect()
 }
 
 /// Parse resolv.conf in a single pass, extracting the first non-loopback
