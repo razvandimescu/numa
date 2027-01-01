@@ -87,6 +87,12 @@ www.gov.uk                                      A      NOERROR      =
 # A signed zone whose signed parent has no DS for it
 qnamemintest.internet.nl                        TXT    NOERROR      =
 
+# The root denies the TLD; the root servers answer for arpa themselves
+www.nx-{id}                                     A      NXDOMAIN+AD  =
+8.8.8.8.in-addr.arpa                            PTR    NOERROR      =
+# Half of the servers for prod.frontloterie.fdj.fr refuse every query
+www.fdj.fr                                      A      NOERROR      =
+
 # Privacy: no EDNS Client Subnet upstream
 o-o.myaddr.l.google.com                         TXT    NOERROR      =   lacks=edns0-client-subnet
 whoami.ds.akahelp.net                           TXT    NOERROR      =   lacks="ecs"

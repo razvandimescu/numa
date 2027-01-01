@@ -43,7 +43,7 @@ addAction(AllRule(), PoolAction("", false))
 
 ## ACL: who may recurse
 
-dnsdist — not Numa — gates who reaches the resolver. Its default ACL is loopback plus the
+dnsdist is the first gate on who reaches the resolver. Its default ACL is loopback plus the
 RFC 1918 / ULA private ranges, so a fresh config is already closed to the internet even
 though the listeners bind `0.0.0.0`. [`setACL()`](https://www.dnsdist.org/advanced/acl.html)
 replaces that default, `addACL()` appends — widen it on purpose, never by accident.
@@ -53,11 +53,13 @@ replaces that default, `addACL()` appends — widen it on purpose, never by acci
 setACL({"127.0.0.0/8", "::1/128", "100.64.0.0/10", "192.168.0.0/16"})
 ```
 
+Numa then checks `[server] allow_from` against the client IP in the PROXY header, not dnsdist's address. Its default admits loopback and private networks, which covers this example. If you widen dnsdist's ACL, add the same ranges to `allow_from`.
+
 Widening to `0.0.0.0/0` makes you a public open resolver — you inherit the load, abuse, and
 query-log liability of every stranger who finds it. To give back to public DNS, run `numa
 relay` instead: the ODoH relay carries no resolution and sees no queries. Numa as a
 hardened *public recursive* resolver isn't turnkey yet (still needs response-rate limiting
-with TC-slip, RFC 8482 ANY-refusal, DNS Cookies, and `allow_recursion` split from
+with TC-slip, DNS Cookies, and `allow_recursion` split from
 `allow_query`), so keep the ACL scoped until then.
 
 ## Protecting the control plane (dashboard + REST API)
@@ -115,10 +117,9 @@ different host, or enable `[server.proxy_protocol]` so the real client IP surviv
 
 ## Numa config
 
-Unlike Unbound's dedicated `proxy-protocol-port`, Numa has **no separate proxy port**.
-PROXY v2 is a *mode* on the existing `:53` listener, switched on by a non-empty `from`
-allowlist — the listener keeps serving plain DNS, but now requires a PROXY header from
-the trusted front-end.
+PROXY v2 is a mode of the plain DNS listeners, switched on by a non-empty `from` allowlist.
+Every address in `[server] bind_addr` then requires a PROXY header from the trusted
+front-end, over UDP and TCP.
 
 ```toml
 [server.proxy_protocol]
@@ -131,6 +132,19 @@ bind_addr = "127.0.0.1"  # stays default
 ```
 
 No changes to `[server]` bind — Numa keeps serving plain DNS on UDP/TCP 53, which dnsdist forwards with a PROXY v2 header prepended. Numa parses the header, records the real client IP in `/stats.proxy_protocol.*`, and answers as normal.
+
+To also answer clients that connect to Numa directly, give them a listener of their own and name it in `exceptions`. It stays plain DNS, the others still require the header:
+
+```toml
+[server]
+bind_addr = ["192.168.1.2:53", "127.0.0.1:538"]
+
+[server.proxy_protocol]
+from = ["127.0.0.1/32"]
+exceptions = ["192.168.1.2:53"]
+```
+
+In this example dnsdist sends to `127.0.0.1:538`. Give the two kinds of listeners different ports when one of them binds a wildcard address like `0.0.0.0`, Numa refuses to start otherwise.
 
 ## Caveat: encrypted-PROXY backends
 

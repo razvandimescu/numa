@@ -16,6 +16,14 @@ docker run -d --name numa --network host -v numa-data:/var/lib/numa \
   ghcr.io/razvandimescu/numa
 ```
 
+With Docker Desktop's port mapping, queries from the same computer work. UDP queries from other devices arrive with a public source address, so the default `allow_from` refuses them and they time out. To serve other devices from Docker Desktop, mount this config:
+
+```toml
+[server]
+api_bind_addr = "0.0.0.0"
+allow_from = ["0.0.0.0/0", "::/0"]
+```
+
 Images: `linux/amd64` and `linux/arm64`.
 
 Compose recipes:

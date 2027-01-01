@@ -24,11 +24,13 @@ api_port = 5380
                               # Default: false.
 
 # ── Client-IP allowlist ────────────────────────────────────────────
-# Required on WAN-facing binds, or numa becomes an open recursive
-# resolver. Loopback always allowed. Denied peers: silent UDP drop,
-# TLS close pre-handshake, DoH 403.
+# Unset: loopback plus private networks (RFC 1918, link-local,
+# fc00::/7 and Tailscale's 100.64.0.0/10). A list replaces this
+# default; loopback stays allowed. Denied peers: silent UDP drop,
+# TCP/DoT/HTTPS close before TLS, port-80 proxy 403.
+# ["0.0.0.0/0", "::/0"] makes numa an open resolver.
 #
-# allow_from = ["10.0.0.0/8", "192.168.0.0/16", "fd00::/8"]
+# allow_from = ["192.168.0.0/16", "198.51.100.0/24"]
 
 # ── Resolution ceiling ─────────────────────────────────────────────
 # Cache misses running at once, across UDP, TCP, DoT and DoH together.
@@ -38,6 +40,17 @@ api_port = 5380
 # Watch `queries.refused` and `resolutions` in /stats before changing it.
 #
 # max_concurrent_resolutions = 512   # default
+
+# ── PROXY protocol v2 on plain DNS ─────────────────────────────────
+# Preserve the real client IP behind dnsdist. Covers UDP and TCP on
+# every [server] bind_addr. With a non-empty `from`, queries from other
+# addresses or without the header are dropped, so clients can't use the
+# same port directly. See recipes/dnsdist-front.md.
+#
+# [server.proxy_protocol]
+# from = ["127.0.0.1/32"]  # trusted front-ends
+# header_timeout_ms = 5000 # kill stalled-header connections (TCP)
+# exceptions = ["192.168.1.2:53"]  # bind_addr entries that stay plain DNS
 
 # ── Upstream ───────────────────────────────────────────────────────
 # Where numa sends the queries it can't answer itself. Uncomment one
@@ -164,8 +177,10 @@ api_port = 5380
 # The last good copy of each remote list is kept under <data_dir>/blocklists so
 # a restart while the upstream is down still blocks. It never expires: age is
 # reported in the dashboard, but an old list always beats no list.
+# A remote list can be up to 64 MiB, uncompressed.
 # Every entry blocks the domain and all its subdomains, whatever the list
 # format — hosts lines, bare domains, adblock syntax, remote or local.
+# A `*` inside an entry matches any characters (`ads*.example.com`).
 # lists = [
 #     "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/pro-onlydomains.txt",
 #     "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/nsfw-onlydomains.txt",  # adult-content (opt-in)
@@ -212,7 +227,10 @@ port = 80
 tls_port = 443
 tld = "numa"
 # authoritative = true  # false when tld is a real domain: other names under it resolve as usual
-# bind_addr = "127.0.0.1"  # default; set to "0.0.0.0" for LAN access to .numa services
+# bind_addr = "127.0.0.1"  # default, an IPv4 address without a port; set to "0.0.0.0" for LAN access to .numa services
+# trusted_proxies = ["192.168.1.5"]  # keep X-Forwarded-For, X-Real-Ip and Forwarded from these IPs/CIDRs (loopback always kept)
+                                     # list only proxies that overwrite what their clients send, not a whole
+                                     # Docker or LAN subnet: every address in it can forge the client address
 
 # ── Bring-your-own TLS cert ────────────────────────────────────────
 # Skip per-device CA install. `tld` must be a domain you own. Renew
@@ -221,10 +239,11 @@ tld = "numa"
 # cert_path = "/etc/letsencrypt/live/example.com/fullchain.pem"
 # key_path  = "/etc/letsencrypt/live/example.com/privkey.pem"
 
-# ── PROXY protocol v2 ──────────────────────────────────────────────
-# Preserve the real client IP behind an L4 front-end (dnsdist,
-# HAProxy, AWS NLB). Non-empty `from` is required-mode: connections
-# outside the allowlist, or missing the header, are dropped.
+# ── PROXY protocol v2 on HTTPS ─────────────────────────────────────
+# For `tls_port` (.numa services and DoH), plain DNS has its own
+# [server.proxy_protocol] above. Preserve the real client IP behind an
+# L4 front-end (HAProxy, AWS NLB). Non-empty `from` is required-mode:
+# connections outside the allowlist, or missing the header, are dropped.
 #
 # [proxy.proxy_protocol]
 # from = ["10.0.0.0/8", "127.0.0.1"]  # trusted L4 front-ends

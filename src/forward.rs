@@ -200,7 +200,19 @@ pub fn build_relay_client(pool_max_idle_per_host: usize) -> reqwest::Client {
     https_client_builder(pool_max_idle_per_host)
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .unwrap_or_default()
+        .expect("ODoH relay client")
+}
+
+/// Redirects are refused: a relay that bounced the POST to the target would show
+/// the target this machine's address.
+pub fn build_odoh_client(
+    resolver: Option<Arc<crate::bootstrap_resolver::BootstrapResolver>>,
+) -> reqwest::Client {
+    let mut builder = https_client_builder(1).redirect(reqwest::redirect::Policy::none());
+    if let Some(r) = resolver {
+        builder = builder.dns_resolver(r);
+    }
+    builder.build().expect("ODoH client")
 }
 
 /// [`build_https_client`] with an optional custom DNS resolver. Numa wires
@@ -216,14 +228,14 @@ pub fn build_https_client_with_resolver(
     builder.build().unwrap_or_default()
 }
 
-/// The single place Numa configures reqwest TLS. Installs the ring
+/// The single place Numa configures reqwest TLS. Installs Numa's
 /// `CryptoProvider` (reqwest 0.13's `rustls-no-provider` ships none, so a
-/// `Client` built without it panics; ring not aws-lc-rs keeps the armv6
-/// cross-build) and pins validation to the bundled Mozilla roots, skipping
+/// `Client` built without it panics) and pins validation
+/// to the bundled Mozilla roots, skipping
 /// reqwest's default system-cert verifier (absent in the nix sandbox, a
 /// liability for the static Pi binary; also restores Numa's 0.12 behaviour).
 pub(crate) fn numa_tls_builder() -> reqwest::ClientBuilder {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::tls::crypto_provider().install_default();
     let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS
         .iter()
         .filter_map(|der| reqwest::Certificate::from_der(der).ok());
@@ -258,10 +270,9 @@ fn https_client_builder(pool_max_idle_per_host: usize) -> reqwest::ClientBuilder
 }
 
 fn build_dot_connector() -> Result<tokio_rustls::TlsConnector> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let mut root_store = rustls::RootCertStore::empty();
     root_store.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
-    let config = rustls::ClientConfig::builder()
+    let config = crate::tls::client_builder()
         .with_root_certificates(root_store)
         .with_no_client_auth();
     Ok(tokio_rustls::TlsConnector::from(std::sync::Arc::new(
@@ -536,11 +547,11 @@ impl UpstreamPool {
     }
 
     /// One copy at a time, so a dead upstream cannot collect tasks.
-    async fn retest(self, i: usize, wire: Vec<u8>, timeout_duration: Duration) {
+    async fn retest(self, i: usize, query: DnsPacket, timeout_duration: Duration) {
         if self.health.retesting.swap(true, Ordering::Relaxed) {
             return;
         }
-        let answer = forward_query_raw(&wire, self.upstream(i), timeout_duration).await;
+        let answer = forward_query_raw(&query, self.upstream(i), timeout_duration).await;
         if answer.is_ok_and(|resp| is_usable_answer(&resp)) {
             self.set_failed(i, false);
         }
@@ -628,9 +639,7 @@ pub async fn forward_query(
     upstream: &Upstream,
     timeout_duration: Duration,
 ) -> Result<DnsPacket> {
-    let mut send_buffer = BytePacketBuffer::new();
-    query.write(&mut send_buffer)?;
-    let data = forward_query_raw(send_buffer.filled(), upstream, timeout_duration).await?;
+    let data = forward_query_raw(query, upstream, timeout_duration).await?;
     let mut recv_buffer = BytePacketBuffer::from_bytes(&data);
     DnsPacket::from_buffer(&mut recv_buffer)
 }
@@ -836,16 +845,24 @@ where
     Ok(data)
 }
 
-fn upstream_query(wire: &[u8], transport: UpstreamTransport) -> Vec<u8> {
+/// RFC 8467: an encrypted query is padded to a multiple of 128 octets.
+fn upstream_query(query: &DnsPacket, transport: UpstreamTransport) -> Result<Vec<u8>> {
     use UpstreamTransport::*;
-    let mut sent = match transport {
-        Udp => return wire.to_vec(),
-        _ => crate::wire::maximize_payload(wire).into_owned(),
-    };
-    if matches!(transport, Doh | Dot | Odoh) {
-        crate::wire::pad_query(&mut sent);
+    let mut query = query.clone();
+    query.header.id = crate::packet::random_id();
+    if let (Tcp | Doh | Dot | Odoh, Some(edns)) = (transport, &mut query.edns) {
+        edns.udp_payload_size = crate::wire::MAX_UPSTREAM_PAYLOAD;
     }
-    sent
+    let mut out = BytePacketBuffer::new();
+    query.write(&mut out)?;
+    if let (Doh | Dot | Odoh, Some(edns)) = (transport, &mut query.edns) {
+        let padding = (out.pos + 4).next_multiple_of(128) - out.pos - 4;
+        edns.options.extend([0, 12, 0, padding as u8]);
+        edns.options.resize(edns.options.len() + padding, 0);
+        out = BytePacketBuffer::new();
+        query.write(&mut out)?;
+    }
+    Ok(out.filled().to_vec())
 }
 
 /// One reply path for every transport: dispatch, validate, and resolve TC=1.
@@ -856,20 +873,16 @@ fn upstream_query(wire: &[u8], transport: UpstreamTransport) -> Vec<u8> {
 /// means an answer past what we could parse — that, like a failed or unusable
 /// retry, counts as a failed upstream and the caller's failover moves on.
 ///
-/// The client picked `wire`'s ID, so it is no secret: an off-path spoofer that
-/// learns our source port (SAD DNS, a local app probing `bind()`) would need
-/// no TXID guess. Upstream sees a fresh random ID; the client's is restored.
+/// Upstream sees a fresh random ID, not `query`'s: an off-path spoofer that
+/// learns our source port (SAD DNS, a local app probing `bind()`) must still
+/// guess it. The reply gets `query`'s ID back.
 pub async fn forward_query_raw(
-    wire: &[u8],
+    query: &DnsPacket,
     upstream: &Upstream,
     timeout_duration: Duration,
 ) -> Result<Vec<u8>> {
-    if wire.len() < 12 {
-        return Err("query shorter than a DNS header".into());
-    }
     let start = Instant::now();
-    let mut sent = upstream_query(wire, upstream.transport());
-    crate::wire::patch_id(&mut sent, crate::packet::random_id());
+    let sent = upstream_query(query, upstream.transport())?;
     let resp = match upstream {
         Upstream::Udp(addr) => forward_udp_raw(&sent, *addr, timeout_duration).await,
         Upstream::Tcp(addr) => forward_tcp_raw(&sent, *addr, timeout_duration).await,
@@ -904,26 +917,27 @@ pub async fn forward_query_raw(
     if matches!(upstream, Upstream::Udp(_)) && !udp_reply_answers_question(&sent, &resp) {
         return Err("plain-UDP upstream answered a different question".into());
     }
+    let budget = timeout_duration.saturating_sub(start.elapsed());
+    let plain = matches!(upstream, Upstream::Udp(_) | Upstream::Tcp(_));
+    if plain && query.edns.is_some() && crate::wire::rejects_edns(&resp) {
+        let mut bare = query.clone();
+        bare.edns = None;
+        return timeout(budget, Box::pin(forward_query_raw(&bare, upstream, budget))).await?;
+    }
     if crate::wire::is_truncated(&resp) {
         let Upstream::Udp(addr) = upstream else {
             return Err("upstream truncated a stream-transport reply".into());
         };
-        let budget = timeout_duration.saturating_sub(start.elapsed());
-        let retry = crate::wire::maximize_payload(&sent);
-        let full = timeout(budget, forward_tcp_raw(&retry, *addr, budget)).await??;
-        resp = usable_reply(&sent, full)?;
-        if crate::wire::is_truncated(&resp) {
-            return Err("upstream truncated the TCP retry".into());
-        }
+        let tcp = Upstream::Tcp(*addr);
+        return timeout(budget, Box::pin(forward_query_raw(query, &tcp, budget))).await?;
     }
-    resp[..2].copy_from_slice(&wire[..2]);
+    crate::wire::patch_id(&mut resp, query.header.id);
     Ok(resp)
 }
 
 /// Plain-UDP forwarding shares the recursive path's off-path exposure, so it
 /// gets the same RFC 5452 check: `usable_reply` gates id + QR, this adds the
-/// question match. The TLS/HTTPS transports authenticate the peer, so they skip
-/// it. Byte-level because `forward_query_raw` trades in wire, not packets.
+/// question match. The TLS/HTTPS transports authenticate the peer and skip it.
 fn udp_reply_answers_question(query_wire: &[u8], resp: &[u8]) -> bool {
     let parse = |b: &[u8]| {
         let mut buf = BytePacketBuffer::from_bytes(b);
@@ -948,44 +962,45 @@ fn usable_reply(wire: &[u8], mut resp: Vec<u8>) -> Result<Vec<u8>> {
     Ok(resp)
 }
 
+/// The first write only checks the query: one that cannot be written must not
+/// count as a failure of the upstreams.
 pub async fn forward_with_failover_raw(
-    wire: &[u8],
+    query: &DnsPacket,
     pool: &UpstreamPool,
     srtt: &RwLock<SrttCache>,
     timeout_duration: Duration,
     hedge_delay: Duration,
 ) -> Result<(Vec<u8>, UpstreamTransport)> {
+    query.write(&mut BytePacketBuffer::new())?;
     let draw = crate::packet::random_id();
     let (resp, answered, retest) =
-        forward_in_order(wire, pool, srtt, timeout_duration, hedge_delay, draw).await?;
-    if let Some((target, copy)) = retest {
-        tokio::spawn(pool.clone().retest(target, copy, timeout_duration));
+        forward_in_order(query, pool, srtt, timeout_duration, hedge_delay, draw).await?;
+    if let Some(target) = retest {
+        tokio::spawn(pool.clone().retest(target, query.clone(), timeout_duration));
     }
     Ok((resp, pool.upstream(answered).transport()))
 }
 
 /// `srtt = false` turns off the failed state, so each query follows list order.
-/// A re-test that `draw` selects comes back as its target and the query as it
-/// went upstream, so the copy tests what a client query needs.
+/// A re-test that `draw` selects comes back as its target.
 ///
 /// While no answer is in, the next upstream gets the query after each
 /// `hedge_delay`, as RFC 8305 staggers connection attempts.
 async fn forward_in_order(
-    wire: &[u8],
+    query: &DnsPacket,
     pool: &UpstreamPool,
     srtt: &RwLock<SrttCache>,
     timeout_duration: Duration,
     hedge_delay: Duration,
     draw: u16,
-) -> Result<(Vec<u8>, usize, Option<(usize, Vec<u8>)>)> {
-    let wire = &crate::wire::ensure_do_bit(wire)[..];
+) -> Result<(Vec<u8>, usize, Option<usize>)> {
     let track = srtt.read().unwrap().is_enabled();
     let mut last_err: Option<Box<dyn std::error::Error + Send + Sync>> = None;
     let mut refused = None;
 
     let ask = move |i: usize| async move {
         let start = Instant::now();
-        let result = forward_query_raw(wire, pool.upstream(i), timeout_duration).await;
+        let result = forward_query_raw(query, pool.upstream(i), timeout_duration).await;
         (i, result, start.elapsed())
     };
     let mut open = FuturesUnordered::new();
@@ -1049,10 +1064,7 @@ async fn forward_in_order(
                     }
                 }
                 pool.health.answers[i].record(took);
-                let retest = pool
-                    .retest_target(i, draw)
-                    .map(|target| (target, wire.to_vec()));
-                return Ok((resp, i, retest));
+                return Ok((resp, i, pool.retest_target(i, draw)));
             }
             Err(e) => {
                 if track {
@@ -1159,6 +1171,26 @@ mod tests {
     use crate::record::DnsRecord;
     use crate::testutil::to_wire;
 
+    #[test]
+    fn tls_offers_post_quantum_first_and_no_p384() {
+        use rustls::NamedGroup::{secp256r1, X25519, X25519MLKEM768};
+        let _ = numa_tls_builder();
+        let provider = rustls::crypto::CryptoProvider::get_default().unwrap();
+        let groups: Vec<_> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(groups, [X25519MLKEM768, X25519, secp256r1]);
+    }
+
+    #[tokio::test]
+    async fn odoh_clients_do_not_follow_a_redirect() {
+        let bounce = || async { axum::response::Redirect::temporary("/dns-query") };
+        let app = axum::Router::new().route("/relay", axum::routing::post(bounce));
+        let url = format!("http://{}/relay", crate::testutil::serve(app).await);
+        for client in [build_relay_client(1), build_odoh_client(None)] {
+            let resp = client.post(&url).body("sealed query").send().await.unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+        }
+    }
+
     #[tokio::test]
     async fn a_dot_connection_has_nodelay() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1175,7 +1207,7 @@ mod tests {
         let (upstream, connections) = crate::testutil::dot_upstream_raw(reply, usize::MAX).await;
 
         for _ in 0..3 {
-            let resp = forward_query_raw(&to_wire(&query), &upstream, Duration::from_secs(2))
+            let resp = forward_query_raw(&query, &upstream, Duration::from_secs(2))
                 .await
                 .unwrap();
             assert_eq!(crate::wire::full_rcode(&resp), 0);
@@ -1190,7 +1222,7 @@ mod tests {
         let (upstream, connections) = crate::testutil::dot_upstream_raw(reply, 1).await;
 
         for _ in 0..3 {
-            forward_query_raw(&to_wire(&query), &upstream, Duration::from_secs(2))
+            forward_query_raw(&query, &upstream, Duration::from_secs(2))
                 .await
                 .expect("a closed idle connection is not a failed upstream");
         }
@@ -1597,15 +1629,15 @@ mod tests {
         let pool = UpstreamPool::new(vec![first, second], vec![]);
         pool.set_failed(0, true);
         let srtt = RwLock::new(SrttCache::new(true));
-        let (wire, timeout) = (to_wire(&query), Duration::from_secs(2));
-        let ask = || forward_in_order(&wire, &pool, &srtt, timeout, Duration::ZERO, RETEST);
+        let timeout = Duration::from_secs(2);
+        let ask = || forward_in_order(&query, &pool, &srtt, timeout, Duration::ZERO, RETEST);
 
         let (_, _, retest) = ask().await.unwrap();
         let client = second_rx.try_recv().expect("the second primary answered");
         assert!(first_rx.try_recv().is_err(), "a client query went to it");
 
-        let (target, copy) = retest.expect("drawn");
-        pool.clone().retest(target, copy, timeout).await;
+        let target = retest.expect("drawn");
+        pool.clone().retest(target, query.clone(), timeout).await;
         let copy = first_rx.try_recv().expect("the copy");
         assert_eq!(copy[2..], client[2..], "the copy is not the client's query");
 
@@ -1633,7 +1665,7 @@ mod tests {
             pool.set_failed(0, true);
 
             pool.clone()
-                .retest(0, to_wire(&query), Duration::from_secs(2))
+                .retest(0, query.clone(), Duration::from_secs(2))
                 .await;
 
             assert_eq!(pool.is_failed(0), stays_failed, "{:?}", reply.edns);
@@ -1656,7 +1688,7 @@ mod tests {
 
             let start = Instant::now();
             let (resp, _, _) = forward_in_order(
-                &to_wire(&query),
+                &query,
                 &pool,
                 &srtt,
                 Duration::from_secs(2),
@@ -1683,8 +1715,8 @@ mod tests {
         let (second, _rx) = doh_upstream(to_wire(&make_response(&query))).await;
         let pool = UpstreamPool::new(vec![first, second], vec![]);
         let srtt = RwLock::new(SrttCache::new(true));
-        let (wire, timeout) = (to_wire(&query), Duration::from_secs(2));
-        let ask = || forward_in_order(&wire, &pool, &srtt, timeout, Duration::ZERO, RETEST + 1);
+        let timeout = Duration::from_secs(2);
+        let ask = || forward_in_order(&query, &pool, &srtt, timeout, Duration::ZERO, RETEST + 1);
 
         for _ in 1..FAILED_AT {
             ask().await.unwrap();
@@ -1715,15 +1747,9 @@ mod tests {
         let pool = UpstreamPool::new(vec![slow], vec![fallback]);
         let srtt = RwLock::new(SrttCache::new(true));
 
-        forward_with_failover_raw(
-            &to_wire(&query),
-            &pool,
-            &srtt,
-            Duration::from_secs(2),
-            HEDGE,
-        )
-        .await
-        .expect("the fallback answers");
+        forward_with_failover_raw(&query, &pool, &srtt, Duration::from_secs(2), HEDGE)
+            .await
+            .expect("the fallback answers");
 
         let report: Vec<_> = pool
             .report()
@@ -1760,7 +1786,7 @@ mod tests {
 
         let start = Instant::now();
         forward_in_order(
-            &to_wire(&query),
+            &query,
             &pool,
             &srtt,
             Duration::from_secs(2),
@@ -1788,7 +1814,7 @@ mod tests {
 
         let start = Instant::now();
         let (resp, _, _) = forward_in_order(
-            &to_wire(&query),
+            &query,
             &pool,
             &srtt,
             Duration::from_secs(2),
@@ -1808,9 +1834,9 @@ mod tests {
         let (live, _rx) = doh_upstream(to_wire(&make_response(&query))).await;
         let pool = UpstreamPool::new(vec![dead_doh().await, live], vec![]);
         let srtt = RwLock::new(SrttCache::new(true));
-        let (wire, timeout) = (to_wire(&query), Duration::from_secs(3));
+        let timeout = Duration::from_secs(3);
         let hedge = Duration::from_millis(10);
-        let ask = || forward_in_order(&wire, &pool, &srtt, timeout, hedge, RETEST + 1);
+        let ask = || forward_in_order(&query, &pool, &srtt, timeout, hedge, RETEST + 1);
 
         let start = Instant::now();
         for _ in 1..FAILED_AT {
@@ -1845,7 +1871,7 @@ mod tests {
         let srtt = RwLock::new(SrttCache::new(true));
 
         forward_in_order(
-            &to_wire(&query),
+            &query,
             &pool,
             &srtt,
             Duration::from_secs(2),
@@ -1867,7 +1893,7 @@ mod tests {
         let srtt = RwLock::new(SrttCache::new(true));
 
         forward_in_order(
-            &to_wire(&query),
+            &query,
             &pool,
             &srtt,
             Duration::from_secs(2),
@@ -1885,12 +1911,12 @@ mod tests {
     async fn one_retest_runs_at_a_time() {
         let (dead, seen) = crate::testutil::counting_blackhole_upstream().await;
         let pool = UpstreamPool::new(vec![Upstream::Udp(dead)], vec![]);
-        let wire = to_wire(&make_query());
+        let query = make_query();
         let timeout = Duration::from_millis(100);
 
         tokio::join!(
-            pool.clone().retest(0, wire.clone(), timeout),
-            pool.clone().retest(0, wire.clone(), timeout),
+            pool.clone().retest(0, query.clone(), timeout),
+            pool.clone().retest(0, query.clone(), timeout),
         );
 
         assert_eq!(seen.load(Ordering::SeqCst), 1);
@@ -2013,7 +2039,7 @@ mod tests {
 
             let start = Instant::now();
             let (resp, _, _) = forward_in_order(
-                &to_wire(&query),
+                &query,
                 &pool,
                 &srtt,
                 Duration::from_secs(2),
@@ -2093,7 +2119,7 @@ mod tests {
         assert_eq!(pool.order(), [0, 1]);
 
         pool.clone()
-            .retest(1, to_wire(&query), Duration::from_secs(2))
+            .retest(1, query.clone(), Duration::from_secs(2))
             .await;
 
         assert_eq!(pool.order(), [1, 0]);
@@ -2109,7 +2135,7 @@ mod tests {
         let srtt = RwLock::new(SrttCache::new(false));
 
         forward_in_order(
-            &to_wire(&query),
+            &query,
             &pool,
             &srtt,
             Duration::from_secs(2),
@@ -2170,7 +2196,7 @@ mod tests {
         let srtt = RwLock::new(SrttCache::new(false));
 
         forward_in_order(
-            &to_wire(&query),
+            &query,
             &pool,
             &srtt,
             Duration::from_millis(300),
@@ -2183,7 +2209,7 @@ mod tests {
 
         for _ in 0..FAILED_AT {
             forward_in_order(
-                &to_wire(&query),
+                &query,
                 &pool,
                 &srtt,
                 Duration::from_secs(3),
@@ -2208,9 +2234,8 @@ mod tests {
         );
 
         let srtt = RwLock::new(SrttCache::new(true));
-        let wire = to_wire(&query);
         let (resp_wire, _) = forward_with_failover_raw(
-            &wire,
+            &query,
             &pool,
             &srtt,
             Duration::from_millis(500),
@@ -2250,7 +2275,7 @@ mod tests {
         let pool = UpstreamPool::new(vec![Upstream::Udp(addr)], vec![]);
         let srtt = RwLock::new(SrttCache::new(true));
         let (resp_wire, _) = forward_with_failover_raw(
-            &to_wire(&query),
+            &query,
             &pool,
             &srtt,
             Duration::from_millis(500),
@@ -2280,7 +2305,7 @@ mod tests {
         );
         let srtt = RwLock::new(SrttCache::new(true));
         let (resp_wire, _) = forward_with_failover_raw(
-            &to_wire(&query),
+            &query,
             &pool,
             &srtt,
             Duration::from_millis(500),
@@ -2306,7 +2331,7 @@ mod tests {
         let pool = UpstreamPool::new(vec![truncating, Upstream::Udp(good_addr)], vec![]);
         let srtt = RwLock::new(SrttCache::new(true));
         let (resp_wire, _) = forward_with_failover_raw(
-            &to_wire(&query),
+            &query,
             &pool,
             &srtt,
             Duration::from_millis(500),
@@ -2333,12 +2358,8 @@ mod tests {
         )
         .await;
 
-        let result = forward_query_raw(
-            &to_wire(&query),
-            &Upstream::Udp(addr),
-            Duration::from_millis(500),
-        )
-        .await;
+        let result =
+            forward_query_raw(&query, &Upstream::Udp(addr), Duration::from_millis(500)).await;
 
         assert!(result.is_err(), "oversized TCP retry must not be returned");
     }
@@ -2350,47 +2371,32 @@ mod tests {
         big
     }
 
-    #[tokio::test]
-    async fn a_stream_upstream_is_asked_for_the_full_ceiling() {
-        // The 1232 default is a datagram-fragmentation budget. Passing it to a
-        // DoH server that honors it (RFC 8484 §5.1) earns a TC=1 the stream
-        // path cannot escalate past, and the whole pool SERVFAILs.
-        let query = make_query();
-        let (upstream, mut rx) = doh_upstream(to_wire(&make_response(&query))).await;
-        let wire = crate::wire::ensure_do_bit(&to_wire(&query)).into_owned();
-        forward_query_raw(&wire, &upstream, Duration::from_secs(2))
-            .await
-            .expect("DoH forward should succeed");
-
-        let sent = rx.recv().await.expect("upstream recorded the query");
-        let mut buf = BytePacketBuffer::from_bytes(&sent);
-        let asked = DnsPacket::from_buffer(&mut buf).unwrap();
-        let edns = asked.edns.expect("OPT present");
-        assert_eq!(edns.udp_payload_size, crate::wire::MAX_UPSTREAM_PAYLOAD);
-        assert!(edns.do_bit, "DO survives the payload patch");
-    }
-
     #[test]
-    fn only_encrypted_transports_pad_the_query() {
+    fn each_transport_gets_its_payload_size_and_padding() {
         use UpstreamTransport::*;
-        for name in ["a.test", "a-considerably-longer-name.example.test"] {
-            let query = to_wire(&DnsPacket::query(1, name, QueryType::A));
-            let wire = crate::wire::ensure_do_bit(&query);
-            assert_eq!(upstream_query(&wire, Udp), wire.to_vec());
-            assert_eq!(
-                upstream_query(&wire, Tcp),
-                crate::wire::maximize_payload(&wire).into_owned()
-            );
-            for transport in [Doh, Dot, Odoh] {
-                assert_eq!(upstream_query(&wire, transport).len(), 128);
+        for (transport, payload, padded) in [
+            (Udp, 1232, false),
+            (Tcp, 4096, false),
+            (Dot, 4096, true),
+            (Doh, 4096, true),
+            (Odoh, 4096, true),
+        ] {
+            for name in ["a.test", "a-considerably-longer-name.example.test"] {
+                let query = DnsPacket::query_with_do(1, name, QueryType::A);
+                let mut sent = upstream_query(&query, transport).unwrap();
+                let mut want = to_wire(&query);
+                assert_eq!(sent.len(), if padded { 128 } else { want.len() });
+                crate::wire::strip_padding(&mut sent);
+                let payload_at = want.len() - 8;
+                want[payload_at..][..2].copy_from_slice(&u16::to_be_bytes(payload));
+                assert_eq!(sent[2..], want[2..], "{transport:?} {name}");
             }
         }
     }
 
     #[tokio::test]
     async fn doh_strips_upstream_padding() {
-        let mut query = make_query();
-        let mut reply = make_response(&query);
+        let mut reply = make_response(&make_query());
         reply.edns = Some(EdnsOpt::default());
         let mut reply = to_wire(&reply);
         let cookie = [0, 10, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8];
@@ -2399,30 +2405,110 @@ mod tests {
         reply[rdlength..].copy_from_slice(&(options.len() as u16).to_be_bytes());
         reply.extend_from_slice(&options);
         let (upstream, mut rx) = doh_upstream(reply).await;
-        let padded = [&[0, 12, 0, 1, 0][..], &cookie].concat();
-        for options in [cookie.to_vec(), padded] {
-            query.edns = Some(EdnsOpt {
-                options,
-                ..Default::default()
-            });
-            let resp = forward_query_raw(&to_wire(&query), &upstream, Duration::from_secs(2))
+
+        let resp = forward_query(&query_with_opt(), &upstream, Duration::from_secs(2))
+            .await
+            .unwrap();
+
+        assert_eq!(rx.recv().await.unwrap().len(), 128);
+        assert_eq!(resp.edns.unwrap().options, cookie);
+    }
+
+    fn query_with_opt() -> DnsPacket {
+        DnsPacket::query_with_do(0xABCD, "example.com", QueryType::A)
+    }
+
+    #[tokio::test]
+    async fn a_query_that_cannot_be_written_marks_no_upstream_as_failed() {
+        let query = DnsPacket::query(1, &"a".repeat(64), QueryType::A);
+        let pool = UpstreamPool::new(vec![Upstream::Udp("127.0.0.1:9".parse().unwrap())], vec![]);
+        let srtt = RwLock::new(SrttCache::new(true));
+        let limit = Duration::from_secs(1);
+
+        let result = forward_with_failover_raw(&query, &pool, &srtt, limit, Duration::ZERO).await;
+
+        assert!(result.is_err());
+        assert!(!pool.is_failed(0));
+    }
+
+    #[tokio::test]
+    async fn udp_formerr_with_edns_retries_without_edns() {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            for _ in 0..2 {
+                let (n, src) = sock.recv_from(&mut buf).await.unwrap();
+                let query =
+                    DnsPacket::from_buffer(&mut BytePacketBuffer::from_bytes(&buf[..n])).unwrap();
+                let had_edns = query.edns.is_some();
+                seen_tx.send(had_edns).unwrap();
+                let rcode = if had_edns {
+                    ResultCode::FORMERR
+                } else {
+                    ResultCode::NOERROR
+                };
+                let response = DnsPacket::response_from(&query, rcode);
+                let reply = to_wire(&response);
+                sock.send_to(&reply, src).await.unwrap();
+            }
+        });
+
+        let upstream = Upstream::Udp(addr);
+        let response = forward_query_raw(&query_with_opt(), &upstream, Duration::from_secs(2))
+            .await
+            .expect("EDNS-free retry should return the successful reply");
+
+        assert_eq!(crate::wire::full_rcode(&response), 0);
+        assert_eq!(seen_rx.recv().await, Some(true));
+        assert_eq!(seen_rx.recv().await, Some(false));
+    }
+
+    #[tokio::test]
+    async fn a_second_formerr_is_the_answer() {
+        let addr = crate::testutil::rcode_server(ResultCode::FORMERR).await;
+        let (upstream, limit) = (Upstream::Udp(addr), Duration::from_millis(500));
+        let resp = forward_query(&query_with_opt(), &upstream, limit)
+            .await
+            .unwrap();
+        assert_eq!(resp.header.rescode, ResultCode::FORMERR);
+    }
+
+    #[tokio::test]
+    async fn tcp_formerr_with_edns_retries_without_edns() {
+        let query = make_query();
+        let rejection = to_wire(&DnsPacket::response_from(&query, ResultCode::FORMERR));
+        let answer = to_wire(&make_response(&query));
+        let addr = crate::testutil::udp_tcp_upstream(truncated_response(&query), move |query| {
+            let has_opt = query[11] > 0;
+            if has_opt { &rejection } else { &answer }.clone()
+        })
+        .await;
+
+        for upstream in [Upstream::Udp(addr), Upstream::Tcp(addr)] {
+            let resp = forward_query_raw(&query_with_opt(), &upstream, Duration::from_secs(2))
                 .await
                 .unwrap();
-            let sent = rx.recv().await.unwrap();
-            assert_eq!(sent.len(), 128);
-            let parse = |w: &[u8]| {
-                DnsPacket::from_buffer(&mut BytePacketBuffer::from_bytes(w))
-                    .unwrap()
-                    .edns
-                    .unwrap()
-                    .options
-            };
-            let upstream_options = parse(&sent);
-            assert_eq!(&upstream_options[..cookie.len()], &cookie);
-            let padding = &upstream_options[cookie.len()..];
-            assert_eq!(&padding[..4], &[0, 12, 0, (padding.len() - 4) as u8]);
-            assert!(padding[4..].iter().all(|b| *b == 0));
-            assert_eq!(parse(&resp), cookie);
+            assert_eq!(
+                crate::wire::rcode(&resp),
+                ResultCode::NOERROR as u8,
+                "{upstream}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_plain_reply_to_our_question_causes_a_retry() {
+        let mut formerr = DnsPacket::response_from(&make_query(), ResultCode::FORMERR);
+        let encrypted = doh_upstream(to_wire(&formerr)).await;
+        formerr.questions[0].name = "other.example".to_string();
+        let (addr, asked) = crate::testutil::recording_upstream(formerr).await;
+
+        for (upstream, mut asked) in [encrypted, (Upstream::Udp(addr), asked)] {
+            let _ = forward_query_raw(&query_with_opt(), &upstream, Duration::from_secs(2)).await;
+            asked.recv().await.expect("upstream recorded the query");
+            assert!(asked.is_empty(), "{upstream} was asked again");
         }
     }
 
@@ -2434,7 +2520,7 @@ mod tests {
 
         let mut upstream_ids = Vec::new();
         for _ in 0..2 {
-            let resp = forward_query_raw(&to_wire(&query), &upstream, Duration::from_secs(2))
+            let resp = forward_query_raw(&query, &upstream, Duration::from_secs(2))
                 .await
                 .expect("forward should succeed");
             assert_eq!(
@@ -2468,12 +2554,8 @@ mod tests {
         });
         let addr = crate::testutil::mock_upstream_raw(to_wire(&evil)).await;
 
-        let result = forward_query_raw(
-            &to_wire(&query),
-            &Upstream::Udp(addr),
-            Duration::from_millis(300),
-        )
-        .await;
+        let result =
+            forward_query_raw(&query, &Upstream::Udp(addr), Duration::from_millis(300)).await;
 
         assert!(
             result.is_err(),
@@ -2498,12 +2580,8 @@ mod tests {
             let _ = off_path.send_to(&reply, src).await;
         });
 
-        let result = forward_query_raw(
-            &to_wire(&query),
-            &Upstream::Udp(addr),
-            Duration::from_millis(300),
-        )
-        .await;
+        let result =
+            forward_query_raw(&query, &Upstream::Udp(addr), Duration::from_millis(300)).await;
 
         assert!(result.is_err(), "an off-path reply must not answer");
     }
@@ -2649,12 +2727,8 @@ mod tests {
         let query = make_query();
         let addr = crate::testutil::mock_upstream_raw(oversized_response(&query)).await;
 
-        let result = forward_query_raw(
-            &to_wire(&query),
-            &Upstream::Udp(addr),
-            Duration::from_millis(500),
-        )
-        .await;
+        let result =
+            forward_query_raw(&query, &Upstream::Udp(addr), Duration::from_millis(500)).await;
 
         assert!(result.is_err(), "cut UDP datagram must not be returned");
     }
@@ -2732,15 +2806,9 @@ mod tests {
         let pool = UpstreamPool::new(vec![first], vec![second]);
         let srtt = RwLock::new(SrttCache::new(true));
 
-        forward_with_failover_raw(
-            &to_wire(&query),
-            &pool,
-            &srtt,
-            Duration::from_secs(2),
-            HEDGE,
-        )
-        .await
-        .expect("first DoH primary answers");
+        forward_with_failover_raw(&query, &pool, &srtt, Duration::from_secs(2), HEDGE)
+            .await
+            .expect("first DoH primary answers");
 
         assert!(first_rx.try_recv().is_ok());
         assert!(second_rx.try_recv().is_err());
@@ -2757,9 +2825,8 @@ mod tests {
         let (live, _rx) = doh_upstream(to_wire(&make_response(&query))).await;
         let pool = UpstreamPool::new(vec![dead_doh().await, live], vec![]);
         let srtt = RwLock::new(SrttCache::new(true));
-        let wire = to_wire(&query);
         let timeout = Duration::from_millis(500);
-        let ask = || forward_in_order(&wire, &pool, &srtt, timeout, Duration::ZERO, RETEST + 1);
+        let ask = || forward_in_order(&query, &pool, &srtt, timeout, Duration::ZERO, RETEST + 1);
 
         ask().await.expect("second primary answers");
         let start = Instant::now();
@@ -2782,7 +2849,7 @@ mod tests {
         let srtt = RwLock::new(SrttCache::new(true));
 
         forward_in_order(
-            &to_wire(&query),
+            &query,
             &pool,
             &srtt,
             Duration::from_secs(2),

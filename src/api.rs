@@ -42,6 +42,7 @@ pub fn router(ctx: Arc<ServerCtx>) -> Router {
         .route("/cache", delete(flush_cache))
         .route("/cache/{domain}", delete(flush_cache_domain))
         .route("/health", get(health))
+        .route("/system-resolver", get(system_resolver))
         .route("/blocking/stats", get(blocking_stats))
         .route("/blocking/toggle", put(blocking_toggle))
         .route("/blocking/pause", post(blocking_pause))
@@ -314,6 +315,11 @@ struct DiagnoseStep {
     source: String,
     matched: bool,
     detail: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CacheParams {
+    limit: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -668,13 +674,20 @@ async fn stats(State(ctx): State<Arc<ServerCtx>>) -> Json<StatsResponse> {
     })
 }
 
-async fn list_cache(State(ctx): State<Arc<ServerCtx>>) -> Json<Vec<CacheEntryResponse>> {
+async fn list_cache(
+    State(ctx): State<Arc<ServerCtx>>,
+    Query(params): Query<CacheParams>,
+) -> Json<Vec<CacheEntryResponse>> {
     let cache = ctx.cache.read().unwrap();
-    let entries: Vec<CacheEntryResponse> = cache
-        .list()
+    let mut live = cache.list();
+    if let Some(limit) = params.limit.filter(|limit| *limit < live.len()) {
+        live.select_nth_unstable_by_key(limit, |info| std::cmp::Reverse(info.ttl_remaining));
+        live.truncate(limit);
+    }
+    let entries = live
         .into_iter()
         .map(|info| CacheEntryResponse {
-            domain: info.domain,
+            domain: info.domain.to_string(),
             query_type: info.query_type.as_str().to_string(),
             ttl_remaining: info.ttl_remaining,
         })
@@ -695,23 +708,35 @@ async fn flush_cache_domain(
     StatusCode::NO_CONTENT
 }
 
-/// Enriched `/health` handler shared between the main API and the mobile API.
-///
-/// Returns the cached `HealthMeta` assembled with live fields (LAN IP,
-/// uptime). Backward compatible with the previous minimal response in
-/// that `status` is still the first field and `"ok"` is still the value.
-/// The iOS companion app's `HealthInfo` Swift struct decodes the full
-/// response; any HTTP client asserting only on `"status"` keeps working.
 pub async fn health(State(ctx): State<Arc<ServerCtx>>) -> Json<crate::health::HealthResponse> {
     let lan_ip = Some(*ctx.lan_ip.lock().unwrap());
-    let os_nameserver = tokio::task::spawn_blocking(crate::system_dns::os_default_nameserver)
-        .await
-        .unwrap_or(None);
     Json(crate::health::HealthResponse::build(
         &ctx.health_meta,
         lan_ip,
-        os_nameserver,
     ))
+}
+
+#[derive(Serialize)]
+struct SystemResolverResponse {
+    nameserver: String,
+    matches_listener: bool,
+}
+
+async fn system_resolver(
+    State(ctx): State<Arc<ServerCtx>>,
+) -> Json<Option<SystemResolverResponse>> {
+    let lan_ip = Some(*ctx.lan_ip.lock().unwrap());
+    let nameserver = tokio::task::spawn_blocking(crate::system_dns::os_default_nameserver)
+        .await
+        .unwrap_or(None);
+    Json(nameserver.map(|nameserver| SystemResolverResponse {
+        matches_listener: crate::system_dns::matches_numa_listener(
+            &nameserver,
+            lan_ip,
+            &ctx.health_meta.dns_listeners,
+        ),
+        nameserver,
+    }))
 }
 
 // --- Blocking handlers ---
@@ -1277,6 +1302,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn health_leaves_the_system_resolver_to_its_own_route() {
+        let (auth, _) = crate::api_auth::ensure_token(Some("secret"), std::path::Path::new(""));
+        let remote: std::net::SocketAddr = "192.0.2.1:5000".parse().unwrap();
+        let app = router(test_ctx().await)
+            .layer(axum::middleware::from_fn_with_state(
+                auth,
+                crate::api_auth::require_auth,
+            ))
+            .layer(axum::extract::connect_info::MockConnectInfo(remote));
+        let get = |path: &str, token: &str| {
+            let request = Request::get(path)
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            app.clone().oneshot(request)
+        };
+
+        let health = get("/health", "wrong").await.unwrap();
+        assert_eq!(health.status(), 200);
+        assert!(body_json(health).await.get("system_resolver").is_none());
+
+        let denied = get("/system-resolver", "wrong").await.unwrap();
+        assert_eq!(denied.status(), 401);
+        let allowed = get("/system-resolver", "secret").await.unwrap();
+        assert_eq!(allowed.status(), 200);
+        let json = body_json(allowed).await;
+        assert!(json.is_null() || json["matches_listener"].is_boolean());
+    }
+
+    #[tokio::test]
     async fn stats_returns_json() {
         let ctx = test_ctx().await;
         let resp = router(ctx)
@@ -1290,6 +1345,25 @@ mod tests {
         assert!(json["queries"]["total"].is_number());
         assert_eq!(json["upstreams"][0]["asked_first"], true);
         assert_eq!(json["upstreams"][0]["answers"], 0);
+    }
+
+    #[tokio::test]
+    async fn a_cache_limit_keeps_the_entries_with_the_most_time_left() {
+        let ctx = test_ctx().await;
+        for (name, ttl) in [("short", 100), ("long", 200)] {
+            let answer =
+                crate::testutil::a_record_response(name, std::net::Ipv4Addr::LOCALHOST, ttl);
+            let mut cache = ctx.cache.write().unwrap();
+            cache.insert(name, QueryType::A, &answer);
+        }
+        let app = router(ctx);
+
+        let limited = body_json(get_req(&app, "/cache?limit=1").await).await;
+        assert_eq!(limited.as_array().unwrap().len(), 1);
+        assert_eq!(limited[0]["domain"], "long");
+
+        let all = body_json(get_req(&app, "/cache").await).await;
+        assert_eq!(all.as_array().unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -1512,6 +1586,22 @@ mod tests {
             .await
             .unwrap();
         assert!(String::from_utf8_lossy(&body).contains("Numa"));
+    }
+
+    #[test]
+    fn dashboard_rows_pass_values_as_data() {
+        let mut raw: Vec<&str> = DASHBOARD_HTML
+            .split("onclick=\"")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .filter(|handler| handler.contains("${"))
+            .collect();
+        raw.extend(
+            ["${e.domain}", "${e.target}"]
+                .into_iter()
+                .filter(|value| DASHBOARD_HTML.contains(value)),
+        );
+        assert!(raw.is_empty(), "{raw:#?}");
     }
 
     #[tokio::test]

@@ -1,13 +1,9 @@
 //! ODoH target-config fetcher and TTL cache (RFC 9230 §6).
 //!
 //! ## Ciphersuite policy
-//! `odoh-rs` deserialization rejects any config whose KEM/KDF/AEAD triple is
-//! not the mandatory `(X25519, HKDF-SHA256, AES-128-GCM)` (see
-//! `ObliviousDoHConfigContents::deserialize`). This is stricter than the
-//! plan's "pick the mandatory suite if mixed": a response containing *any*
-//! non-mandatory config fails parse entirely. Real-world targets publish a
-//! single mandatory config, so this is fine in practice; revisit if a target
-//! that matters starts mixing suites.
+//! `odoh-rs` supports only the mandatory `(X25519, HKDF-SHA256, AES-128-GCM)`
+//! and rejects a whole list that has any other suite. RFC 9230 §6 tells clients
+//! to ignore such configs, so numa walks the list itself.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,8 +11,7 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwapOption;
 use getrandom::{rand_core::UnwrapErr, SysRng};
 use odoh_rs::{
-    ObliviousDoHConfigContents, ObliviousDoHConfigs, ObliviousDoHMessage,
-    ObliviousDoHMessagePlaintext,
+    ObliviousDoHConfigContents, ObliviousDoHMessage, ObliviousDoHMessagePlaintext, ODOH_VERSION,
 };
 use reqwest::header::HeaderMap;
 use tokio::sync::Mutex;
@@ -208,14 +203,8 @@ pub async fn fetch_odoh_config(
 }
 
 fn parse_odoh_config(body: &[u8], ttl: Duration) -> Result<OdohTargetConfig> {
-    let mut buf = body;
-    let configs: ObliviousDoHConfigs = odoh_rs::parse(&mut buf)
-        .map_err(|e| format!("failed to parse ObliviousDoHConfigs: {e}"))?;
-    let first = configs
-        .into_iter()
-        .next()
+    let contents = first_supported_config(body)
         .ok_or("target published no ODoH configs with a supported version + ciphersuite")?;
-    let contents: ObliviousDoHConfigContents = first.into();
     let key_id = contents
         .identifier()
         .map_err(|e| format!("failed to derive key_id from ODoH config: {e}"))?;
@@ -224,6 +213,22 @@ fn parse_odoh_config(body: &[u8], ttl: Duration) -> Result<OdohTargetConfig> {
         key_id,
         expires_at: Instant::now() + ttl.min(MAX_CONFIG_TTL),
     })
+}
+
+fn first_supported_config(body: &[u8]) -> Option<ObliviousDoHConfigContents> {
+    let (len, list) = body.split_first_chunk()?;
+    let mut list = list.get(..u16::from_be_bytes(*len).into())?;
+    loop {
+        let (version, rest) = list.split_first_chunk()?;
+        let (len, rest) = rest.split_first_chunk()?;
+        let (mut contents, rest) = rest.split_at_checked(u16::from_be_bytes(*len).into())?;
+        if u16::from_be_bytes(*version) == ODOH_VERSION {
+            if let Ok(contents) = odoh_rs::parse(&mut contents) {
+                return Some(contents);
+            }
+        }
+        list = rest;
+    }
 }
 
 /// Send a DNS wire query through an ODoH relay to a target and return the
@@ -427,7 +432,7 @@ fn cache_control_ttl(headers: &HeaderMap) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use odoh_rs::{ObliviousDoHConfig, ObliviousDoHKeyPair};
+    use odoh_rs::{ObliviousDoHConfig, ObliviousDoHConfigs, ObliviousDoHKeyPair};
     use tokio::net::TcpListener;
 
     use crate::buffer::BytePacketBuffer;
@@ -457,6 +462,22 @@ mod tests {
         let cfg = parse_odoh_config(&bytes, Duration::from_secs(3600)).unwrap();
         assert!(!cfg.key_id.is_empty());
         assert!(!cfg.is_expired());
+    }
+
+    #[test]
+    fn parse_skips_configs_it_does_not_support() {
+        let known = synth_configs_bytes();
+        let unknown_suite = [&[0, 1, 6, 137, 0, 0x51, 0, 1, 0, 1, 6, 129][..], &[7; 1665]].concat();
+        let unknown_version = [&[0xff, 2], &known[4..]].concat();
+        let list = |entries: &[&[u8]]| {
+            let entries = entries.concat();
+            [&(entries.len() as u16).to_be_bytes()[..], &entries].concat()
+        };
+        let key_id = |body: &[u8]| parse_odoh_config(body, MAX_CONFIG_TTL).map(|c| c.key_id);
+
+        let mixed = list(&[&unknown_suite, &unknown_version, &known[2..]]);
+        assert_eq!(key_id(&mixed).unwrap(), key_id(&known).unwrap());
+        assert!(key_id(&list(&[&unknown_suite, &unknown_version])).is_err());
     }
 
     #[test]
