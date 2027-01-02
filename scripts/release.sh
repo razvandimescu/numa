@@ -63,11 +63,16 @@ echo "Released $TAG — GitHub Actions will build, publish to crates.io, and cre
 
 ZIP=numa-windows-x86_64.zip
 URL="https://github.com/razvandimescu/numa/releases/download/$TAG/$ZIP"
+NOTES="docs/drafts/release-$VERSION.md"
 echo "Waiting up to 20 min for $ZIP, then submitting $TAG to WinGet..."
 for _ in $(seq 40); do
-  gh release view "$TAG" --json assets --jq '.assets[] | select(.state == "uploaded") | .name' 2>/dev/null | grep -x "$ZIP" >/dev/null && break
+  gh release view "$TAG" --json assets,isDraft --jq 'select(.isDraft | not) | .assets[] | select(.state == "uploaded") | .name' 2>/dev/null | grep -x "$ZIP" >/dev/null && break
   sleep 30
 done
+# WinGet copies the release text, so it has to be final before the submission.
+if [ -f "$NOTES" ]; then
+  gh release edit "$TAG" --notes-file "$NOTES" || echo "Release notes not updated from $NOTES" >&2
+fi
 WINGET=(komac update RazvanDimescu.Numa --version "$VERSION" --urls "$URL" --submit)
 GITHUB_TOKEN=$(gh auth token) "${WINGET[@]}" \
   || echo "WinGet submission failed. Retry: GITHUB_TOKEN=\$(gh auth token) ${WINGET[*]}" >&2
