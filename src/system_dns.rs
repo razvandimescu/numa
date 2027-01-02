@@ -1,10 +1,9 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use std::process::Command;
 
 use log::info;
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
 use crate::forward::Upstream;
 use crate::forward::UpstreamPool;
 
@@ -66,7 +65,7 @@ impl ForwardingRule {
 /// Result of system DNS discovery — default upstream + conditional forwarding rules.
 #[derive(Default)]
 pub struct SystemDnsInfo {
-    pub default_upstream: Option<String>,
+    pub default_upstream: Option<SocketAddr>,
     pub forwarding_rules: Vec<ForwardingRule>,
 }
 
@@ -146,27 +145,95 @@ pub fn matches_numa_listener(
     })
 }
 
-/// Discover system DNS configuration in a single pass.
-/// On macOS: parses `scutil --dns` once for both the default upstream and forwarding rules.
-/// On Linux: reads `/etc/resolv.conf` for the upstream; search domains forward to it.
-pub fn discover_system_dns() -> SystemDnsInfo {
-    #[cfg(target_os = "macos")]
-    {
-        discover_macos()
+#[derive(Default)]
+struct ReportedDns {
+    nameservers: Vec<IpAddr>,
+    search_domains: Vec<String>,
+    forwarding_rules: Vec<ForwardingRule>,
+}
+
+pub fn discover_system_dns(listeners: &[SocketAddr], upstream_port: u16) -> SystemDnsInfo {
+    select_upstreams(
+        read_system_dns(),
+        fallback_nameservers,
+        listeners,
+        upstream_port,
+    )
+}
+
+fn select_upstreams(
+    found: ReportedDns,
+    fallback: impl FnOnce() -> Vec<IpAddr>,
+    listeners: &[SocketAddr],
+    upstream_port: u16,
+) -> SystemDnsInfo {
+    let fallback = std::cell::LazyCell::new(fallback);
+    let select = |port| {
+        let fallback = std::iter::once_with(|| fallback.iter()).flatten();
+        let mut endpoints = found
+            .nameservers
+            .iter()
+            .chain(fallback)
+            .map(|ip| SocketAddr::new(ip.to_canonical(), port));
+        endpoints.find(|endpoint| !is_self(*endpoint, listeners))
+    };
+
+    let default_upstream = select(upstream_port);
+    if let Some(endpoint) = default_upstream {
+        info!("detected system upstream: {endpoint}");
     }
-    #[cfg(target_os = "linux")]
-    {
-        discover_linux()
+    // Private zones (e.g. ec2.internal) are only visible through the resolver
+    // that handed out the search domain.
+    let mut forwarding_rules = search_domain_rules(&found.search_domains, select(53));
+    forwarding_rules.extend(found.forwarding_rules);
+    SystemDnsInfo {
+        default_upstream,
+        forwarding_rules,
     }
-    #[cfg(windows)]
-    {
-        discover_windows()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-    {
-        log::debug!("no conditional forwarding rules discovered");
-        SystemDnsInfo::default()
-    }
+}
+
+/// With `ip_nonlocal_bind` any address can be bound, but only a local one can be
+/// the IPv4 multicast interface or the IPv6 source of a packet to itself.
+/// Docker redirects 127.0.0.11:53 before it reaches a listener.
+fn is_self(endpoint: SocketAddr, listeners: &[SocketAddr]) -> bool {
+    use socket2::{Domain, Socket, Type};
+    let is_local = || match endpoint.ip() {
+        IpAddr::V4(ip) => Socket::new(Domain::IPV4, Type::DGRAM, None)
+            .and_then(|socket| socket.set_multicast_if_v4(&ip))
+            .is_ok(),
+        IpAddr::V6(ip) => UdpSocket::bind("[::]:0")
+            .and_then(|socket| socket.connect(endpoint).and(socket.local_addr()))
+            .is_ok_and(|source| source.ip() == ip),
+    };
+    let mut bound = listeners
+        .iter()
+        .filter(|listener| listener.port() == endpoint.port())
+        .map(|listener| listener.ip().to_canonical());
+    bound.any(|ip| {
+        ip == endpoint.ip()
+            || ip.is_unspecified()
+                && ip.is_ipv4() == endpoint.is_ipv4()
+                && endpoint != SocketAddr::from(([127, 0, 0, 11], 53))
+                && is_local()
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
+fn real_nameservers<'a>(servers: impl Iterator<Item = &'a str>) -> Vec<IpAddr> {
+    servers
+        .filter(|server| !is_loopback_or_stub(server))
+        .filter_map(|server| server.parse().ok())
+        .collect()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn read_system_dns() -> ReportedDns {
+    ReportedDns::default()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn fallback_nameservers() -> Vec<IpAddr> {
+    Vec::new()
 }
 
 const PORT53_RECIPE_URL: &str =
@@ -273,9 +340,9 @@ pub(crate) fn run_checked(cmd: &mut Command, what: &str) -> Result<(), String> {
 #[derive(Default)]
 struct ScutilState {
     rules: Vec<ForwardingRule>,
-    default_upstream: Option<String>,
+    default_upstream: Option<IpAddr>,
     current_domain: Option<String>,
-    current_nameserver: Option<String>,
+    current_nameserver: Option<IpAddr>,
     is_supplemental: bool,
 }
 
@@ -287,7 +354,7 @@ impl ScutilState {
             self.current_nameserver.take(),
             self.is_supplemental,
         ) {
-            if let Some(rule) = make_rule(&domain, &ns) {
+            if let Some(rule) = make_rule(&domain, (ns, 53).into()) {
                 self.rules.push(rule);
             }
         }
@@ -309,14 +376,14 @@ impl ScutilState {
         let Some(val) = line.split(':').nth(1) else {
             return;
         };
-        let ns = val.trim().to_string();
-        if ns.parse::<std::net::Ipv4Addr>().is_err() {
+        let ns = val.trim();
+        let Ok(ip) = ns.parse().map(IpAddr::V4) else {
             return;
+        };
+        if !self.is_supplemental && self.default_upstream.is_none() && !is_loopback_or_stub(ns) {
+            self.default_upstream = Some(ip);
         }
-        if !self.is_supplemental && self.default_upstream.is_none() && !is_loopback_or_stub(&ns) {
-            self.default_upstream = Some(ns.clone());
-        }
-        self.current_nameserver = Some(ns);
+        self.current_nameserver = Some(ip);
     }
 
     /// Returns true when the parser should stop.
@@ -349,14 +416,14 @@ impl ScutilState {
 }
 
 #[cfg(target_os = "macos")]
-fn discover_macos() -> SystemDnsInfo {
+fn read_system_dns() -> ReportedDns {
     use log::{debug, warn};
 
     let text = match stdout_of(Command::new("scutil").arg("--dns")) {
         Ok(text) => text,
         Err(e) => {
             warn!("failed to run scutil --dns: {}", e);
-            return SystemDnsInfo::default();
+            return ReportedDns::default();
         }
     };
     let ScutilState {
@@ -376,20 +443,33 @@ fn discover_macos() -> SystemDnsInfo {
     if rules.is_empty() {
         debug!("no conditional forwarding rules discovered");
     }
-    if let Some(ref ns) = default_upstream {
-        info!("detected system upstream: {}", ns);
-    }
-
-    SystemDnsInfo {
-        default_upstream,
+    ReportedDns {
+        nameservers: default_upstream.into_iter().collect(),
         forwarding_rules: rules,
+        ..Default::default()
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
-fn make_rule(domain: &str, nameserver: &str) -> Option<ForwardingRule> {
-    let addr = crate::forward::parse_upstream_addr(nameserver, 53).ok()?;
-    let pool = UpstreamPool::new(vec![Upstream::Udp(addr)], vec![]);
+/// Lease format: `domain_name_server (ip_mult): {213.154.124.25, 1.0.0.1}`.
+#[cfg(target_os = "macos")]
+fn fallback_nameservers() -> Vec<IpAddr> {
+    let servers = |iface| {
+        let lease = stdout_of(Command::new("ipconfig").args(["getpacket", iface]));
+        let lease = lease.unwrap_or_default();
+        let lists = lease
+            .lines()
+            .filter(|line| line.contains("domain_name_server"))
+            .filter_map(|line| line.trim_end().trim_end_matches('}').split_once('{'));
+        real_nameservers(lists.flat_map(|(_, list)| list.split(',').map(str::trim)))
+    };
+    let mut leases = ["en0", "en1"].into_iter().map(servers);
+    leases
+        .find(|servers| !servers.is_empty())
+        .unwrap_or_default()
+}
+
+fn make_rule(domain: &str, nameserver: SocketAddr) -> Option<ForwardingRule> {
+    let pool = UpstreamPool::new(vec![Upstream::Udp(nameserver)], vec![]);
     let rule = ForwardingRule::new(domain.to_string(), pool);
     // A `local` rule would send mDNS names (RFC 6762) upstream instead of
     // letting ctx answer them as special-use.
@@ -400,8 +480,10 @@ fn make_rule(domain: &str, nameserver: &str) -> Option<ForwardingRule> {
     Some(rule)
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn search_domain_rules(search_domains: &[String], upstream: Option<&str>) -> Vec<ForwardingRule> {
+fn search_domain_rules(
+    search_domains: &[String],
+    upstream: Option<SocketAddr>,
+) -> Vec<ForwardingRule> {
     let Some(forwarder) = upstream else {
         return Vec::new();
     };
@@ -416,33 +498,20 @@ fn search_domain_rules(search_domains: &[String], upstream: Option<&str>) -> Vec
 }
 
 #[cfg(target_os = "linux")]
-fn discover_linux() -> SystemDnsInfo {
-    // Parse resolv.conf once for both upstream and search domains
-    let (upstream, search_domains) = parse_resolv_conf("/etc/resolv.conf");
-
-    let default_upstream = if let Some(ns) = upstream {
-        info!("detected system upstream: {}", ns);
-        Some(ns)
-    } else if let Some(ns) = resolvectl_dns_server() {
-        info!("detected system upstream via resolvectl: {}", ns);
-        Some(ns)
-    } else {
-        let backup = backup_path_linux();
-        let (ns, _) = parse_resolv_conf(backup.to_str().unwrap_or(""));
-        if let Some(ref ns) = ns {
-            info!("detected original upstream from backup: {}", ns);
-        }
-        ns
-    };
-
-    // Private zones (e.g. ec2.internal) are only visible through the resolver
-    // that handed out the search domain.
-    let forwarding_rules = search_domain_rules(&search_domains, default_upstream.as_deref());
-
-    SystemDnsInfo {
-        default_upstream,
-        forwarding_rules,
+fn read_system_dns() -> ReportedDns {
+    let text = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    ReportedDns {
+        nameservers: real_nameservers(iter_nameservers(&text)),
+        search_domains: search_domains(&text),
+        ..Default::default()
     }
+}
+
+#[cfg(target_os = "linux")]
+fn fallback_nameservers() -> Vec<IpAddr> {
+    let resolved = resolvectl_status().unwrap_or_default();
+    let backup = std::fs::read_to_string(backup_path_linux()).unwrap_or_default();
+    real_nameservers(iter_resolvectl_servers(&resolved).chain(iter_nameservers(&backup)))
 }
 
 /// Yield each `nameserver` address from resolv.conf content. No filtering —
@@ -462,31 +531,17 @@ pub(crate) fn resolv_conf_nameservers() -> Vec<String> {
     iter_nameservers(&text).map(str::to_string).collect()
 }
 
-/// Parse resolv.conf in a single pass, extracting the first non-loopback
-/// nameserver and all search domains. Trailing dots are stripped and the
-/// root domain (`.`, as emitted by systemd-resolved for `~.`) is dropped.
-#[cfg(target_os = "linux")]
-fn parse_resolv_conf(path: &str) -> (Option<String>, Vec<String>) {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(_) => return (None, Vec::new()),
-    };
-    let upstream = iter_nameservers(&text)
-        .find(|ns| !is_loopback_or_stub(ns))
-        .map(str::to_string);
-    let mut search_domains = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with("search") || line.starts_with("domain") {
-            for domain in line.split_whitespace().skip(1) {
-                let domain = domain.trim_end_matches('.');
-                if !domain.is_empty() {
-                    search_domains.push(domain.to_string());
-                }
-            }
-        }
-    }
-    (upstream, search_domains)
+/// Drops the root domain: systemd-resolved writes `search .` for `~.`.
+#[cfg(any(target_os = "linux", test))]
+fn search_domains(content: &str) -> Vec<String> {
+    content
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("search") || line.starts_with("domain"))
+        .flat_map(|line| line.split_whitespace().skip(1))
+        .map(|domain| domain.trim_end_matches('.').to_string())
+        .filter(|domain| !domain.is_empty())
+        .collect()
 }
 
 /// True if the resolv.conf *content* appears to be written by numa itself,
@@ -504,101 +559,24 @@ fn resolv_conf_has_real_upstream(content: &str) -> bool {
     iter_nameservers(content).any(|ns| !is_loopback_or_stub(ns))
 }
 
-/// Query resolvectl for the real upstream DNS server (e.g. VPC resolver on AWS).
-#[cfg(target_os = "linux")]
-fn resolvectl_dns_server() -> Option<String> {
-    resolvectl_upstream(&resolvectl_status()?)
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn resolvectl_upstream(text: &str) -> Option<String> {
-    iter_resolvectl_servers(text)
-        .find(|ip| ip.parse::<std::net::IpAddr>().is_ok() && !is_loopback_or_stub(ip))
-        .map(str::to_string)
-}
-
-/// Detect DNS server from DHCP lease — fallback when scutil/resolv.conf only shows 127.0.0.1.
-/// On macOS: parses `ipconfig getpacket en0` for domain_name_server.
-/// On Linux/Windows: returns None (not implemented yet).
-pub fn detect_dhcp_dns() -> Option<String> {
-    #[cfg(target_os = "macos")]
-    {
-        detect_dhcp_dns_macos()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        None
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn detect_dhcp_dns_macos() -> Option<String> {
-    // Try common interfaces
-    for iface in &["en0", "en1"] {
-        let text = stdout_of(Command::new("ipconfig").args(["getpacket", iface])).ok()?;
-        for line in text.lines() {
-            if line.contains("domain_name_server") {
-                // Format: "domain_name_server (ip_mult): {213.154.124.25, 1.0.0.1}"
-                if let Some(braces) = line.split('{').nth(1) {
-                    let inner = braces.trim_end_matches('}').trim();
-                    // Take the first non-loopback DNS server
-                    for addr in inner.split(',') {
-                        let addr = addr.trim();
-                        if !is_loopback_or_stub(addr) && addr.parse::<std::net::Ipv4Addr>().is_ok()
-                        {
-                            log::info!("detected DHCP DNS: {}", addr);
-                            return Some(addr.to_string());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
 // --- Windows implementation ---
 
 #[cfg(windows)]
-fn discover_windows() -> SystemDnsInfo {
-    use log::{debug, warn};
-
+fn read_system_dns() -> ReportedDns {
     let text = match stdout_of(Command::new(crate::system32("ipconfig.exe")).arg("/all")) {
         Ok(text) => text,
         Err(e) => {
-            warn!("failed to run ipconfig /all: {}", e);
-            return SystemDnsInfo::default();
+            log::warn!("failed to run ipconfig /all: {}", e);
+            return ReportedDns::default();
         }
     };
-    let mut upstream = None;
-
-    for line in text.lines() {
-        let trimmed = line.trim();
-        // Match "DNS Servers" line (English) or similar localized variants
-        if trimmed.contains("DNS Servers") || trimmed.contains("DNS-Server") {
-            if let Some(ip) = trimmed.split(':').next_back() {
-                let ip = ip.trim();
-                if ip.parse::<std::net::IpAddr>().is_ok() && !is_loopback_or_stub(ip) {
-                    upstream = Some(ip.to_string());
-                    break;
-                }
-            }
-        }
-        // Continuation lines (indented IPs after DNS Servers line)
-        if upstream.is_none() && trimmed.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-            // Skip continuation lines — we only need the first DNS server
-        }
-    }
-
-    if let Some(ref ns) = upstream {
-        info!("detected Windows upstream: {}", ns);
-    } else {
-        debug!("no DNS servers found in ipconfig output");
-    }
-
-    SystemDnsInfo {
-        default_upstream: upstream,
-        forwarding_rules: Vec::new(),
+    let servers = text
+        .lines()
+        .filter(|line| line.contains("DNS Servers") || line.contains("DNS-Server"))
+        .filter_map(|line| line.split(':').next_back());
+    ReportedDns {
+        nameservers: real_nameservers(servers.map(str::trim)),
+        ..Default::default()
     }
 }
 
@@ -2231,46 +2209,78 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
-    fn parse_resolv_conf_ignores_root_search_domain() {
-        let path = std::env::temp_dir().join(format!(
-            "numa-resolv-conf-root-search-{}",
-            std::process::id()
-        ));
-        std::fs::write(
-            &path,
-            "nameserver 127.0.0.53\noptions edns0 trust-ad\nsearch .\n",
-        )
-        .unwrap();
-
-        let (upstream, search_domains) = parse_resolv_conf(path.to_str().unwrap());
-        let _ = std::fs::remove_file(path);
-
-        assert_eq!(upstream, None);
-        assert!(search_domains.is_empty());
+    fn search_domains_ignore_the_root_domain() {
+        assert!(search_domains("nameserver 127.0.0.53\noptions edns0\nsearch .\n").is_empty());
+        assert_eq!(
+            search_domains("nameserver 192.168.1.1\nsearch ec2.internal corp.example.\n"),
+            ["ec2.internal", "corp.example"]
+        );
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
-    fn parse_resolv_conf_preserves_real_search_domains() {
-        let path = std::env::temp_dir().join(format!(
-            "numa-resolv-conf-search-domain-{}",
-            std::process::id()
-        ));
-        std::fs::write(
-            &path,
-            "nameserver 192.168.1.1\nsearch ec2.internal compute.internal. corp.example.\n",
-        )
-        .unwrap();
+    fn a_nameserver_is_skipped_only_where_numa_would_ask_itself() {
+        let lan = crate::lan::detect_lan_ip()
+            .unwrap_or(std::net::Ipv4Addr::LOCALHOST)
+            .to_string();
+        let mapped = format!("::ffff:{lan}");
+        let servers = [
+            &lan,
+            &mapped,
+            "::1",
+            "127.0.1.1",
+            "127.0.0.11",
+            "192.0.2.7",
+            "2001:db8::7",
+        ];
+        let all_of_127 = cfg!(any(target_os = "linux", windows));
+        let local = &servers[..if all_of_127 { 5 } else { 3 }];
+        let at =
+            |ip: &str, port| SocketAddr::new(ip.parse::<IpAddr>().unwrap().to_canonical(), port);
+        let any_mapped: SocketAddr = "[::ffff:0.0.0.0]:5335".parse().unwrap();
+        let has_ipv6 = UdpSocket::bind("[::1]:0").is_ok();
+        let any = |ip: &str| if at(ip, 0).is_ipv6() { "::" } else { "0.0.0.0" };
+        let binds = ["0.0.0.0", "::", "127.0.0.1", "127.0.1.1", &lan]
+            .map(|ip| [at(ip, 53), at(ip, 5354)])
+            .concat();
 
-        let (upstream, search_domains) = parse_resolv_conf(path.to_str().unwrap());
-        let _ = std::fs::remove_file(path);
-
-        assert_eq!(upstream.as_deref(), Some("192.168.1.1"));
-        assert_eq!(
-            search_domains,
-            vec!["ec2.internal", "compute.internal", "corp.example"]
-        );
+        for (first, second) in servers.iter().flat_map(|a| servers.map(|b| (*a, b))) {
+            for bind in &binds {
+                for other_bind in [*bind, at("127.0.0.1", 53), any_mapped] {
+                    let listeners = [*bind, other_bind];
+                    let listens = |ip: &str, port| {
+                        let mut bound = listeners.iter().filter(|l| l.port() == port);
+                        bound.any(|l| l.ip().to_canonical() == at(ip, port).ip())
+                    };
+                    let asks_itself = |ip: &str, port| {
+                        listens(ip, port)
+                            || (local.contains(&ip) && (ip != "::1" || has_ipv6))
+                                && (ip, port) != ("127.0.0.11", 53)
+                                && listens(any(ip), port)
+                    };
+                    let expected = |port| {
+                        let server = [first, second]
+                            .into_iter()
+                            .find(|ip| !asks_itself(ip, port))?;
+                        Some(at(server, port))
+                    };
+                    for port in [53, 5354, 5335] {
+                        let system = ReportedDns {
+                            nameservers: vec![first.parse().unwrap()],
+                            search_domains: vec!["corp.example".to_string()],
+                            ..Default::default()
+                        };
+                        let fallback = || vec![second.parse().unwrap()];
+                        let found = select_upstreams(system, fallback, &listeners, port);
+                        let rule = found.forwarding_rules.first();
+                        assert_eq!(
+                            (found.default_upstream, rule.map(|r| r.upstream.label())),
+                            (expected(port), expected(53).map(|e| e.to_string())),
+                            "{first} then {second}, numa on {listeners:?}, upstream port {port}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     // /system-resolver runs this per poll; an inherited stderr puts the child's errors in the daemon log.
@@ -2287,7 +2297,10 @@ mod tests {
 
     #[test]
     fn search_domain_rules_use_system_upstream() {
-        let rules = search_domain_rules(&["example.com".to_string()], Some("1.1.1.1"));
+        let rules = search_domain_rules(
+            &["example.com".to_string()],
+            Some(([1, 1, 1, 1], 53).into()),
+        );
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].suffix, "example.com");
         assert_eq!(rules[0].upstream.label(), "1.1.1.1:53");
@@ -2308,7 +2321,7 @@ mod tests {
             "d.f.ip6.arpa",
         ]
         .map(String::from);
-        let rules = search_domain_rules(&domains, Some("192.168.1.1"));
+        let rules = search_domain_rules(&domains, Some(([192, 168, 1, 1], 53).into()));
         let suffixes: Vec<&str> = rules.iter().map(|r| r.suffix.as_str()).collect();
         assert_eq!(suffixes, ["corp.local", "10.in-addr.arpa", "d.f.ip6.arpa"]);
     }
@@ -2489,18 +2502,13 @@ mod tests {
     }
 
     #[test]
-    fn resolvectl_upstream_skips_loopback_and_reads_ipv6_and_lists() {
+    fn resolvectl_nameservers_skip_loopback_and_read_ipv6_and_lists() {
+        let first = |text| real_nameservers(iter_resolvectl_servers(text))[0].to_string();
+        assert_eq!(first(RESOLVECTL_ON_NUMA), "192.168.1.1");
+        assert_eq!(first(RESOLVECTL_ON_ISP), "2001:db8::1");
         assert_eq!(
-            resolvectl_upstream(RESOLVECTL_ON_NUMA).as_deref(),
-            Some("192.168.1.1")
-        );
-        assert_eq!(
-            resolvectl_upstream(RESOLVECTL_ON_ISP).as_deref(),
-            Some("2001:db8::1")
-        );
-        assert_eq!(
-            resolvectl_upstream("Global\n       DNS Servers: 127.0.0.1 9.9.9.9\n").as_deref(),
-            Some("9.9.9.9")
+            first("Global\n       DNS Servers: 127.0.0.1 9.9.9.9\n"),
+            "9.9.9.9"
         );
     }
 
