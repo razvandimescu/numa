@@ -6,6 +6,7 @@ Scenario-driven configs for common Numa deployments. Each recipe is self-contain
 
 - [System DNS](system-dns.md): foreground runs, install, upgrade, login, resolution modes, removal, primary-DNS notes and hardening.
 - [Docker](docker.md): host networking or port mapping, a persistent volume and Compose files.
+- [Freeing port 53](port-53.md): take the port back from dnsmasq, unbound, named or Pi-hole, including dnsmasq under NetworkManager.
 
 ## Transport / encryption
 
