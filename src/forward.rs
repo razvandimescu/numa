@@ -607,13 +607,10 @@ impl UpstreamPool {
         true
     }
 
-    /// Update the primary upstream if `new_addr` (parsed with `port`) differs
-    /// from the current preferred upstream. Returns `true` if the pool changed.
-    pub fn maybe_update_primary(&mut self, new_addr: &str, port: u16) -> bool {
-        let Ok(new_sock) = format!("{}:{}", new_addr, port).parse::<SocketAddr>() else {
-            return false;
-        };
-        self.maybe_replace_primary(vec![Upstream::Udp(new_sock)])
+    /// Update the primary upstream if `addr` differs from the current preferred
+    /// upstream. Returns `true` if the pool changed.
+    pub fn maybe_update_primary(&mut self, addr: SocketAddr) -> bool {
+        self.maybe_replace_primary(vec![Upstream::Udp(addr)])
     }
 
     /// Each upstream in list order, with the answers it gave to clients.
@@ -2777,7 +2774,7 @@ mod tests {
             vec![Upstream::Udp("1.2.3.4:53".parse().unwrap())],
             vec![Upstream::Udp("8.8.8.8:53".parse().unwrap())],
         );
-        assert!(pool.maybe_update_primary("5.6.7.8", 53));
+        assert!(pool.maybe_update_primary("5.6.7.8:53".parse().unwrap()));
         assert_eq!(pool.preferred().unwrap().to_string(), "5.6.7.8:53");
     }
 
@@ -2785,15 +2782,7 @@ mod tests {
     fn maybe_update_primary_noop_when_same() {
         let mut pool =
             UpstreamPool::new(vec![Upstream::Udp("1.2.3.4:53".parse().unwrap())], vec![]);
-        assert!(!pool.maybe_update_primary("1.2.3.4", 53));
-    }
-
-    #[test]
-    fn maybe_update_primary_rejects_invalid_addr() {
-        let mut pool =
-            UpstreamPool::new(vec![Upstream::Udp("1.2.3.4:53".parse().unwrap())], vec![]);
-        assert!(!pool.maybe_update_primary("not-an-ip", 53));
-        assert_eq!(pool.preferred().unwrap().to_string(), "1.2.3.4:53");
+        assert!(!pool.maybe_update_primary("1.2.3.4:53".parse().unwrap()));
     }
 
     // #169: on undetectable system DNS the rescan adopts the same Quad9 DoH
@@ -2831,7 +2820,7 @@ mod tests {
         assert_eq!(pool.fallback, [doh(DOH_FALLBACK[1])]);
         assert!(!pool.maybe_replace_primary(quad9), "already on the pair");
 
-        assert!(pool.maybe_update_primary("192.168.1.1", 53));
+        assert!(pool.maybe_update_primary("192.168.1.1:53".parse().unwrap()));
         assert_eq!(pool.fallback, [Upstream::Tcp(router)]);
     }
 
@@ -2911,7 +2900,7 @@ mod tests {
             vec![Upstream::Udp("1.2.3.4:53".parse().unwrap())],
             vec![Upstream::Tcp("1.2.3.4:53".parse().unwrap())],
         );
-        assert!(pool.maybe_update_primary("5.6.7.8", 53));
+        assert!(pool.maybe_update_primary("5.6.7.8:53".parse().unwrap()));
         assert_eq!(
             pool.fallback,
             vec![Upstream::Tcp("5.6.7.8:53".parse().unwrap())]
@@ -2928,7 +2917,7 @@ mod tests {
             }],
             vec![],
         );
-        assert!(pool.maybe_update_primary("192.168.1.1", 53));
+        assert!(pool.maybe_update_primary("192.168.1.1:53".parse().unwrap()));
         assert_eq!(
             pool.fallback,
             vec![Upstream::Tcp("192.168.1.1:53".parse().unwrap())]

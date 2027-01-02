@@ -753,8 +753,8 @@ async fn resolve_upstream_pool(
         }
         crate::config::UpstreamMode::Forward => {
             let addrs = if config.upstream.address.is_empty() {
-                match system_dns.default_upstream.clone() {
-                    Some(detected) => vec![detected],
+                match system_dns.default_upstream {
+                    Some(detected) => vec![detected.to_string()],
                     None => {
                         info!("could not detect system DNS, falling back to Quad9/Cloudflare DoH");
                         vec![DOH_FALLBACK[0].to_string()]
@@ -860,7 +860,7 @@ async fn network_watch_loop(ctx: Arc<ServerCtx>) {
             // downgraded the transport 30s in, stranding every client where
             // outbound UDP:53 is blocked (#169).
             let updated = match detected {
-                Some(addr) => pool.maybe_update_primary(&addr, ctx.upstream_port),
+                Some(addr) => pool.maybe_update_primary(addr),
                 None => pool.maybe_replace_primary(defaults.clone()),
             };
             if updated {

@@ -732,7 +732,6 @@ async fn system_resolver(
     Json(nameserver.map(|nameserver| SystemResolverResponse {
         matches_listener: crate::system_dns::matches_numa_listener(
             &nameserver,
-            53,
             lan_ip,
             &ctx.health_meta.dns_listeners,
         ),
