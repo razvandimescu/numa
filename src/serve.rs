@@ -53,7 +53,10 @@ pub async fn run(load: ConfigLoad) -> crate::Result<()> {
     } = load;
 
     // Discover system DNS in a single pass (upstream + forwarding rules)
-    let system_dns = discover_system_dns(&crate::health::parse_listeners(&config.server.bind_addr));
+    let system_dns = discover_system_dns(
+        &crate::health::parse_listeners(&config.server.bind_addr),
+        config.upstream.port,
+    );
 
     let root_hints = crate::recursive::parse_root_hints(&config.upstream.root_hints);
 
@@ -849,7 +852,8 @@ async fn network_watch_loop(ctx: Arc<ServerCtx>) {
 
         // Re-detect upstream every 30s or on LAN IP change (auto-detect only)
         if ctx.upstream_auto && (changed || tick.is_multiple_of(6)) {
-            let detected = discover_system_dns(&ctx.health_meta.dns_listeners).default_upstream;
+            let detected = discover_system_dns(&ctx.health_meta.dns_listeners, ctx.upstream_port)
+                .default_upstream;
             let mut pool = ctx.upstream_pool.lock().unwrap();
             // Undetectable system DNS resolves to the DoH fallback here exactly
             // as it does at startup. Synthesising a bare UDP Quad9 instead silently
