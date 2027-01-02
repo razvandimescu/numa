@@ -145,7 +145,6 @@ pub fn matches_numa_listener(
     })
 }
 
-/// What the OS reports, before Numa picks the servers it asks.
 #[derive(Default)]
 struct ReportedDns {
     nameservers: Vec<IpAddr>,
@@ -153,17 +152,20 @@ struct ReportedDns {
     forwarding_rules: Vec<ForwardingRule>,
 }
 
-/// The system's DNS servers to ask: the default one on `port`, the one for
-/// search domains on 53. Neither is one of Numa's own `listeners`.
-pub fn discover_system_dns(listeners: &[SocketAddr], port: u16) -> SystemDnsInfo {
-    select_upstreams(read_system_dns(), fallback_nameservers, listeners, port)
+pub fn discover_system_dns(listeners: &[SocketAddr], upstream_port: u16) -> SystemDnsInfo {
+    select_upstreams(
+        read_system_dns(),
+        fallback_nameservers,
+        listeners,
+        upstream_port,
+    )
 }
 
 fn select_upstreams(
     found: ReportedDns,
     fallback: impl FnOnce() -> Vec<IpAddr>,
     listeners: &[SocketAddr],
-    port: u16,
+    upstream_port: u16,
 ) -> SystemDnsInfo {
     let fallback = std::cell::LazyCell::new(fallback);
     let select = |port| {
@@ -176,7 +178,7 @@ fn select_upstreams(
         endpoints.find(|endpoint| !is_self(*endpoint, listeners))
     };
 
-    let default_upstream = select(port);
+    let default_upstream = select(upstream_port);
     if let Some(endpoint) = default_upstream {
         info!("detected system upstream: {endpoint}");
     }
@@ -190,10 +192,9 @@ fn select_upstreams(
     }
 }
 
-/// Forwarding to `endpoint` would loop. Only an address of this machine can be
-/// the IPv4 multicast interface or the IPv6 source of a packet to itself, while
-/// `bind` takes any address when `ip_nonlocal_bind` is on. Docker redirects its
-/// DNS at 127.0.0.11:53 before it reaches any listener.
+/// With `ip_nonlocal_bind` any address can be bound, but only a local one can be
+/// the IPv4 multicast interface or the IPv6 source of a packet to itself.
+/// Docker redirects 127.0.0.11:53 before it reaches a listener.
 fn is_self(endpoint: SocketAddr, listeners: &[SocketAddr]) -> bool {
     use socket2::{Domain, Socket, Type};
     let is_wildcard = |listener: &SocketAddr| {
@@ -447,8 +448,7 @@ fn read_system_dns() -> ReportedDns {
     }
 }
 
-/// The DHCP servers, for when scutil only shows 127.0.0.1. Lines look like
-/// `domain_name_server (ip_mult): {213.154.124.25, 1.0.0.1}`.
+/// Lease format: `domain_name_server (ip_mult): {213.154.124.25, 1.0.0.1}`.
 #[cfg(target_os = "macos")]
 fn fallback_nameservers() -> Vec<IpAddr> {
     let servers = |iface| {
@@ -505,8 +505,6 @@ fn read_system_dns() -> ReportedDns {
     }
 }
 
-/// What resolvectl knows (e.g. the VPC resolver on AWS), then the resolv.conf
-/// from before `numa install`.
 #[cfg(target_os = "linux")]
 fn fallback_nameservers() -> Vec<IpAddr> {
     let resolved = resolvectl_status().unwrap_or_default();
@@ -531,8 +529,7 @@ pub(crate) fn resolv_conf_nameservers() -> Vec<String> {
     iter_nameservers(&text).map(str::to_string).collect()
 }
 
-/// Search domains in resolv.conf content. Trailing dots are stripped and the
-/// root domain (`.`, as emitted by systemd-resolved for `~.`) is dropped.
+/// Drops the root domain: systemd-resolved writes `search .` for `~.`.
 #[cfg(any(target_os = "linux", test))]
 fn search_domains(content: &str) -> Vec<String> {
     content
@@ -571,7 +568,6 @@ fn read_system_dns() -> ReportedDns {
             return ReportedDns::default();
         }
     };
-    // "DNS Servers" line (English) or similar localized variants
     let servers = text
         .lines()
         .filter(|line| line.contains("DNS Servers") || line.contains("DNS-Server"))
@@ -2219,8 +2215,6 @@ mod tests {
         );
     }
 
-    /// Each server is the first that is not Numa itself on the port it is
-    /// asked on, over every combination of nameservers, listeners and ports.
     #[test]
     fn a_nameserver_is_skipped_only_where_numa_would_ask_itself() {
         let lan = crate::lan::detect_lan_ip()

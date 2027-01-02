@@ -607,8 +607,6 @@ impl UpstreamPool {
         true
     }
 
-    /// Update the primary upstream if `addr` differs from the current preferred
-    /// upstream. Returns `true` if the pool changed.
     pub fn maybe_update_primary(&mut self, addr: SocketAddr) -> bool {
         self.maybe_replace_primary(vec![Upstream::Udp(addr)])
     }
