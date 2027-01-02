@@ -2289,32 +2289,68 @@ mod tests {
         );
     }
 
+    /// Every server is the first in resolv.conf that is not Numa itself on the
+    /// port it is asked on. The remote one at the end keeps the host's own DNS
+    /// out of the result.
     #[test]
     #[cfg(target_os = "linux")]
-    fn search_domains_use_port_53_whatever_the_upstream_port() {
+    fn discovery_skips_a_nameserver_only_where_numa_would_ask_itself() {
         let path = std::env::temp_dir().join(format!(
-            "numa-resolv-conf-upstream-port-{}",
+            "numa-resolv-conf-own-listeners-{}",
             std::process::id()
         ));
-        std::fs::write(&path, "nameserver 127.0.1.1\nsearch corp.example\n").unwrap();
+        let lan = crate::lan::detect_lan_ip()
+            .unwrap_or(std::net::Ipv4Addr::LOCALHOST)
+            .to_string();
+        let stubs = ["127.0.0.1", "127.0.0.53"];
+        let local = [&lan, "127.0.1.1", "127.0.0.11"];
+        let remote = "192.0.2.7";
+        let servers = [&local[..], &stubs, &[remote]].concat();
+        let binds = ["0.0.0.0", "127.0.0.1", "127.0.1.1", &lan]
+            .map(|ip| [format!("{ip}:53"), format!("{ip}:5354")])
+            .concat();
+        let second_binds = [None, Some("127.0.0.1:53"), Some("0.0.0.0:5335")];
 
-        for (bind_addr, port, is_default, has_rule) in [
-            ("127.0.1.1:5354", 5354, false, true),
-            ("127.0.1.1:53", 5354, true, false),
-            ("127.0.1.1:53", 53, false, false),
-            ("127.0.0.1:53", 53, true, true),
-        ] {
-            let listeners = crate::health::parse_listeners(&[bind_addr.to_string()]);
-            let found = discover_linux(path.to_str().unwrap(), &listeners, port);
-            let mut rules = found.forwarding_rules.iter().map(|r| r.upstream.label());
-            assert_eq!(
-                (
-                    found.default_upstream.as_deref() == Some("127.0.1.1"),
-                    rules.any(|label| label == "127.0.1.1:53"),
-                ),
-                (is_default, has_rule),
-                "numa on {bind_addr}, upstream port {port}"
+        for (first, second) in servers
+            .iter()
+            .flat_map(|first| servers.iter().map(move |second| (*first, *second)))
+        {
+            let servers = [first, second, remote];
+            let content = format!(
+                "nameserver {}\nsearch corp.example\n",
+                servers.join("\nnameserver ")
             );
+            std::fs::write(&path, content).unwrap();
+            for (bind, second_bind) in binds
+                .iter()
+                .flat_map(|bind| second_binds.map(|second| (bind.as_str(), second)))
+            {
+                let binds: Vec<String> = [Some(bind), second_bind]
+                    .into_iter()
+                    .flatten()
+                    .map(String::from)
+                    .collect();
+                let asks_itself = |ns: &str, port: u16| {
+                    (ns, port) != ("127.0.0.11", 53)
+                        && (binds.contains(&format!("{ns}:{port}"))
+                            || local.contains(&ns) && binds.contains(&format!("0.0.0.0:{port}")))
+                };
+                let expected = |port| {
+                    servers
+                        .into_iter()
+                        .find(|ns| !stubs.contains(ns) && !asks_itself(ns, port))
+                };
+                for port in [53, 5354, 5335] {
+                    let listeners = crate::health::parse_listeners(&binds);
+                    let found = discover_linux(path.to_str().unwrap(), &listeners, port);
+                    let rule = found.forwarding_rules[0].upstream.label();
+                    assert_eq!(
+                        (found.default_upstream.as_deref(), rule),
+                        (expected(port), format!("{}:53", expected(53).unwrap())),
+                        "nameservers {servers:?}, numa on {binds:?}, upstream port {port}"
+                    );
+                }
+            }
         }
         let _ = std::fs::remove_file(path);
     }
