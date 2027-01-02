@@ -174,7 +174,7 @@ fn select_upstreams(
             .nameservers
             .iter()
             .chain(fallback)
-            .map(|ip| SocketAddr::new(*ip, port));
+            .map(|ip| SocketAddr::new(ip.to_canonical(), port));
         endpoints.find(|endpoint| !is_self(*endpoint, listeners))
     };
 
@@ -197,11 +197,6 @@ fn select_upstreams(
 /// Docker redirects 127.0.0.11:53 before it reaches a listener.
 fn is_self(endpoint: SocketAddr, listeners: &[SocketAddr]) -> bool {
     use socket2::{Domain, Socket, Type};
-    let is_wildcard = |listener: &SocketAddr| {
-        listener.ip().is_unspecified()
-            && listener.is_ipv4() == endpoint.is_ipv4()
-            && listener.port() == endpoint.port()
-    };
     let is_local = || match endpoint.ip() {
         IpAddr::V4(ip) => Socket::new(Domain::IPV4, Type::DGRAM, None)
             .and_then(|socket| socket.set_multicast_if_v4(&ip))
@@ -210,10 +205,17 @@ fn is_self(endpoint: SocketAddr, listeners: &[SocketAddr]) -> bool {
             .and_then(|socket| socket.connect(endpoint).and(socket.local_addr()))
             .is_ok_and(|source| source.ip() == ip),
     };
-    listeners.contains(&endpoint)
-        || listeners.iter().any(is_wildcard)
-            && endpoint != SocketAddr::from(([127, 0, 0, 11], 53))
-            && is_local()
+    let mut bound = listeners
+        .iter()
+        .filter(|listener| listener.port() == endpoint.port())
+        .map(|listener| listener.ip().to_canonical());
+    bound.any(|ip| {
+        ip == endpoint.ip()
+            || ip.is_unspecified()
+                && ip.is_ipv4() == endpoint.is_ipv4()
+                && endpoint != SocketAddr::from(([127, 0, 0, 11], 53))
+                && is_local()
+    })
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
@@ -2220,8 +2222,10 @@ mod tests {
         let lan = crate::lan::detect_lan_ip()
             .unwrap_or(std::net::Ipv4Addr::LOCALHOST)
             .to_string();
+        let mapped = format!("::ffff:{lan}");
         let servers = [
             &lan,
+            &mapped,
             "::1",
             "127.0.1.1",
             "127.0.0.11",
@@ -2229,23 +2233,29 @@ mod tests {
             "2001:db8::7",
         ];
         let all_of_127 = cfg!(any(target_os = "linux", windows));
-        let local = &servers[..if all_of_127 { 4 } else { 2 }];
-        let at = |ip: &str, port| SocketAddr::new(ip.parse().unwrap(), port);
+        let local = &servers[..if all_of_127 { 5 } else { 3 }];
+        let at =
+            |ip: &str, port| SocketAddr::new(ip.parse::<IpAddr>().unwrap().to_canonical(), port);
+        let any_mapped: SocketAddr = "[::ffff:0.0.0.0]:5335".parse().unwrap();
         let has_ipv6 = UdpSocket::bind("[::1]:0").is_ok();
-        let any = |ip: &str| if ip.contains(':') { "::" } else { "0.0.0.0" };
+        let any = |ip: &str| if at(ip, 0).is_ipv6() { "::" } else { "0.0.0.0" };
         let binds = ["0.0.0.0", "::", "127.0.0.1", "127.0.1.1", &lan]
             .map(|ip| [at(ip, 53), at(ip, 5354)])
             .concat();
 
         for (first, second) in servers.iter().flat_map(|a| servers.map(|b| (*a, b))) {
             for bind in &binds {
-                for other_bind in [*bind, at("127.0.0.1", 53), at("0.0.0.0", 5335)] {
+                for other_bind in [*bind, at("127.0.0.1", 53), any_mapped] {
                     let listeners = [*bind, other_bind];
+                    let listens = |ip: &str, port| {
+                        let mut bound = listeners.iter().filter(|l| l.port() == port);
+                        bound.any(|l| l.ip().to_canonical() == at(ip, port).ip())
+                    };
                     let asks_itself = |ip: &str, port| {
-                        listeners.contains(&at(ip, port))
+                        listens(ip, port)
                             || (local.contains(&ip) && (ip != "::1" || has_ipv6))
                                 && (ip, port) != ("127.0.0.11", 53)
-                                && listeners.contains(&at(any(ip), port))
+                                && listens(any(ip), port)
                     };
                     let expected = |port| {
                         let server = [first, second]
