@@ -15,12 +15,11 @@ The only case Numa handles for you. `sudo numa install` writes `/etc/systemd/res
 
 ## dnsmasq, standalone
 
-Turn off only its DNS. Disabling dnsmasq would also stop any DHCP it serves on your network.
+Turn off only its DNS. Disabling dnsmasq would also stop any DHCP it serves on your network. If its config already sets `port=`, comment that line out first, dnsmasq doesn't start with two of them.
 
 ```bash
-printf 'port=0\ndhcp-option=option:dns-server,0.0.0.0\n' | sudo tee -a /etc/dnsmasq.conf >/dev/null
-sudo systemctl restart dnsmasq
-sudo numa install
+printf '\nport=0\ndhcp-option=option:dns-server,0.0.0.0\n' | sudo tee -a /etc/dnsmasq.conf >/dev/null
+sudo dnsmasq --test && sudo systemctl restart dnsmasq && sudo numa install
 ```
 
 `port=0` frees port 53. Without the second line, dnsmasq stops telling DHCP clients to use this machine for DNS. To undo: `sudo numa uninstall`, delete the two lines from `/etc/dnsmasq.conf`, then `sudo systemctl restart dnsmasq`.
@@ -53,23 +52,28 @@ To undo: `sudo numa uninstall`, then `sudo rm /etc/NetworkManager/conf.d/zz-numa
 
 ## unbound, named, pihole-FTL
 
-Stop the service, then install:
+If Pi-hole also serves DHCP on your network, turn DHCP back on in your router first, since the next command stops it.
 
 ```bash
 sudo systemctl disable --now unbound.service     # or named.service, pihole-FTL.service
 sudo numa install
 ```
 
-Pi-hole is worth a moment's thought before you disable it: Numa's `[blocking]` section covers the same ground, so this is a replacement rather than a coexistence. If Pi-hole also serves DHCP on your network, turn DHCP back on in your router first, since disabling pihole-FTL stops it.
+Pi-hole is worth a moment's thought before you disable it: Numa's `[blocking]` section covers the same ground, so this is a replacement rather than a coexistence. To undo: `sudo numa uninstall`, then `sudo systemctl enable --now unbound.service` (or the one you stopped).
 
 ## Running alongside, without taking port 53
 
-For testing, or when the existing resolver has to stay, put Numa on a spare port:
+For testing, or when the existing resolver has to stay, put Numa on a spare port. Use a separate config file, `numa config edit` would change the one an installed Numa runs on:
+
+```toml
+# test.toml
+[server]
+bind_addr = "127.0.0.1:5354"
+```
 
 ```bash
-numa config edit    # [server] bind_addr = "127.0.0.1:5354"
-numa
-dig @127.0.0.1 -p 5354 example.com
+numa -c test.toml
+dig @127.0.0.1 -p 5354 example.com     # in a second terminal
 ```
 
 Nothing else on the machine will use it until you point clients at that address, and `numa install` is not involved.
@@ -77,9 +81,8 @@ Nothing else on the machine will use it until you point clients at that address,
 ## Verifying
 
 ```bash
-sudo numa install
 numa service status     # active (running), not activating (auto-restart) or failed
 dig @127.0.0.1 example.com
 ```
 
-If numa does not come up, port 53 is still held. `sudo ss -lnup 'sport = :53'` shows by what.
+If the install fails, Numa takes back its own changes but not yours. `journalctl -u numa -e` shows why it didn't start, and the undo steps of your section bring the old resolver back.

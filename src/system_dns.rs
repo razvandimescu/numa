@@ -194,9 +194,10 @@ pub fn try_port53_advisory(bind_addr: &str, err: &std::io::Error) -> Option<Stri
         std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied => (
             "port 53 is already in use",
             format!(
-                "Another resolver holds it. Find out which:\n\n    {WHO_OWNS_53}\n\n  \
-                 If it is systemd-resolved, sudo numa install frees the port. For anything\n  \
-                 else (dnsmasq, unbound, named, pihole-FTL), free the port first:\n\n    \
+                "Another program holds it. Find out which:\n\n    {WHO_OWNS_53}\n\n  \
+                 If it is numa, it is already running. If it is systemd-resolved,\n  \
+                 sudo numa install frees the port. For anything else (dnsmasq, unbound,\n  \
+                 named, pihole-FTL), free the port first:\n\n    \
                  {PORT53_RECIPE_URL}"
             ),
         ),
@@ -211,10 +212,13 @@ pub fn try_port53_advisory(bind_addr: &str, err: &std::io::Error) -> Option<Stri
 
   {cause}
 
-  Just testing? Run numa on a spare port:
+  Just testing? Put a spare port in test.toml:
 
-    numa config edit    # [server] bind_addr = \"127.0.0.1:5354\"
-    numa
+    [server]
+    bind_addr = \"127.0.0.1:5354\"
+
+  Then run numa -c test.toml and, in a second terminal:
+
     dig @127.0.0.1 -p 5354 example.com
 
 "
@@ -2326,7 +2330,8 @@ mod tests {
         assert!(msg.contains("already in use"));
         assert!(msg.contains(WHO_OWNS_53));
         assert!(msg.contains(PORT53_RECIPE_URL));
-        assert!(msg.contains("numa config edit"));
+        assert!(msg.contains("numa -c test.toml"));
+        assert!(!msg.contains("config edit"));
         assert!(!msg.contains("typically"));
     }
 
@@ -2335,7 +2340,8 @@ mod tests {
         let err = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         let msg = try_port53_advisory("0.0.0.0:53", &err).expect("should advise on port 53");
         assert!(msg.contains("cannot bind to"));
-        assert!(msg.contains("numa config edit"));
+        assert!(msg.contains("numa -c test.toml"));
+        assert!(!msg.contains("config edit"));
         if cfg!(windows) {
             assert!(msg.contains("already in use"));
             assert!(msg.contains(WHO_OWNS_53));
