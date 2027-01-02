@@ -15,14 +15,22 @@ The only case Numa handles for you. `sudo numa install` writes `/etc/systemd/res
 
 ## dnsmasq, standalone
 
-Turn off only its DNS. Disabling dnsmasq would also stop any DHCP it serves on your network. If its config already sets `port=`, comment that line out first, dnsmasq doesn't start with two of them.
+Turn off only its DNS. Disabling dnsmasq would also stop any DHCP it serves on your network. It doesn't start with two `port=` lines, so look for one first and comment out any that this prints:
+
+```bash
+sudo grep -rsE '^\s*port\s*=' /etc/dnsmasq.conf /etc/dnsmasq.d
+```
+
+Then:
 
 ```bash
 printf '\nport=0\ndhcp-option=option:dns-server,0.0.0.0\n' | sudo tee -a /etc/dnsmasq.conf >/dev/null
-sudo dnsmasq --test && sudo systemctl restart dnsmasq && sudo numa install
+sudo systemctl restart dnsmasq && sudo numa install
 ```
 
-`port=0` frees port 53. Without the second line, dnsmasq stops telling DHCP clients to use this machine for DNS. To undo: `sudo numa uninstall`, delete the two lines from `/etc/dnsmasq.conf`, then `sudo systemctl restart dnsmasq`.
+`port=0` frees port 53. Without the second line, dnsmasq stops telling DHCP clients to use this machine for DNS. If dnsmasq doesn't come back, delete the two lines and restart it, `journalctl -u dnsmasq -e` shows what it didn't like.
+
+To undo: `sudo numa uninstall`, delete the two lines from `/etc/dnsmasq.conf`, uncomment the `port=` line if you had one, then `sudo systemctl restart dnsmasq`.
 
 ## dnsmasq, started by NetworkManager
 
