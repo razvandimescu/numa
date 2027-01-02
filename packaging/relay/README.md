@@ -42,8 +42,9 @@ counters tick.
 
 ## What the relay keeps and limits
 
-- **Logs:** no per-request logs. Caddy's access log is discarded and the relay only increments the aggregate counters shown at `/health`. A failed forward writes one error line naming the target URL, never the client.
+- **Logs:** no per-request logs. Caddy logs no requests, failed ones included. The relay only increments the aggregate counters shown at `/health`. A failed forward writes one error line naming the target URL, never the client.
 - **Stats:** the `/health` numbers are four in-memory integers (total, forwarded ok, forwarded error, rejected) incremented per request. No client IP, target or timestamp is stored with them, and they reset to zero when the process restarts. The public instance shows its own at [odoh-relay.numa.rs/health](https://odoh-relay.numa.rs/health).
 - **Request caps:** 4 KiB request body, 8 KiB target response, 5 s for the whole round trip to the target.
-- **Targets:** `targethost` accepts only letters, digits, dots and dashes (at least one dot) and is always dialled over HTTPS with certificate validation, which rules out userinfo, port, path and scheme tricks. Redirects from the target are not followed.
+- **Targets:** `targethost` accepts only letters, digits, dots and dashes (at least one dot) and is always dialled over HTTPS with certificate validation, which rules out userinfo, port, path and scheme tricks. IP addresses and names that resolve only to private addresses are refused. NAT64 addresses (`64:ff9b::/96` and `64:ff9b:1::/48`) count as private, so a relay on an IPv6-only network cannot reach IPv4-only targets through them. Redirects from the target are not followed. The relay connects to targets directly and ignores proxy environment variables.
+- **DNS:** the relay looks up targets with the nameservers that `/etc/resolv.conf` lists when it starts, or with Quad9 and Cloudflare if it lists none. It does not read the hosts file.
 - **Rate limiting:** none built in. Add it in front of the relay, at Caddy or the host firewall, if you see abuse.

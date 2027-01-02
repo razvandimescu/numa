@@ -131,6 +131,7 @@ impl BytePacketBuffer {
         let mut jumped = false;
         let max_jumps = 5;
         let mut jumps_performed = 0;
+        let mut octets = 1;
         let mut delim = "";
 
         loop {
@@ -162,6 +163,11 @@ impl BytePacketBuffer {
 
                 if len == 0 {
                     break;
+                }
+
+                octets += 1 + len as usize;
+                if octets > 255 {
+                    return Err("Name longer than 255 octets".into());
                 }
 
                 outstr.push_str(delim);
@@ -345,7 +351,7 @@ impl BytePacketBuffer {
 }
 
 /// A typed name as `read_qname` returns it off the wire, so it matches parsed
-/// names byte for byte. Fails where `write_qname` would.
+/// names byte for byte.
 pub fn canonical_name(name: &str) -> Result<String> {
     let mut buf = BytePacketBuffer::new();
     buf.write_qname(name)?;
@@ -414,6 +420,18 @@ mod tests {
         // Space (0x20) is outside 0x21..=0x7E, so it must be decimal-escaped.
         let wire = b"\x05a b c\x00";
         assert_eq!(roundtrip(wire), "a\\032b\\032c");
+    }
+
+    #[test]
+    fn read_qname_caps_names_at_255_octets() {
+        let name = |last| format!("{0}.{0}.{0}.{1}", "a".repeat(63), "a".repeat(last));
+        assert!(canonical_name(&name(61)).is_ok());
+        assert!(canonical_name(&name(62)).is_err());
+        let mut buf = BytePacketBuffer::new();
+        buf.write_qname(&name(61)).unwrap();
+        buf.write_bytes(b"\x01b\xc0\x00").unwrap();
+        buf.seek(255).unwrap();
+        assert!(buf.read_qname(&mut String::new()).is_err());
     }
 
     #[test]

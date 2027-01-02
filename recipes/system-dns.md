@@ -10,19 +10,21 @@ On Linux, `sudo` does not search `~/.cargo/bin`, `~/.nix-profile/bin` or Linuxbr
 sudo numa                              # Ctrl-C to stop (port 53 requires root/admin)
 ```
 
-Test it with `dig @127.0.0.1 example.com` (`@127.0.0.2` on Windows). The dashboard is at `http://localhost:5380`. By default, other devices on your network can also query Numa. To limit this, set `[server] allow_from` to the networks you trust.
+Test it with `dig @127.0.0.1 example.com` (`@127.0.0.2` on Windows). The dashboard is at `http://localhost:5380`. By default, devices on your private network or tailnet can also query Numa and public addresses get no answer. To change this, set `[server] allow_from` to the networks you trust.
 
 ## Install, upgrade and uninstall
 
 | Platform | Install | Upgrade | Uninstall |
 |----------|---------|---------|-----------|
 | macOS | `sudo numa install` | update the binary, then `sudo numa install` | `sudo numa uninstall` |
-| Linux | `sudo numa install` | update the binary, then `sudo "$(command -v numa)" install` | `sudo numa uninstall` |
+| Linux | `sudo numa install` | `sudo numa update`, or update the binary, then `sudo "$(command -v numa)" install` | `sudo numa uninstall` |
 | Windows | `numa install` (admin) + reboot | run the new `numa.exe install` (admin) | `numa uninstall` (admin) + reboot |
 
 `install` registers a service, points system DNS at Numa and trusts its local CA. `uninstall` reverses all three. To check the install, open **http://numa.numa**. If the dashboard loads, Numa is your system DNS.
 
-Update the binary the way you installed it (`brew upgrade`, `cargo install numa`, or rerun install.sh). Re-running `install` restarts the service on the new binary and keeps the token and CA.
+Update the binary the way you installed it (`brew upgrade`, `winget upgrade RazvanDimescu.Numa`, `cargo install numa`, or rerun install.sh). Re-running `install` restarts the service on the new binary and keeps the token and CA.
+
+On Linux, `sudo numa update` (0.26.0 and later) does both steps when the service runs `/usr/local/bin/numa`. It checks the SHA-256 of the download and puts the old version back if the new one doesn't start. It leaves Homebrew, Arch, Nix and Docker installs alone, update those with their own tool.
 
 On Linux, `install` reconfigures systemd-resolved with a drop-in file. `uninstall` removes it. Stop any other process that holds port 53 (dnsmasq, including NetworkManager's) before you install. See [Freeing port 53](port-53.md).
 

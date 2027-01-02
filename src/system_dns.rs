@@ -250,7 +250,7 @@ fn run_attached(cmd: &mut Command, what: &str) -> Result<(), String> {
 
 /// Captures the output and puts it in the error when `cmd` fails.
 #[cfg(any(target_os = "linux", windows))]
-fn run_checked(cmd: &mut Command, what: &str) -> Result<(), String> {
+pub(crate) fn run_checked(cmd: &mut Command, what: &str) -> Result<(), String> {
     let out = cmd
         .output()
         .map_err(|e| format!("failed to run {}: {}", what, e))?;
@@ -443,13 +443,19 @@ fn discover_linux() -> SystemDnsInfo {
 
 /// Yield each `nameserver` address from resolv.conf content. No filtering —
 /// callers decide what counts as a real upstream.
-#[cfg(any(target_os = "linux", test))]
 fn iter_nameservers(content: &str) -> impl Iterator<Item = &str> {
     content.lines().filter_map(|line| {
         let mut parts = line.split_whitespace();
         (parts.next() == Some("nameserver")).then_some(())?;
         parts.next()
     })
+}
+
+/// The servers that `getaddrinfo` asks. Empty on Windows, which has no
+/// resolv.conf.
+pub(crate) fn resolv_conf_nameservers() -> Vec<String> {
+    let text = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    iter_nameservers(&text).map(str::to_string).collect()
 }
 
 /// Parse resolv.conf in a single pass, extracting the first non-loopback
@@ -1219,7 +1225,7 @@ const PLIST_SYSTEM_TARGET: &str = "system/com.numa.dns";
 #[cfg(target_os = "macos")]
 const PLIST_DEST: &str = "/Library/LaunchDaemons/com.numa.dns.plist";
 #[cfg(target_os = "linux")]
-const SYSTEMD_UNIT: &str = "/etc/systemd/system/numa.service";
+pub(crate) const SYSTEMD_UNIT: &str = "/etc/systemd/system/numa.service";
 
 #[cfg(not(any(target_os = "macos", windows)))]
 fn unsupported_os_err(op: &str) -> String {
@@ -1783,7 +1789,7 @@ fn numa_owns_system_dns_linux() -> bool {
 /// Fallback install location when current_exe() sits on a path the
 /// dynamic user cannot traverse (e.g. `/home/<user>/` mode 0700).
 #[cfg(target_os = "linux")]
-fn linux_service_exe_path() -> std::path::PathBuf {
+pub(crate) fn linux_service_exe_path() -> std::path::PathBuf {
     std::path::PathBuf::from("/usr/local/bin/numa")
 }
 
@@ -1933,7 +1939,7 @@ fn service_status_linux() -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-fn run_systemctl(args: &[&str]) -> Result<(), String> {
+pub(crate) fn run_systemctl(args: &[&str]) -> Result<(), String> {
     let what = format!("systemctl {}", args.join(" "));
     run_attached(Command::new("systemctl").args(args), &what)
 }
@@ -2263,7 +2269,7 @@ mod tests {
         );
     }
 
-    // /health runs this per poll; an inherited stderr puts the child's errors in the daemon log.
+    // /system-resolver runs this per poll; an inherited stderr puts the child's errors in the daemon log.
     #[test]
     #[cfg(target_os = "linux")]
     fn command_succeeds_keeps_child_stderr_out_of_ours() {

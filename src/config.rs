@@ -1,11 +1,13 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::buffer::canonical_name;
+use crate::buffer::{canonical_name, BytePacketBuffer};
+use crate::pp2::PpConfig;
 use crate::question::QueryType;
 use crate::record::DnsRecord;
 use crate::Result;
@@ -107,8 +109,9 @@ pub struct ServerConfig {
     /// `from` (default) disables the feature; non-empty puts the TCP
     /// listener in PROXY-required mode.
     #[serde(default)]
-    pub proxy_protocol: ProxyProtocolConfig,
-    /// CIDR allowlist applied at every DNS surface. Empty = disabled.
+    pub proxy_protocol: ServerProxyProtocolConfig,
+    /// CIDR allowlist applied at every DNS surface. Empty =
+    /// `acl::DEFAULT_ALLOW_FROM`. Loopback is always allowed.
     #[serde(default)]
     pub allow_from: Vec<String>,
     /// Ceiling on cache-miss resolutions running at once, shared by every
@@ -149,7 +152,7 @@ impl Default for ServerConfig {
             api_bind_addr: default_api_bind_addr(),
             data_dir: None,
             filter_aaaa: false,
-            proxy_protocol: ProxyProtocolConfig::default(),
+            proxy_protocol: ServerProxyProtocolConfig::default(),
             allow_from: Vec::new(),
             max_concurrent_resolutions: DEFAULT_MAX_CONCURRENT_RESOLUTIONS,
             api_token: None,
@@ -679,6 +682,8 @@ pub struct ProxyConfig {
     #[serde(default = "default_proxy_bind_addr")]
     pub bind_addr: String,
     #[serde(default)]
+    pub trusted_proxies: Vec<String>,
+    #[serde(default)]
     pub cert_path: Option<PathBuf>,
     #[serde(default)]
     pub key_path: Option<PathBuf>,
@@ -695,6 +700,7 @@ impl Default for ProxyConfig {
             tld: default_proxy_tld(),
             authoritative: default_true(),
             bind_addr: default_proxy_bind_addr(),
+            trusted_proxies: Vec::new(),
             cert_path: None,
             key_path: None,
             proxy_protocol: ProxyProtocolConfig::default(),
@@ -730,6 +736,48 @@ impl Default for ProxyProtocolConfig {
             from: Vec::new(),
             header_timeout_ms: default_pp_header_timeout_ms(),
         }
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct ServerProxyProtocolConfig {
+    #[serde(flatten)]
+    pub required: ProxyProtocolConfig,
+    #[serde(default)]
+    pub exceptions: Vec<SocketAddr>,
+}
+
+impl ServerConfig {
+    /// One entry per `bind_addr`, `None` for a listener that stays plain DNS.
+    pub fn proxy_protocols(&self) -> Result<Vec<Option<Arc<PpConfig>>>> {
+        let pp = &self.proxy_protocol;
+        let bound = crate::health::parse_listeners(&self.bind_addr);
+        if let Some(e) = pp.exceptions.iter().find(|e| !bound.contains(e)) {
+            return Err(format!(
+                "[server.proxy_protocol] exceptions: {e} is not in [server] bind_addr"
+            )
+            .into());
+        }
+        let wildcard = |addr: &SocketAddr| addr.ip().to_canonical().is_unspecified();
+        for plain in &pp.exceptions {
+            if let Some(other) = bound.iter().find(|other| {
+                other.port() == plain.port()
+                    && !pp.exceptions.contains(other)
+                    && (wildcard(other) || wildcard(plain))
+            }) {
+                return Err(format!(
+                    "[server.proxy_protocol] exceptions: {plain} and {other} overlap, use different ports"
+                )
+                .into());
+            }
+        }
+        let required = PpConfig::from_config("server", &pp.required)?;
+        let is_plain = |bind: &String| bind.parse().is_ok_and(|addr| pp.exceptions.contains(&addr));
+        Ok(self
+            .bind_addr
+            .iter()
+            .map(|bind| required.clone().filter(|_| !is_plain(bind)))
+            .collect())
     }
 }
 
@@ -1021,6 +1069,29 @@ mod tests {
             );
         }
         assert!(build_zone_map(&[zone("home.lan", "MX", "10 mail.home.lan extra")]).is_err());
+    }
+
+    #[test]
+    fn srv_value_is_priority_weight_port_target() {
+        let map = build_zone_map(&[zone("_sip._tcp.home.lan", "SRV", "0 0 0 .")]).unwrap();
+        let records = map
+            .lookup("_sip._tcp.home.lan", QueryType::SRV)
+            .expect("hit");
+        assert!(
+            matches!(&records[0], DnsRecord::UNKNOWN { qtype: 33, data, .. } if *data == [0; 7]),
+            "{:?}",
+            records[0]
+        );
+        for value in [
+            "10 5 5060",
+            "10 5 5060 sip.home.lan extra",
+            "10 5 70000 sip.home.lan",
+        ] {
+            assert!(
+                build_zone_map(&[zone("_sip._tcp.home.lan", "SRV", value)]).is_err(),
+                "{value:?}"
+            );
+        }
     }
 
     #[test]
@@ -1355,6 +1426,52 @@ key_path = "/etc/numa/proxy/key.pem"
     fn filter_aaaa_parses_from_server_section() {
         let config: Config = toml::from_str("[server]\nfilter_aaaa = true").unwrap();
         assert!(config.server.filter_aaaa);
+    }
+
+    fn listeners_that_need_a_header(exceptions: &str) -> Result<Vec<bool>> {
+        need_a_header(r#"["10.0.0.1:53", "10.0.0.1:538", "[::1]:53"]"#, exceptions)
+    }
+
+    fn need_a_header(bind_addr: &str, exceptions: &str) -> Result<Vec<bool>> {
+        let config: Config = toml::from_str(&format!(
+            "[server]\nbind_addr = {bind_addr}\n\
+             [server.proxy_protocol]\nfrom = [\"10.0.0.9/32\"]\nexceptions = {exceptions}"
+        ))?;
+        let listeners = config.server.proxy_protocols()?;
+        Ok(listeners.iter().map(Option::is_some).collect())
+    }
+
+    #[test]
+    fn proxy_protocol_exceptions_keep_only_the_listed_listeners_plain() {
+        let headers = listeners_that_need_a_header(r#"["10.0.0.1:53", "[0:0::1]:53"]"#);
+        assert_eq!(headers.unwrap(), [false, true, false]);
+    }
+
+    /// The kernel can hand a connection for one of these to the other.
+    #[test]
+    fn proxy_protocol_exceptions_refuse_an_overlapping_wildcard() {
+        for (plain, other) in [
+            ("[::]:53", "0.0.0.0:53"),
+            ("0.0.0.0:53", "10.0.0.1:53"),
+            ("10.0.0.1:53", "[::]:53"),
+            ("[::ffff:0.0.0.0]:53", "[::]:53"),
+        ] {
+            let bound = format!("[{plain:?}, {other:?}]");
+            let err = need_a_header(&bound, &format!("[{plain:?}]")).unwrap_err();
+            assert!(err.to_string().contains(other), "{err}");
+            assert_eq!(need_a_header(&bound, &bound).unwrap(), [false, false]);
+        }
+        let other_port = r#"["0.0.0.0:53", "0.0.0.0:538"]"#;
+        let headers = need_a_header(other_port, r#"["0.0.0.0:53"]"#);
+        assert_eq!(headers.unwrap(), [false, true]);
+    }
+
+    #[test]
+    fn proxy_protocol_exceptions_must_name_a_bound_listener() {
+        for wrong in ["10.0.0.1", "10.0.0.1:5353"] {
+            let err = listeners_that_need_a_header(&format!("[{wrong:?}]")).unwrap_err();
+            assert!(err.to_string().contains(wrong), "{err}");
+        }
     }
 
     #[test]
@@ -2131,6 +2248,31 @@ pub fn build_zone_map(zones: &[ZoneRecord]) -> Result<ZoneMap> {
                 data: crate::record::txt_rdata(&zone.value),
                 ttl: zone.ttl,
             },
+            Some(QueryType::SRV) => {
+                let [priority, weight, port, target] =
+                    value.split_whitespace().collect::<Vec<_>>()[..]
+                else {
+                    return Err(format!(
+                        "SRV value must be 'priority weight port target', got '{}'",
+                        zone.value
+                    )
+                    .into());
+                };
+                let mut rdata = BytePacketBuffer::new();
+                for (field, text) in [("priority", priority), ("weight", weight), ("port", port)] {
+                    let number: u16 = text
+                        .parse()
+                        .map_err(|e| format!("invalid SRV {field} '{text}': {e}"))?;
+                    rdata.write_u16(number)?;
+                }
+                rdata.write_qname(&canonical_zone_name("SRV target", target)?)?;
+                DnsRecord::UNKNOWN {
+                    domain: domain.clone(),
+                    qtype: QueryType::SRV.to_num(),
+                    data: rdata.filled().to_vec(),
+                    ttl: zone.ttl,
+                }
+            }
             _ => {
                 return Err(format!("unsupported record type '{}'", zone.record_type).into());
             }

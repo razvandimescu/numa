@@ -8,7 +8,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::config::DotConfig;
 use crate::ctx::ServerCtx;
-use crate::pp2::{self, PpConfig};
+use crate::pp2::PpConfig;
 use crate::stats::Transport;
 use crate::tcp::{handle_framed_dns_connection, serve_connections};
 use crate::tls::accept_tls;
@@ -40,7 +40,7 @@ fn self_signed_tls(ctx: &ServerCtx) -> Option<Arc<ServerConfig>> {
 }
 
 /// Start the DNS-over-TLS listener (RFC 7858).
-pub async fn start_dot(ctx: Arc<ServerCtx>, config: &DotConfig) {
+pub async fn start_dot(ctx: Arc<ServerCtx>, config: &DotConfig, pp: Option<Arc<PpConfig>>) {
     let tls_config = match (&config.cert_path, &config.key_path) {
         (Some(cert), Some(key)) => match crate::tls::load_pem_tls_config(cert, key, dot_alpn()) {
             Ok(cfg) => cfg,
@@ -59,14 +59,13 @@ pub async fn start_dot(ctx: Arc<ServerCtx>, config: &DotConfig) {
         },
     };
 
-    let Ok(pp) = pp2::init("DoT", &config.proxy_protocol) else {
-        return;
-    };
-
-    let bind_addr: IpAddr = config
-        .bind_addr
-        .parse()
-        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+    let bind_addr = config.bind_addr.parse().unwrap_or_else(|e| {
+        warn!(
+            "[dot] bind_addr {:?}: {e}, using 0.0.0.0 (the port is a separate setting)",
+            config.bind_addr
+        );
+        IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+    });
     let addr = SocketAddr::new(bind_addr, config.port);
     let listener = match TcpListener::bind(addr).await {
         Ok(l) => l,
@@ -336,7 +335,7 @@ mod tests {
             // Short timeout so the truncated-header test doesn't drag.
             header_timeout_ms: 500,
         };
-        let pp = PpConfig::from_config(&pp_cfg).unwrap().map(Arc::new);
+        let pp = PpConfig::from_config("dot", &pp_cfg).unwrap();
 
         tokio::spawn(accept_loop(listener, acceptor, pp, ctx));
 
@@ -420,13 +419,13 @@ mod tests {
 
     #[tokio::test]
     async fn pp2_dot_happy_path_ipv4() {
-        // Trusted client (127.0.0.1) sends a v4 PROXY header declaring an
-        // arbitrary upstream IP. Connection completes; query resolves.
+        // Trusted client (127.0.0.1) sends a v4 PROXY header declaring a
+        // private client IP. Connection completes; query resolves.
         let (addr, cert_der) = spawn_dot_server_with_pp(&["127.0.0.1"]).await;
         let client_config = tls_client(&cert_der, dot_alpn());
 
         let pp = pp2_v4_proxy(
-            "203.0.113.42".parse().unwrap(),
+            "192.168.1.42".parse().unwrap(),
             "10.0.0.5".parse().unwrap(),
             54321,
             853,
@@ -492,7 +491,7 @@ mod tests {
         let client_config = tls_client(&cert_der, dot_alpn());
 
         let pp = pp2_v6_proxy(
-            "2001:db8::1".parse().unwrap(),
+            "fd00::1".parse().unwrap(),
             "2001:db8::cafe".parse().unwrap(),
             54321,
             853,

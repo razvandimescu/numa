@@ -18,8 +18,10 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use aws_lc_rs::digest::{digest, SHA256};
 use log::info;
-use ring::digest::{digest, SHA256};
+
+use crate::persist::AtomicFile;
 
 pub struct BlocklistCache {
     dir: PathBuf,
@@ -51,11 +53,14 @@ impl BlocklistCache {
         self.dir.join(format!("{}.txt", Self::key(url)))
     }
 
+    pub fn create(&self, url: &str) -> std::io::Result<AtomicFile> {
+        AtomicFile::create(&self.path(url))
+    }
+
+    #[cfg(test)]
     pub fn store(&self, url: &str, text: &str) {
-        if !is_remote(url) {
-            return;
-        }
-        crate::persist::save_text(&self.path(url), text);
+        std::fs::create_dir_all(&self.dir).unwrap();
+        std::fs::write(self.path(url), text).unwrap();
     }
 
     pub fn load(&self, url: &str) -> Option<CachedList> {

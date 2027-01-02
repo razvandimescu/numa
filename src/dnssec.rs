@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::digest;
+use aws_lc_rs::signature;
 use log::{debug, trace};
-use ring::digest;
-use ring::signature;
 
 use crate::buffer::BytePacketBuffer;
 use crate::cache::{DnsCache, DnssecStatus};
@@ -698,7 +698,11 @@ async fn fetch_dnskeys(
     if signature_budget_spent(stats) {
         return Vec::new();
     }
-    if let Some(pkt) = cache.read().unwrap().lookup(zone, QueryType::DNSKEY) {
+    if let Some(pkt) = cache
+        .read()
+        .unwrap()
+        .lookup_for_walk(zone, QueryType::DNSKEY)
+    {
         stats.lock().unwrap().dnskey_cache_hits += 1;
         trace!(
             "dnssec: fetch_dnskeys('{}') cache hit — {} records",
@@ -731,7 +735,7 @@ async fn resolve_for_validation(
             .await;
     stats.lock().unwrap().upstream_queries = spent.into_inner();
     let pkt = resolved.ok()?;
-    cache.write().unwrap().insert(name, qtype, &pkt);
+    cache.write().unwrap().insert_for_walk(name, qtype, &pkt);
     Some(pkt)
 }
 
@@ -745,7 +749,7 @@ async fn fetch_ds(
     if signature_budget_spent(stats) {
         return DnsPacket::new();
     }
-    if let Some(pkt) = cache.read().unwrap().lookup(child, QueryType::DS) {
+    if let Some(pkt) = cache.read().unwrap().lookup_for_walk(child, QueryType::DS) {
         stats.lock().unwrap().ds_cache_hits += 1;
         return pkt;
     }
@@ -780,7 +784,7 @@ pub fn compute_key_tag(flags: u16, protocol: u8, algorithm: u8, public_key: &[u8
 }
 
 pub fn verify_signature(algorithm: u8, public_key: &[u8], signed_data: &[u8], sig: &[u8]) -> bool {
-    // Most TLD ZSKs are 1024 or 1280 bits, which RFC 5702 permits. ring's
+    // Most TLD ZSKs are 1024 or 1280 bits, which RFC 5702 permits. aws-lc-rs's
     // default 2048-bit RSA floor would read their valid signatures as Bogus.
     match algorithm {
         5 | 7 => verify_rsa(
@@ -1582,6 +1586,7 @@ fn validate_denial(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::soa_record;
 
     #[test]
     fn key_tag_matches_published_root_anchor() {
@@ -1646,7 +1651,7 @@ mod tests {
         let mut input = Vec::new();
         input.extend(&owner_wire);
         input.extend(&dnskey_rdata);
-        let expected = ring::digest::digest(&ring::digest::SHA256, &input);
+        let expected = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &input);
 
         let ds = DnsRecord::DS {
             domain: "test.example".into(),
@@ -1852,8 +1857,8 @@ mod tests {
     // Chain-of-trust authentication (issue #235). These tests mint throwaway
     // ECDSA P-256 (algo 13) keys and use a test KSK as the root trust anchor —
     // the real root's private key is, by design, unforgeable.
-    use ring::rand::SystemRandom;
-    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 
     struct TestSigner {
         key: EcdsaKeyPair,
@@ -1862,10 +1867,7 @@ mod tests {
     }
 
     fn mk_signer(flags: u16) -> TestSigner {
-        let rng = SystemRandom::new();
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
-        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
-            .unwrap();
+        let key = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
         let pubkey = key.public_key().as_ref()[1..].to_vec();
         TestSigner { key, pubkey, flags }
     }
@@ -1952,6 +1954,22 @@ mod tests {
             RwLock::new(SrttCache::new(false)),
             Mutex::new(ValidationStats::default()),
         )
+    }
+
+    /// Without budget the fetch says nothing about the zone, which other names
+    /// need as well.
+    #[tokio::test]
+    async fn a_failed_key_fetch_is_remembered_unless_the_budget_ran_out() {
+        let (cache, srtt, stats) = empty_ctx();
+        for (spent, want) in [(crate::recursive::MAX_TOTAL_QUERIES, false), (0, true)] {
+            stats.lock().unwrap().upstream_queries = spent;
+            fetch_dnskeys("zone", &cache, &[], &srtt, &stats).await;
+            let cached = cache
+                .read()
+                .unwrap()
+                .lookup_for_walk("zone", QueryType::DNSKEY);
+            assert_eq!(cached.is_some(), want, "{spent} queries spent");
+        }
     }
 
     // Duplicate keys share a key tag, so every RRSIG x DNSKEY pair reaches the
@@ -2643,11 +2661,9 @@ mod tests {
 
     #[test]
     fn ecdsa_p384_signature_verifies() {
-        use ring::signature::ECDSA_P384_SHA384_FIXED_SIGNING;
+        use aws_lc_rs::signature::ECDSA_P384_SHA384_FIXED_SIGNING;
         let rng = SystemRandom::new();
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, &rng).unwrap();
-        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, pkcs8.as_ref(), &rng)
-            .unwrap();
+        let key = EcdsaKeyPair::generate(&ECDSA_P384_SHA384_FIXED_SIGNING).unwrap();
         let dnskey = &key.public_key().as_ref()[1..];
         let sig = key.sign(&rng, b"signed data").unwrap();
 
@@ -3098,7 +3114,7 @@ mod tests {
         let mut denial = DnsPacket::query(0, "nope.test", QueryType::A);
         denial.header.rescode = crate::header::ResultCode::NXDOMAIN;
         denial.authorities = [
-            signed_by_test(&ksk, &[soa("test"), nsec("test", "z.test")]),
+            signed_by_test(&ksk, &[soa_record("test"), nsec("test", "z.test")]),
             vec![ns],
         ]
         .concat();
@@ -3118,8 +3134,11 @@ mod tests {
         let (ksk, anchors) = seed_chained_test_zone(&cache);
         let proof = signed_by_test(&ksk, &[nsec("test", "z.test")]);
         for (soa, want) in [
-            (signed_by_test(&ksk, &[soa("test")]), DnssecStatus::Secure),
-            (vec![soa("test")], DnssecStatus::Bogus),
+            (
+                signed_by_test(&ksk, &[soa_record("test")]),
+                DnssecStatus::Secure,
+            ),
+            (vec![soa_record("test")], DnssecStatus::Bogus),
         ] {
             let mut nxdomain = DnsPacket::query(0, "nope.test", QueryType::A);
             nxdomain.header.rescode = crate::header::ResultCode::NXDOMAIN;
@@ -3751,22 +3770,8 @@ mod tests {
                 .authorities
                 .push(mk_rrsig(key, zone, r.query_type(), &[r]));
         }
-        answer.authorities.push(soa(zone));
+        answer.authorities.push(soa_record(zone));
         cache.write().unwrap().insert(name, QueryType::DS, &answer);
-    }
-
-    fn soa(zone: &str) -> DnsRecord {
-        DnsRecord::SOA {
-            domain: zone.into(),
-            mname: format!("ns.{zone}"),
-            rname: format!("hostmaster.{zone}"),
-            serial: 1,
-            refresh: 7200,
-            retry: 3600,
-            expire: 1209600,
-            minimum: 3600,
-            ttl: 3600,
-        }
     }
 
     /// Each record followed by its RRSIG from the chained zone "test".

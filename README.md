@@ -46,6 +46,12 @@ cargo install numa      # then use sudo "$(command -v numa)", because sudo does 
 Windows, in an administrator PowerShell. Reboot after `install` and after `uninstall`.
 
 ```powershell
+winget install --scope machine RazvanDimescu.Numa
+```
+
+Then run `numa install` in a new administrator PowerShell, so the `numa` alias is on PATH. Without winget, use the release zip:
+
+```powershell
 cd $env:TEMP
 curl.exe -LO https://github.com/razvandimescu/numa/releases/latest/download/numa-windows-x86_64.zip
 tar -xf numa-windows-x86_64.zip
@@ -54,7 +60,7 @@ tar -xf numa-windows-x86_64.zip
 
 </details>
 
-`numa install` registers a system service, makes Numa your system DNS, serves `.numa` names on local ports 80 and 443 and adds a local CA to the system trust store. Open http://numa.numa to check it. Other devices on your network can also query Numa; set `[server] allow_from` to limit who can. `sudo numa uninstall` restores your previous DNS. Upgrades, login, removing every trace and running Numa as your only resolver: [system DNS guide](recipes/system-dns.md).
+`numa install` registers a system service, makes Numa your system DNS, serves `.numa` names on local ports 80 and 443 and adds a local CA to the system trust store. Open http://numa.numa to check it. Devices on your private network or tailnet can also query Numa; set `[server] allow_from` to change who can. `sudo numa uninstall` restores your previous DNS. Upgrades, login, removing every trace and running Numa as your only resolver: [system DNS guide](recipes/system-dns.md).
 
 ## Local services
 

@@ -1010,7 +1010,7 @@ async function initI18n() {
   if (sel && manifest.length > 1) {
     sel.innerHTML = manifest.map(m => `<option value="${m.code}">${m.native_name}${m.reviewed === false ? ' (beta)' : ''}</option>`).join('');
     sel.style.display = '';
-    sel.onchange = () => { localStorage.setItem('numa-lang', sel.value); setLang(sel.value, en).then(() => typeof refresh === 'function' && refresh()); };
+    sel.onchange = () => { localStorage.setItem('numa-lang', sel.value); setLang(sel.value, en).then(() => typeof refresh === 'function' && (refresh(), refreshServices())); };
   }
   await setLang(pickLang(manifest.map(m => m.code)), en);
   if (sel) sel.value = I18N_LANG;
@@ -1028,7 +1028,7 @@ const rebindAllowed = new Set(); // domains allowlisted this session, so old log
 let prevTime = null;
 
 async function fetchJSON(path) {
-  const res = await fetch(API + path);
+  const res = await fetch(API + path, { signal: AbortSignal.timeout(10000) });
   if (!res.ok) throw new Error(res.status);
   return res.json();
 }
@@ -1080,7 +1080,6 @@ function formatTime(epoch) {
 }
 
 let mobilePort = 8765;
-let proxyTld = 'numa';
 function togglePhoneSetup() {
   const pop = document.getElementById('phoneSetupPopover');
   const isOpen = pop.style.display !== 'none';
@@ -1382,10 +1381,10 @@ function renderOverrides(entries) {
   el.innerHTML = entries.map(e => `
     <div class="override-item">
       <div class="override-item-header">
-        <span class="override-domain" style="cursor:pointer" onclick="editOverride('${e.domain}','${e.target}',${e.ttl || 60},${e.remaining_secs || 300})" title="${t('overrides.edit_title')}">${e.domain}</span>
-        <button class="btn-delete" onclick="deleteOverride('${e.domain}')" title="${t('overrides.remove_title')}">&times;</button>
+        <span class="override-domain" style="cursor:pointer" data-domain="${h(e.domain)}" data-target="${h(e.target)}" data-ttl="${e.ttl || 60}" data-duration="${e.remaining_secs || 300}" onclick="editOverride(this.dataset)" title="${t('overrides.edit_title')}">${h(e.domain)}</span>
+        <button class="btn-delete" data-domain="${h(e.domain)}" onclick="deleteOverride(this.dataset.domain)" title="${t('overrides.remove_title')}">&times;</button>
       </div>
-      <div class="override-target">${e.record_type} &rarr; ${e.target}</div>
+      <div class="override-target">${e.record_type} &rarr; ${h(e.target)}</div>
       <div class="override-ttl">${e.remaining_secs != null ? formatRemaining(e.remaining_secs) : t('overrides.permanent')}</div>
     </div>
   `).join('');
@@ -1428,7 +1427,7 @@ async function deleteOverride(domain) {
   } catch (err) { /* next refresh will update */ }
 }
 
-function editOverride(domain, target, ttl, duration) {
+function editOverride({ domain, target, ttl, duration }) {
   document.getElementById('ovDomain').value = domain;
   document.getElementById('ovTarget').value = target;
   document.getElementById('ovTTL').value = ttl;
@@ -1436,15 +1435,14 @@ function editOverride(domain, target, ttl, duration) {
   document.getElementById('ovDomain').focus();
 }
 
-function renderCache(entries) {
+function renderCache(entries, total) {
   const el = document.getElementById('cacheList');
-  document.getElementById('cacheCount').textContent = entries.length ? t('cache.entries', { n: entries.length }) : '';
+  document.getElementById('cacheCount').textContent = entries.length ? t('cache.entries', { n: total }) : '';
   if (!entries.length) {
     el.innerHTML = `<div class="empty-state">${t('cache.empty')}</div>`;
     return;
   }
-  // Show first 50, sorted by TTL remaining desc
-  const sorted = entries.sort((a, b) => b.ttl_remaining - a.ttl_remaining).slice(0, 50);
+  const sorted = entries.sort((a, b) => b.ttl_remaining - a.ttl_remaining);
   el.innerHTML = sorted.map(e => `
     <div class="cache-item">
       <span class="cache-domain" title="${h(e.domain)}">${h(e.domain)}</span>
@@ -1456,7 +1454,7 @@ function renderCache(entries) {
 async function checkResolver() {
   const el = document.getElementById('resolverWarn');
   try {
-    const r = (await fetchJSON('/health')).system_resolver;
+    const r = await fetchJSON('/system-resolver');
     const away = r && !r.matches_listener;
     if (away) {
       el.textContent = t('resolver.elsewhere', { ns: r.nameserver }) + ' ';
@@ -1465,17 +1463,15 @@ async function checkResolver() {
     }
     el.hidden = !away;
   } catch {}
-  setTimeout(checkResolver, el.hidden ? 30000 : 5000);
 }
 async function refresh() {
   try {
     logFetchFiltered = logFilterSet();
-    const [stats, logs, overrides, cache, services, blockingInfo, allowlist, manualBlocks] = await Promise.all([
+    const [stats, logs, overrides, cache, blockingInfo, allowlist, manualBlocks] = await Promise.all([
       fetchJSON('/stats'),
       fetchJSON('/query-log?limit=' + (logFetchFiltered ? LOG_KEPT : LOG_ROWS)),
       fetchJSON('/overrides'),
-      fetchJSON('/cache'),
-      fetchJSON('/services'),
+      fetchJSON('/cache?limit=50'),
       fetchJSON('/blocking/stats'),
       fetchJSON('/blocking/allowlist'),
       fetchJSON('/blocking/blocklist'),
@@ -1484,8 +1480,6 @@ async function refresh() {
     // Connection status
     document.getElementById('statusDot').className = 'status-dot';
     document.getElementById('statusText').textContent = t('status.connected');
-
-    if (stats.proxy_tld) proxyTld = stats.proxy_tld;
 
     // Stats cards
     const q = stats.queries;
@@ -1601,8 +1595,7 @@ async function refresh() {
     renderUpstreamWire(stats.upstream_transport || { udp: 0, doh: 0, dot: 0, odoh: 0 }, stats.upstreams || []);
     renderQueryLog(logs);
     renderOverrides(overrides);
-    renderCache(cache);
-    renderServices(services);
+    renderCache(cache, stats.cache.entries);
     renderBlockingInfo(blockingInfo);
     renderAllowlist(allowlist, manualBlocks, (blockingInfo.list_sources || []).some(s => s.kind === 'allow'));
     renderMemory(stats.memory, stats);
@@ -1612,6 +1605,26 @@ async function refresh() {
     document.getElementById('statusDot').className = 'status-dot error';
     document.getElementById('statusText').textContent = t('status.disconnected');
   }
+}
+
+async function refreshServices() {
+  try {
+    renderServices(await fetchJSON('/services'));
+  } catch {}
+}
+
+function poll(task, delay) {
+  let timer, running;
+  const tick = async () => {
+    clearTimeout(timer);
+    if (running || document.hidden) return;
+    running = true;
+    await task();
+    running = false;
+    timer = setTimeout(tick, delay());
+  };
+  document.addEventListener('visibilitychange', tick);
+  tick();
 }
 
 async function toggleBlocking() {
@@ -1873,7 +1886,7 @@ function renderServices(entries) {
         `<span style="display:inline-block;min-width:60px;">${h(r.path)}</span> ` +
         `&rarr; :${parseInt(r.port)||0}` +
         (r.strip ? ` <span style="opacity:0.6;">(strip)</span>` : '') +
-        (e.name === 'numa' ? '' : ` <button class="btn-delete" onclick="deleteRoute('${h(e.name)}','${h(r.path)}')" title="${t('services.remove_route_title')}" style="font-size:0.65rem;padding:0 0.25rem;min-width:auto;opacity:0.5;">&times;</button>`) +
+        (e.name === 'numa' ? '' : ` <button class="btn-delete" data-name="${h(e.name)}" data-path="${h(r.path)}" onclick="deleteRoute(this.dataset.name, this.dataset.path)" title="${t('services.remove_route_title')}" style="font-size:0.65rem;padding:0 0.25rem;min-width:auto;opacity:0.5;">&times;</button>`) +
       `</div>`
     ).join('');
     const deletable = e.source !== 'config' && e.name !== 'numa';
@@ -1882,12 +1895,12 @@ function renderServices(entries) {
     <div class="service-item">
       <span class="health-dot ${e.healthy ? 'up' : 'down'}" title="${e.healthy ? t('services.running') : t('services.not_reachable')}"></span>
       <div class="service-info">
-        <div class="service-name"><a href="${h(e.url)}" target="_blank">${name}.${h(proxyTld)}</a>${lanBadge}</div>
+        <div class="service-name"><a href="${h(e.url)}" target="_blank">${h(e.url.split('://')[1])}</a>${lanBadge}</div>
         <div class="service-port">${h(e.target_host || 'localhost')}:${parseInt(e.target_port)||0} &rarr; ${t('services.proxied')}</div>
         ${routeLines}
-        ${e.name === 'numa' ? '' : `<div style="margin-top:0.3rem;"><button onclick="toggleRouteForm('${name}')" style="font-size:0.7rem;padding:0.1rem 0.4rem;background:var(--emerald);color:var(--bg);border:none;border-radius:4px;cursor:pointer;">${t('services.add_route')}</button><div id="routeForm-${name}" style="display:none;margin-top:0.3rem;"><div style="display:flex;gap:0.3rem;align-items:center;"><input type="text" id="routePath-${name}" placeholder="${t('services.route_path_ph')}" style="flex:2;padding:0.25rem 0.4rem;font-size:0.75rem;"><input type="number" id="routePort-${name}" value="${parseInt(e.target_port)||0}" min="1" max="65535" style="flex:1;padding:0.25rem 0.4rem;font-size:0.75rem;"><label style="font-size:0.7rem;color:var(--text-dim);display:flex;align-items:center;gap:0.2rem;"><input type="checkbox" id="routeStrip-${name}">${t('services.strip')}</label><button onclick="addRoute('${name}')" style="font-size:0.7rem;padding:0.2rem 0.5rem;background:var(--emerald);color:var(--bg);border:none;border-radius:4px;cursor:pointer;">${t('services.route_add')}</button></div><div class="override-error" id="routeError-${name}" style="display:none;font-size:0.7rem;"></div></div></div>`}
+        ${e.name === 'numa' ? '' : `<div style="margin-top:0.3rem;"><button data-name="${name}" onclick="toggleRouteForm(this.dataset.name)" style="font-size:0.7rem;padding:0.1rem 0.4rem;background:var(--emerald);color:var(--bg);border:none;border-radius:4px;cursor:pointer;">${t('services.add_route')}</button><div id="routeForm-${name}" style="display:none;margin-top:0.3rem;"><div style="display:flex;gap:0.3rem;align-items:center;"><input type="text" id="routePath-${name}" placeholder="${t('services.route_path_ph')}" style="flex:2;padding:0.25rem 0.4rem;font-size:0.75rem;"><input type="number" id="routePort-${name}" value="${parseInt(e.target_port)||0}" min="1" max="65535" style="flex:1;padding:0.25rem 0.4rem;font-size:0.75rem;"><label style="font-size:0.7rem;color:var(--text-dim);display:flex;align-items:center;gap:0.2rem;"><input type="checkbox" id="routeStrip-${name}">${t('services.strip')}</label><button data-name="${name}" onclick="addRoute(this.dataset.name)" style="font-size:0.7rem;padding:0.2rem 0.5rem;background:var(--emerald);color:var(--bg);border:none;border-radius:4px;cursor:pointer;">${t('services.route_add')}</button></div><div class="override-error" id="routeError-${name}" style="display:none;font-size:0.7rem;"></div></div></div>`}
       </div>
-      ${deletable ? `<button class="btn-delete" onclick="deleteService('${name}')" title="${t('services.remove_title')}">&times;</button>` : ''}
+      ${deletable ? `<button class="btn-delete" data-name="${name}" onclick="deleteService(this.dataset.name)" title="${t('services.remove_title')}">&times;</button>` : ''}
     </div>
   `}).join('');
 }
@@ -1913,7 +1926,7 @@ async function addRoute(name) {
     });
     if (!res.ok) throw new Error(await res.text());
     editingRoute = false;
-    refresh();
+    refreshServices();
   } catch (err) {
     errEl.textContent = err.message;
     errEl.style.display = 'block';
@@ -1927,7 +1940,7 @@ async function deleteRoute(name, path) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ path }),
     });
-    refresh();
+    refreshServices();
   } catch (err) { /* next refresh will update */ }
 }
 
@@ -1954,7 +1967,7 @@ async function addService(event) {
     document.getElementById('svcName').value = '';
     document.getElementById('svcPort').value = '';
     document.getElementById('svcHost').value = '';
-    refresh();
+    refreshServices();
   } catch (err) {
     errEl.textContent = err.message;
     errEl.style.display = 'block';
@@ -1965,7 +1978,7 @@ async function addService(event) {
 async function deleteService(name) {
   try {
     await fetch(API + '/services/' + encodeURIComponent(name), { method: 'DELETE' });
-    refresh();
+    refreshServices();
   } catch (err) { /* next refresh will update */ }
 }
 
@@ -2008,9 +2021,9 @@ function initCollapsible() {
 initI18n().then(() => {
   applyTheme(localStorage.getItem('numa-theme') || 'auto');
   initCollapsible();
-  refresh();
-  setInterval(refresh, 2000);
-  checkResolver();
+  poll(refresh, () => 2000);
+  poll(refreshServices, () => 10000);
+  poll(checkResolver, () => document.getElementById('resolverWarn').hidden ? 30000 : 5000);
 });
 </script>
 
