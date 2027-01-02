@@ -53,7 +53,7 @@ pub async fn run(load: ConfigLoad) -> crate::Result<()> {
     } = load;
 
     // Discover system DNS in a single pass (upstream + forwarding rules)
-    let system_dns = discover_system_dns();
+    let system_dns = discover_system_dns(&crate::health::parse_listeners(&config.server.bind_addr));
 
     let root_hints = crate::recursive::parse_root_hints(&config.upstream.root_hints);
 
@@ -750,11 +750,7 @@ async fn resolve_upstream_pool(
         }
         crate::config::UpstreamMode::Forward => {
             let addrs = if config.upstream.address.is_empty() {
-                match system_dns
-                    .default_upstream
-                    .clone()
-                    .or_else(crate::system_dns::detect_dhcp_dns)
-                {
+                match system_dns.default_upstream.clone() {
                     Some(detected) => vec![detected],
                     None => {
                         info!("could not detect system DNS, falling back to Quad9/Cloudflare DoH");
@@ -853,10 +849,7 @@ async fn network_watch_loop(ctx: Arc<ServerCtx>) {
 
         // Re-detect upstream every 30s or on LAN IP change (auto-detect only)
         if ctx.upstream_auto && (changed || tick.is_multiple_of(6)) {
-            let dns_info = crate::system_dns::discover_system_dns();
-            let detected = dns_info
-                .default_upstream
-                .or_else(crate::system_dns::detect_dhcp_dns);
+            let detected = discover_system_dns(&ctx.health_meta.dns_listeners).default_upstream;
             let mut pool = ctx.upstream_pool.lock().unwrap();
             // Undetectable system DNS resolves to the DoH fallback here exactly
             // as it does at startup. Synthesising a bare UDP Quad9 instead silently

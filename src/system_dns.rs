@@ -43,6 +43,21 @@ fn is_loopback_or_stub(addr: &str) -> bool {
     )
 }
 
+/// Forwarding to an address that Numa itself listens on would loop. Only an
+/// address of this machine can be bound, unless `ip_nonlocal_bind` is on: then
+/// the documentation address binds too and only the LAN address is known.
+/// Docker redirects its DNS at 127.0.0.11 before it reaches any listener.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn loops_back(addr: &str, listeners: &[SocketAddr]) -> bool {
+    let binds = |ip: std::net::Ipv4Addr| std::net::UdpSocket::bind((ip, 0)).is_ok();
+    let own = addr
+        .parse()
+        .ok()
+        .filter(|ip| addr != "127.0.0.11" && binds(*ip) && !binds([192, 0, 2, 1].into()))
+        .or_else(crate::lan::detect_lan_ip);
+    is_loopback_or_stub(addr) || matches_numa_listener(addr, own, listeners)
+}
+
 /// A conditional forwarding rule: domains matching `suffix` are forwarded to `upstream`.
 #[derive(Clone)]
 pub struct ForwardingRule {
@@ -149,21 +164,22 @@ pub fn matches_numa_listener(
 /// Discover system DNS configuration in a single pass.
 /// On macOS: parses `scutil --dns` once for both the default upstream and forwarding rules.
 /// On Linux: reads `/etc/resolv.conf` for the upstream; search domains forward to it.
-pub fn discover_system_dns() -> SystemDnsInfo {
+pub fn discover_system_dns(listeners: &[SocketAddr]) -> SystemDnsInfo {
     #[cfg(target_os = "macos")]
     {
-        discover_macos()
+        discover_macos(listeners)
     }
     #[cfg(target_os = "linux")]
     {
-        discover_linux()
+        discover_linux(listeners)
     }
     #[cfg(windows)]
     {
-        discover_windows()
+        discover_windows(listeners)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
+        let _ = listeners;
         log::debug!("no conditional forwarding rules discovered");
         SystemDnsInfo::default()
     }
@@ -342,7 +358,7 @@ impl ScutilState {
 }
 
 #[cfg(target_os = "macos")]
-fn discover_macos() -> SystemDnsInfo {
+fn discover_macos(listeners: &[SocketAddr]) -> SystemDnsInfo {
     use log::{debug, warn};
 
     let text = match stdout_of(Command::new("scutil").arg("--dns")) {
@@ -369,6 +385,9 @@ fn discover_macos() -> SystemDnsInfo {
     if rules.is_empty() {
         debug!("no conditional forwarding rules discovered");
     }
+    let default_upstream = default_upstream
+        .filter(|ns| !loops_back(ns, listeners))
+        .or_else(|| detect_dhcp_dns(listeners));
     if let Some(ref ns) = default_upstream {
         info!("detected system upstream: {}", ns);
     }
@@ -409,19 +428,21 @@ fn search_domain_rules(search_domains: &[String], upstream: Option<&str>) -> Vec
 }
 
 #[cfg(target_os = "linux")]
-fn discover_linux() -> SystemDnsInfo {
+fn discover_linux(listeners: &[SocketAddr]) -> SystemDnsInfo {
     // Parse resolv.conf once for both upstream and search domains
-    let (upstream, search_domains) = parse_resolv_conf("/etc/resolv.conf");
+    let (upstream, search_domains) = parse_resolv_conf("/etc/resolv.conf", listeners);
 
     let default_upstream = if let Some(ns) = upstream {
         info!("detected system upstream: {}", ns);
         Some(ns)
-    } else if let Some(ns) = resolvectl_dns_server() {
+    } else if let Some(ns) =
+        resolvectl_status().and_then(|text| resolvectl_upstream(&text, listeners))
+    {
         info!("detected system upstream via resolvectl: {}", ns);
         Some(ns)
     } else {
         let backup = backup_path_linux();
-        let (ns, _) = parse_resolv_conf(backup.to_str().unwrap_or(""));
+        let (ns, _) = parse_resolv_conf(backup.to_str().unwrap_or(""), listeners);
         if let Some(ref ns) = ns {
             info!("detected original upstream from backup: {}", ns);
         }
@@ -459,13 +480,13 @@ pub(crate) fn resolv_conf_nameservers() -> Vec<String> {
 /// nameserver and all search domains. Trailing dots are stripped and the
 /// root domain (`.`, as emitted by systemd-resolved for `~.`) is dropped.
 #[cfg(target_os = "linux")]
-fn parse_resolv_conf(path: &str) -> (Option<String>, Vec<String>) {
+fn parse_resolv_conf(path: &str, listeners: &[SocketAddr]) -> (Option<String>, Vec<String>) {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(_) => return (None, Vec::new()),
     };
     let upstream = iter_nameservers(&text)
-        .find(|ns| !is_loopback_or_stub(ns))
+        .find(|ns| !loops_back(ns, listeners))
         .map(str::to_string);
     let mut search_domains = Vec::new();
     for line in text.lines() {
@@ -497,35 +518,18 @@ fn resolv_conf_has_real_upstream(content: &str) -> bool {
     iter_nameservers(content).any(|ns| !is_loopback_or_stub(ns))
 }
 
-/// Query resolvectl for the real upstream DNS server (e.g. VPC resolver on AWS).
-#[cfg(target_os = "linux")]
-fn resolvectl_dns_server() -> Option<String> {
-    resolvectl_upstream(&resolvectl_status()?)
-}
-
+/// The real upstream DNS server in resolvectl output (e.g. VPC resolver on AWS).
 #[cfg(any(target_os = "linux", test))]
-fn resolvectl_upstream(text: &str) -> Option<String> {
+fn resolvectl_upstream(text: &str, listeners: &[SocketAddr]) -> Option<String> {
     iter_resolvectl_servers(text)
-        .find(|ip| ip.parse::<std::net::IpAddr>().is_ok() && !is_loopback_or_stub(ip))
+        .find(|ip| ip.parse::<std::net::IpAddr>().is_ok() && !loops_back(ip, listeners))
         .map(str::to_string)
 }
 
-/// Detect DNS server from DHCP lease — fallback when scutil/resolv.conf only shows 127.0.0.1.
-/// On macOS: parses `ipconfig getpacket en0` for domain_name_server.
-/// On Linux/Windows: returns None (not implemented yet).
-pub fn detect_dhcp_dns() -> Option<String> {
-    #[cfg(target_os = "macos")]
-    {
-        detect_dhcp_dns_macos()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        None
-    }
-}
-
+/// Fallback for when scutil only shows 127.0.0.1: the server from the DHCP
+/// lease, parsed from the `domain_name_server` line of `ipconfig getpacket en0`.
 #[cfg(target_os = "macos")]
-fn detect_dhcp_dns_macos() -> Option<String> {
+fn detect_dhcp_dns(listeners: &[SocketAddr]) -> Option<String> {
     // Try common interfaces
     for iface in &["en0", "en1"] {
         let text = stdout_of(Command::new("ipconfig").args(["getpacket", iface])).ok()?;
@@ -537,7 +541,8 @@ fn detect_dhcp_dns_macos() -> Option<String> {
                     // Take the first non-loopback DNS server
                     for addr in inner.split(',') {
                         let addr = addr.trim();
-                        if !is_loopback_or_stub(addr) && addr.parse::<std::net::Ipv4Addr>().is_ok()
+                        if !loops_back(addr, listeners)
+                            && addr.parse::<std::net::Ipv4Addr>().is_ok()
                         {
                             log::info!("detected DHCP DNS: {}", addr);
                             return Some(addr.to_string());
@@ -553,7 +558,7 @@ fn detect_dhcp_dns_macos() -> Option<String> {
 // --- Windows implementation ---
 
 #[cfg(windows)]
-fn discover_windows() -> SystemDnsInfo {
+fn discover_windows(listeners: &[SocketAddr]) -> SystemDnsInfo {
     use log::{debug, warn};
 
     let text = match stdout_of(Command::new(crate::system32("ipconfig.exe")).arg("/all")) {
@@ -571,7 +576,7 @@ fn discover_windows() -> SystemDnsInfo {
         if trimmed.contains("DNS Servers") || trimmed.contains("DNS-Server") {
             if let Some(ip) = trimmed.split(':').next_back() {
                 let ip = ip.trim();
-                if ip.parse::<std::net::IpAddr>().is_ok() && !is_loopback_or_stub(ip) {
+                if ip.parse::<std::net::IpAddr>().is_ok() && !loops_back(ip, listeners) {
                     upstream = Some(ip.to_string());
                     break;
                 }
@@ -2218,6 +2223,9 @@ mod tests {
         let systemd_stub = "nameserver 127.0.0.53\noptions edns0\n";
         assert!(!resolv_conf_has_real_upstream(systemd_stub));
 
+        let dnsmasq_stub = "nameserver 127.0.1.1\n";
+        assert!(!resolv_conf_is_numa_managed(dnsmasq_stub));
+
         let mixed = "nameserver 127.0.0.1\nnameserver 1.1.1.1\n";
         assert!(resolv_conf_has_real_upstream(mixed));
         assert!(!resolv_conf_is_numa_managed(mixed));
@@ -2236,7 +2244,7 @@ mod tests {
         )
         .unwrap();
 
-        let (upstream, search_domains) = parse_resolv_conf(path.to_str().unwrap());
+        let (upstream, search_domains) = parse_resolv_conf(path.to_str().unwrap(), &[]);
         let _ = std::fs::remove_file(path);
 
         assert_eq!(upstream, None);
@@ -2256,7 +2264,7 @@ mod tests {
         )
         .unwrap();
 
-        let (upstream, search_domains) = parse_resolv_conf(path.to_str().unwrap());
+        let (upstream, search_domains) = parse_resolv_conf(path.to_str().unwrap(), &[]);
         let _ = std::fs::remove_file(path);
 
         assert_eq!(upstream.as_deref(), Some("192.168.1.1"));
@@ -2473,17 +2481,41 @@ mod tests {
     #[test]
     fn resolvectl_upstream_skips_loopback_and_reads_ipv6_and_lists() {
         assert_eq!(
-            resolvectl_upstream(RESOLVECTL_ON_NUMA).as_deref(),
+            resolvectl_upstream(RESOLVECTL_ON_NUMA, &[]).as_deref(),
             Some("192.168.1.1")
         );
         assert_eq!(
-            resolvectl_upstream(RESOLVECTL_ON_ISP).as_deref(),
+            resolvectl_upstream(RESOLVECTL_ON_ISP, &[]).as_deref(),
             Some("2001:db8::1")
         );
         assert_eq!(
-            resolvectl_upstream("Global\n       DNS Servers: 127.0.0.1 9.9.9.9\n").as_deref(),
+            resolvectl_upstream("Global\n       DNS Servers: 127.0.0.1 9.9.9.9\n", &[]).as_deref(),
             Some("9.9.9.9")
         );
+    }
+
+    #[test]
+    fn resolvectl_upstream_skips_only_numas_own_listeners() {
+        let lan = crate::lan::detect_lan_ip()
+            .unwrap_or(std::net::Ipv4Addr::LOCALHOST)
+            .to_string();
+        for (server, bind_addr, skipped) in [
+            (lan.as_str(), "0.0.0.0:53", true),
+            ("127.0.1.1", "0.0.0.0:53", !cfg!(target_os = "macos")),
+            ("192.0.2.7", "192.0.2.7:53", true),
+            ("192.0.2.7", "0.0.0.0:53", false),
+            ("127.0.0.11", "0.0.0.0:53", false),
+            ("127.0.1.1", "127.0.0.1:53", false),
+            ("127.0.1.1", "0.0.0.0:5354", false),
+        ] {
+            let listeners = crate::health::parse_listeners(&[bind_addr.to_string()]);
+            let text = format!("Global\n       DNS Servers: {server} 9.9.9.9\n");
+            assert_eq!(
+                resolvectl_upstream(&text, &listeners).as_deref(),
+                Some(if skipped { "9.9.9.9" } else { server }),
+                "{server} with numa on {bind_addr}"
+            );
+        }
     }
 
     #[test]
