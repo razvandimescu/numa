@@ -173,7 +173,7 @@ pub fn discover_system_dns(listeners: &[SocketAddr], port: u16) -> SystemDnsInfo
     }
     #[cfg(target_os = "linux")]
     {
-        discover_linux(listeners, port)
+        discover_linux("/etc/resolv.conf", listeners, port)
     }
     #[cfg(windows)]
     {
@@ -430,35 +430,39 @@ fn search_domain_rules(search_domains: &[String], upstream: Option<&str>) -> Vec
 }
 
 #[cfg(target_os = "linux")]
-fn discover_linux(listeners: &[SocketAddr], port: u16) -> SystemDnsInfo {
-    // Parse resolv.conf once for both upstream and search domains
-    let (upstream, search_domains) = parse_resolv_conf("/etc/resolv.conf", listeners, port);
+fn discover_linux(resolv_conf: &str, listeners: &[SocketAddr], port: u16) -> SystemDnsInfo {
+    let detect = |port| {
+        // Parse resolv.conf once for both upstream and search domains
+        let (upstream, search_domains) = parse_resolv_conf(resolv_conf, listeners, port);
 
-    let default_upstream = if let Some(ns) = upstream {
-        info!("detected system upstream: {}", ns);
-        Some(ns)
-    } else if let Some(ns) =
-        resolvectl_status().and_then(|text| resolvectl_upstream(&text, listeners, port))
-    {
-        info!("detected system upstream via resolvectl: {}", ns);
-        Some(ns)
-    } else {
-        let backup = backup_path_linux();
-        let (ns, _) = parse_resolv_conf(backup.to_str().unwrap_or(""), listeners, port);
-        if let Some(ref ns) = ns {
-            info!("detected original upstream from backup: {}", ns);
-        }
-        ns
+        let upstream = if let Some(ns) = upstream {
+            info!("detected system upstream: {}", ns);
+            Some(ns)
+        } else if let Some(ns) =
+            resolvectl_status().and_then(|text| resolvectl_upstream(&text, listeners, port))
+        {
+            info!("detected system upstream via resolvectl: {}", ns);
+            Some(ns)
+        } else {
+            let backup = backup_path_linux();
+            let (ns, _) = parse_resolv_conf(backup.to_str().unwrap_or(""), listeners, port);
+            if let Some(ref ns) = ns {
+                info!("detected original upstream from backup: {}", ns);
+            }
+            ns
+        };
+        (upstream, search_domains)
     };
+    let (default_upstream, search_domains) = detect(port);
 
     // Private zones (e.g. ec2.internal) are only visible through the resolver
-    // that handed out the search domain.
-    let forwarding_rules = search_domain_rules(
-        &search_domains,
-        default_upstream
-            .as_deref()
-            .filter(|ns| !loops_back(ns, 53, listeners)),
-    );
+    // that handed out the search domain, which listens on port 53.
+    let forwarder = if port == 53 {
+        default_upstream.clone()
+    } else {
+        detect(53).0
+    };
+    let forwarding_rules = search_domain_rules(&search_domains, forwarder.as_deref());
 
     SystemDnsInfo {
         default_upstream,
@@ -2283,6 +2287,36 @@ mod tests {
             search_domains,
             vec!["ec2.internal", "compute.internal", "corp.example"]
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn search_domains_use_port_53_whatever_the_upstream_port() {
+        let path = std::env::temp_dir().join(format!(
+            "numa-resolv-conf-upstream-port-{}",
+            std::process::id()
+        ));
+        std::fs::write(&path, "nameserver 127.0.1.1\nsearch corp.example\n").unwrap();
+
+        for (bind_addr, port, is_default, has_rule) in [
+            ("127.0.1.1:5354", 5354, false, true),
+            ("127.0.1.1:53", 5354, true, false),
+            ("127.0.1.1:53", 53, false, false),
+            ("127.0.0.1:53", 53, true, true),
+        ] {
+            let listeners = crate::health::parse_listeners(&[bind_addr.to_string()]);
+            let found = discover_linux(path.to_str().unwrap(), &listeners, port);
+            let mut rules = found.forwarding_rules.iter().map(|r| r.upstream.label());
+            assert_eq!(
+                (
+                    found.default_upstream.as_deref() == Some("127.0.1.1"),
+                    rules.any(|label| label == "127.0.1.1:53"),
+                ),
+                (is_default, has_rule),
+                "numa on {bind_addr}, upstream port {port}"
+            );
+        }
+        let _ = std::fs::remove_file(path);
     }
 
     // /system-resolver runs this per poll; an inherited stderr puts the child's errors in the daemon log.
