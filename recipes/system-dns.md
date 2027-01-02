@@ -26,7 +26,7 @@ Update the binary the way you installed it (`brew upgrade`, `winget upgrade Razv
 
 On Linux, `sudo numa update` (0.26.0 and later) does both steps when the service runs `/usr/local/bin/numa`. It checks the SHA-256 of the download and puts the old version back if the new one doesn't start. It leaves Homebrew, Arch, Nix and Docker installs alone, update those with their own tool.
 
-On Linux, `install` reconfigures systemd-resolved with a drop-in file. `uninstall` removes it. Stop any other process that holds port 53 (dnsmasq, including NetworkManager's) before you install.
+On Linux, `install` reconfigures systemd-resolved with a drop-in file. `uninstall` removes it. If something else holds port 53 (dnsmasq, including NetworkManager's), free it before you install, see [Freeing port 53](port-53.md).
 
 ## Logging in
 

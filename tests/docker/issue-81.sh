@@ -119,7 +119,7 @@ scenario_replication() {
     timeout 5 "$bin" > /tmp/run1.txt 2>&1
     set -e
     echo "── step 1: advisory printed by $label ──"
-    grep -E "Create .* with:" /tmp/run1.txt | sed "s/^/  /" || echo "  <no advisory line>"
+    grep "cannot bind to" /tmp/run1.txt | sed "s/^/  /" || echo "  <no advisory line>"
 
     write_test_config "$XDG_CONFIG"
     echo "── step 2: wrote config at $XDG_CONFIG ──"
